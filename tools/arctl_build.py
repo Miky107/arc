@@ -10,7 +10,8 @@ file the build read (theme files, fonts, images, video), so make rebuilds a
 profile exactly when one of them changes.
 Everything costly is decided here (fonts, backgrounds, video, effects), so the
 players on arc only read and send bytes. Runs on the Mac: Python 3.11+, Pillow,
-ffmpeg, and Docker for the linux/amd64 arc-panel used to bake and check strips.
+ffmpeg, and Docker for the linux/amd64 arc-bake (bakes strips) and arc-panel
+(checks the bundle).
 """
 from __future__ import annotations
 
@@ -236,7 +237,7 @@ def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache
     w, x = region["width"], region["x"]
     key = json.dumps([src.name, src.stat().st_size, region["start"], region["duration"], region["filter"],
                       region.get("intermediate_q", 4), fps, quality, x, w,
-                      hashlib.sha256((BIN / "arc-panel").read_bytes()).hexdigest()]).encode()
+                      hashlib.sha256((BIN / "arc-bake").read_bytes()).hexdigest()]).encode()
     h = hashlib.sha256(key).hexdigest()[:16]
     out = cache / f"strips-{h}.bin"
     if out.exists():
@@ -251,8 +252,8 @@ def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache
         with Image.open(frames / names[0]) as im:
             if im.size != (w, LAND_H):
                 raise ThemeError(f"region {idx}: filter gives {im.size}, need {(w, LAND_H)}")
-        info = docker(f"./arc-panel bake strips.bin --start-row {x // 16} --quality {quality} frames/*.jpg",
-                      {"arc-panel": BIN / "arc-panel", "frames": frames}, ["strips.bin"], Path(tmp) / "o")
+        info = docker(f"./arc-bake strips.bin --start-row {x // 16} --quality {quality} frames/*.jpg",
+                      {"arc-bake": BIN / "arc-bake", "frames": frames}, ["strips.bin"], Path(tmp) / "o")
         shutil.move(Path(tmp) / "o" / "strips.bin", out)
         (cache / f"strips-{h}.json").write_text(info)
     return out
@@ -748,7 +749,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "profiles")
     ap.add_argument("--cache", type=Path, default=ROOT / "build" / "cache")
     a = ap.parse_args(argv)
-    for b in ("arc-panel", "arc-lights"):
+    for b in ("arc-panel", "arc-lights", "arc-bake"):
         if not (BIN / b).exists():
             raise ThemeError(f"{BIN / b} missing: run ./arctl bin")
     tfile = a.theme / "theme.toml" if a.theme.is_dir() else a.theme

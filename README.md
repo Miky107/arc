@@ -7,6 +7,8 @@ and a theme builder that runs on another machine.
 - `panel/arc-panel.c`: plays a bundle on the LCD. Animation strips are
   pre-encoded and spliced; the stats strip is re-encoded only when a value
   changes. About 2.3 MB RSS.
+- `panel/arc-bake.c`: build-machine tool that bakes video frames into
+  animation strips; only it links the JPEG decoder.
 - `lights/arc-lights.c`: plays a baked colour loop on the Aura controller
   through hidraw. About 0.8 MB RSS.
 - `tools/arctl_build.py`: compiles a theme folder (`<dir>/theme.toml`, kept

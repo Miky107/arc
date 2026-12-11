@@ -1,6 +1,6 @@
 #!/bin/sh
 # arctl (Mac side): build themes into profiles and ship them to arc.
-#   ./arctl bin                      compile arc-panel / arc-lights for linux/amd64
+#   ./arctl bin                      compile arc-panel / arc-lights (and the build tool arc-bake) for linux/amd64
 #   ./arctl build DIR [--out OUT]    build the theme folder DIR (anywhere) into OUT/<folder name>
 #   ./arctl deploy [HOST] [OUT]      copy players, arctl, units and the profiles in OUT
 #                                    (default build/profiles) to HOST (default arc)
@@ -19,14 +19,15 @@ build_bin() {
       | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
   fi
   mkdir -p "$here/out/bin"
-  tar -C "$here" -cf - panel/arc-panel.c lights/arc-lights.c |
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights |
   docker run --rm -i --platform linux/amd64 "$img" sh -euc '
     mkdir -p /w/out && cd /w && tar -xf -
     CFLAGS="-O2 -pipe -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -fno-plt -D_FORTIFY_SOURCE=2"
     gcc $CFLAGS -static -o out/arc-panel panel/arc-panel.c -l:libjpeg.a -lm 1>&2
     gcc $CFLAGS -static -o out/arc-lights lights/arc-lights.c 1>&2
-    strip out/arc-panel out/arc-lights
-    tar -C /w/out -cf - arc-panel arc-lights
+    gcc $CFLAGS -static -o out/arc-bake panel/arc-bake.c -l:libjpeg.a -lm 1>&2
+    strip out/arc-panel out/arc-lights out/arc-bake
+    tar -C /w/out -cf - arc-panel arc-lights arc-bake
   ' | tar -C "$here/out/bin" -xf -
   ls -la "$here/out/bin"
 }

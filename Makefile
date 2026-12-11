@@ -14,7 +14,7 @@ THEMES ?= ../arc-themes
 OUT ?= build/profiles
 HOST ?= arc
 
-BIN := out/bin/arc-panel out/bin/arc-lights
+BIN := out/bin/arc-panel out/bin/arc-lights out/bin/arc-bake
 NAMES := $(notdir $(patsubst %/theme.toml,%,$(wildcard $(THEMES)/*/theme.toml)))
 PROFILES := $(NAMES:%=$(OUT)/%/manifest.json)
 
@@ -29,9 +29,9 @@ themes:
 	  "clone your themes next to arc (../arc-themes) or pass THEMES=DIR" >&2; exit 1; }
 
 # one Docker run builds both players (no grouped targets: macOS ships make 3.81)
-out/bin/arc-panel: panel/arc-panel.c lights/arc-lights.c
+out/bin/arc-panel: $(wildcard panel/*.c panel/*.h) lights/arc-lights.c
 	./arctl bin >/dev/null
-out/bin/arc-lights: out/bin/arc-panel
+out/bin/arc-lights out/bin/arc-bake: out/bin/arc-panel
 
 $(OUT)/%/manifest.json: $(THEMES)/%/theme.toml $(BIN) tools/arctl_build.py
 	./arctl build $(THEMES)/$* --out $(OUT) >/dev/null
