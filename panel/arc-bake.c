@@ -11,6 +11,7 @@
  * It shares the strip helpers with the player (the file is included); only
  * this tool links the JPEG decoder.
  */
+#include <stdio.h> /* the player itself links no stdio; this tool does */
 #define main arc_panel_main
 #include "arc-panel.c"
 #undef main

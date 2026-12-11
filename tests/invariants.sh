@@ -34,6 +34,7 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   ./pp size $W 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true
   run ./pp sample
   run ./pp envelope
+  run ./pp textfmt glibc
   if ! ASAN_OPTIONS=detect_leaks=0 ./ppa fuzz $W 3000 1 2> fz.err | grep -E "^(PASS|FAIL)"; then
     echo "FAIL load-refuses-malformed $(grep CASE fz.err | tail -1 | cut -c6-): $(grep -m1 -E "ERROR: AddressSanitizer|runtime error" fz.err | sed "s/^.*ERROR: //;s/ on address.*//") at $(grep -m1 -E "#1 .* in " fz.err | sed "s/.* in //;s|tests/inv/../../||")"
   fi
@@ -41,6 +42,14 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   run python3 tests/inv/lights_props.py /w/arc-lights /w/build/test/profiles/full/lights/lights.bin /w/late.so /w/build/test/profiles/aurora/lights/lights.bin
   run sh tests/inv/arctl_props.sh arc/arctl full dim
 ' | tee "$out"
+# the player is shipped against musl: its own formatting and parsing are also checked against musl
+docker image inspect arc-musl:3.20 >/dev/null 2>&1 || "$here/arctl" bin >/dev/null
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel tests/inv/panel_props.c |
+docker run --rm -i --platform linux/amd64 arc-musl:3.20 sh -euc '
+  mkdir -p /w && cd /w && tar -xf -
+  gcc -O2 -w -o pp tests/inv/panel_props.c -l:libjpeg.a -lm
+  ./pp textfmt musl 2>/dev/null | grep -E "^(PASS|FAIL)" || true
+' | tee -a "$out"
 uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tests/inv/builder_props.py" | tee -a "$out" || true
 uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tests/inv/layers_props.py" | tee -a "$out" || true
 [ -x "$here/arc/arctl" ] && echo "PASS arctl-executable arc/arctl keeps its exec bit, so deploy's scp ships a runnable arctl" | tee -a "$out" \

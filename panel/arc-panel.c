@@ -24,13 +24,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <glob.h>
+#include <dirent.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include "jpegenc.h"
+#include "textfmt.h"
 
 #define FB_W 1080            /* framebuffer width = landscape height */
 #define LAND_H 1080
@@ -64,8 +65,93 @@ static volatile sig_atomic_t stopping, reload;
 static void on_term(int s) { (void)s; stopping = 1; }
 static void on_hup(int s) { (void)s; reload = 1; }
 
-static void die(const char *m) { perror(m); exit(1); }
-static int fail(const char *what, const char *detail) { fprintf(stderr, "bundle: %s %s\n", what, detail ? detail : ""); return -1; }
+/* Messages go out with write(2): the player links no stdio (textfmt.h). */
+static void die(const char *m) { tf_say(2, m, ": ", strerror(errno), "\n", NULL); exit(1); }
+static int fail(const char *what, const char *detail) { tf_say(2, "bundle: ", what, " ", detail ? detail : "", "\n", NULL); return -1; }
+
+/* dst = the strings up to NULL, joined and cut to n - 1 bytes. */
+static char *join(char *dst, size_t n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    size_t k = 0;
+    for (const char *s; (s = va_arg(ap, const char *));)
+        while (*s && k + 1 < n) dst[k++] = *s++;
+    va_end(ap);
+    dst[k] = 0;
+    return dst;
+}
+
+/* A small file (sysfs), NUL-terminated in buf[n]; 0 bytes when unreadable. */
+static ssize_t read_small(const char *path, char *buf, size_t n) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t k = fd < 0 ? 0 : read(fd, buf, n - 1);
+    if (fd >= 0) close(fd);
+    if (k < 0) k = 0;
+    buf[k] = 0;
+    return k;
+}
+
+/* Numbers from procfs, sysfs and --metrics, read without scanf/strtod. */
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || (*p >= '\t' && *p <= '\r')) p++;
+    return p;
+}
+
+/* An unsigned decimal after whitespace, as %llu reads procfs; NULL when there is no digit. */
+static const char *scan_u64(const char *p, unsigned long long *v) {
+    p = skip_ws(p);
+    if (*p < '0' || *p > '9') return NULL;
+    unsigned long long x = 0;
+    while (*p >= '0' && *p <= '9') x = x * 10 + (unsigned)(*p++ - '0');
+    *v = x;
+    return p;
+}
+
+/* [-+]digits after whitespace, as atol and strtoll read it (0 when there are none). */
+static long long parse_int(const char *p, const char **end) {
+    p = skip_ws(p);
+    int neg = *p == '-';
+    if (*p == '-' || *p == '+') p++;
+    long long x = 0;
+    while (*p >= '0' && *p <= '9') x = x * 10 + (*p++ - '0');
+    if (end) *end = p;
+    return neg ? -x : x;
+}
+
+/* [-+]digits[.digits] or nan, as strtod reads it: the digits as an integer
+ * divided by a power of ten is one correctly rounded IEEE division of two exact
+ * values, the same double strtod returns, while there are at most 15 digits. */
+static double parse_dec(const char *p, const char **end) {
+    p = skip_ws(p);
+    int neg = *p == '-';
+    if (*p == '-' || *p == '+') p++;
+    if ((p[0] | 32) == 'n' && (p[1] | 32) == 'a' && (p[2] | 32) == 'n') { if (end) *end = p + 3; return NAN; }
+    unsigned long long x = 0;
+    double scale = 1;
+    while (*p >= '0' && *p <= '9') x = x * 10 + (unsigned)(*p++ - '0');
+    if (*p == '.')
+        for (p++; *p >= '0' && *p <= '9'; p++) { x = x * 10 + (unsigned)(*p - '0'); scale *= 10; }
+    if (end) *end = p;
+    double v = (double)x / scale;
+    return neg ? -v : v;
+}
+
+/* The entries of dir named prefix*, in strcmp order (the order glob(3) gave). */
+#define MAX_NAMES 64
+static int list_names(const char *dir, const char *prefix, char names[][32]) {
+    DIR *d = opendir(dir);
+    int n = 0;
+    if (!d) return 0;
+    size_t pl = strlen(prefix);
+    for (struct dirent *e; (e = readdir(d)) && n < MAX_NAMES;) {
+        if (strncmp(e->d_name, prefix, pl) || strlen(e->d_name) >= 32) continue;
+        int k = n++;
+        while (k > 0 && strcmp(names[k - 1], e->d_name) > 0) { memcpy(names[k], names[k - 1], 32); k--; }
+        memcpy(names[k], e->d_name, strlen(e->d_name) + 1);
+    }
+    closedir(d);
+    return n;
+}
 
 /* ------------------------------ JPEG encoding ------------------------------ */
 
@@ -160,7 +246,7 @@ static void bundle_free(struct bundle *b) {
 
 static unsigned char *slurp_at(const char *dir, const char *name, size_t *len) {
     char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s/%s", dir, name);
+    join(p, sizeof p, dir, "/", name, NULL);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { fail("cannot open", p); return NULL; }
     off_t n = lseek(fd, 0, SEEK_END);
@@ -277,7 +363,7 @@ static int covered(const struct font *f, const char *s) {
 
 static int load_strips(struct bundle *b, struct region *r, const char *name) {
     char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s/%s", b->dir, name);
+    join(p, sizeof p, b->dir, "/", name, NULL);
     r->fd = open(p, O_RDONLY | O_CLOEXEC);
     if (r->fd < 0) return fail("cannot open", p);
     unsigned char head[12];
@@ -317,18 +403,6 @@ static int load_strips(struct bundle *b, struct region *r, const char *name) {
     return 0;
 }
 
-static int conv_of(const char *fmt) {
-    for (const char *p = fmt; *p; p++) {
-        if (*p != '%') continue;
-        if (p[1] == '%') { p++; continue; }
-        const char *q = p + 1;
-        while (*q && strchr("-+ #0123456789.", *q)) q++;
-        if (*q == 'd' || *q == 'f') return *q;
-        return -1;
-    }
-    return -1;
-}
-
 static int load_bundle(const char *path, struct bundle *b) {
     memset(b, 0, sizeof *b);
     for (int i = 0; i < MAX_REGIONS; i++) b->reg[i].fd = -1;
@@ -342,8 +416,8 @@ static int load_bundle(const char *path, struct bundle *b) {
     q += 4;
     uint16_t ver, lw, lh; RD(ver, q, 2);
     if (ver != BUNDLE_VERSION) {
-        char v[64];
-        snprintf(v, sizeof v, "%u (this player reads %u; rebuild the theme)", ver, BUNDLE_VERSION);
+        char v[64], n1[24], n2[24];
+        join(v, sizeof v, tf_u64(n1, ver), " (this player reads ", tf_u64(n2, BUNDLE_VERSION), "; rebuild the theme)", NULL);
         fail("panel.bin has version", v); goto out;
     }
     RD(b->fps, q, 2); RD(b->brightness, q, 1); RD(b->quality, q, 1);
@@ -363,7 +437,7 @@ static int load_bundle(const char *path, struct bundle *b) {
         if (r->kind == R_ANIM) { if (load_strips(b, r, file)) goto out; }
         else if (r->kind == R_STATS) {
             char p[PATH_MAX];
-            snprintf(p, sizeof p, "%s/%s", b->dir, file);
+            join(p, sizeof p, b->dir, "/", file, NULL);
             r->fd = open(p, O_RDONLY | O_CLOEXEC);
             if (r->fd < 0 || lseek(r->fd, 0, SEEK_END) != (off_t)r->w * FB_W * 3) { fail("bad background", p); goto out; }
             r->dirty = 1;
@@ -385,8 +459,10 @@ static int load_bundle(const char *path, struct bundle *b) {
         struct widget *w = &b->wid[i];
         if (w->type == W_TEXT) {
             if (w->ref >= MAX_FONTS || !b->fonts[w->ref].present) { fail("widget font missing", w->fmt); goto out; }
-            if (w->metric == M_CLOCK || w->metric == M_DATE) w->conv = 0;
-            else if ((w->conv = conv_of(w->fmt)) < 0) { fail("widget format needs one %d or %f", w->fmt); goto out; }
+            if (w->metric == M_CLOCK || w->metric == M_DATE) {
+                w->conv = 0;
+                if (!tf_time_ok(w->fmt)) { fail("clock/date format: a conversion this player does not support (no widths, + or E/O)", w->fmt); goto out; }
+            } else if ((w->conv = tf_num_conv(w->fmt)) < 0) { fail("widget format needs exactly one %[-+ #0][width<=99][.prec<=9]d or f", w->fmt); goto out; }
             if (!covered(&b->fonts[w->ref], w->missing)) { fail("missing text not covered", w->missing); goto out; }
         } else if (w->type == W_RING) {
             if (w->ref >= MAX_RINGS || !b->rings[w->ref].spans) { fail("widget ring missing", NULL); goto out; }
@@ -427,28 +503,20 @@ static void open_sources(void) {
     fd_mem = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
     fd_net = open("/proc/net/dev", O_RDONLY | O_CLOEXEC);
     fd_up = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
-    glob_t gl;
-    if (glob("/sys/class/hwmon/hwmon*/name", 0, NULL, &gl) == 0) {
-        for (size_t i = 0; i < gl.gl_pathc && fd_temp < 0; i++) {
-            char name[64] = {0};
-            int fd = open(gl.gl_pathv[i], O_RDONLY | O_CLOEXEC);
-            if (fd < 0) continue;
-            ssize_t n = read(fd, name, sizeof name - 1);
-            close(fd);
-            if (n > 0 && (!strncmp(name, "k10temp", 7) || !strncmp(name, "coretemp", 8) || !strncmp(name, "zenpower", 8))) {
-                char p[PATH_MAX];
-                snprintf(p, sizeof p, "%.*s/temp1_input", (int)(strlen(gl.gl_pathv[i]) - 5), gl.gl_pathv[i]);
-                fd_temp = open(p, O_RDONLY | O_CLOEXEC);
-            }
-        }
-        globfree(&gl);
+    char hw[MAX_NAMES][32], p[PATH_MAX], name[64];
+    int nh = list_names("/sys/class/hwmon", "hwmon", hw);
+    for (int i = 0; i < nh && fd_temp < 0; i++) {
+        if (read_small(join(p, sizeof p, "/sys/class/hwmon/", hw[i], "/name", NULL), name, sizeof name) > 0 &&
+            (!strncmp(name, "k10temp", 7) || !strncmp(name, "coretemp", 8) || !strncmp(name, "zenpower", 8)))
+            fd_temp = open(join(p, sizeof p, "/sys/class/hwmon/", hw[i], "/temp1_input", NULL), O_RDONLY | O_CLOEXEC);
     }
 }
 
 static void sample(struct metrics *m) {
     read0(fd_stat);
     unsigned long long v[8] = {0};
-    sscanf(rbuf, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+    const char *q = strncmp(rbuf, "cpu", 3) ? NULL : rbuf + 3; /* as sscanf "cpu %llu ...": up to 8 fields */
+    for (int i = 0; i < 8 && q; i++) q = scan_u64(q, &v[i]);
     unsigned long long total = 0;
     for (int i = 0; i < 8; i++) total += v[i];
     unsigned long long busy = total - v[3] - v[4];
@@ -460,12 +528,12 @@ static void sample(struct metrics *m) {
 
     read0(fd_mem);
     unsigned long long mt = 0, ma = 0;
-    char *p = strstr(rbuf, "MemTotal:"); if (p) mt = strtoull(p + 9, NULL, 10);
-    p = strstr(rbuf, "MemAvailable:"); if (p) ma = strtoull(p + 13, NULL, 10);
+    char *p = strstr(rbuf, "MemTotal:"); if (p) scan_u64(p + 9, &mt);
+    p = strstr(rbuf, "MemAvailable:"); if (p) scan_u64(p + 13, &ma);
     m->v[M_RAM] = mt ? 100.0 * (mt - ma) / mt : 0;
 
     m->v[M_TEMP] = NAN;
-    if (read0(fd_temp) > 0) m->v[M_TEMP] = atol(rbuf) / 1000.0;
+    if (read0(fd_temp) > 0) m->v[M_TEMP] = parse_int(rbuf, NULL) / 1000.0;
 
     read0(fd_net);
     unsigned long long rx = 0, tx = 0;
@@ -475,8 +543,10 @@ static void sample(struct metrics *m) {
         if (!colon) break;
         char *name = line; while (*name == ' ') name++;
         if (strncmp(name, "lo:", 3)) {
-            unsigned long long r, t, s;
-            if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu", &r, &s, &s, &s, &s, &s, &s, &s, &t) == 9) { rx += r; tx += t; }
+            unsigned long long f[9];
+            const char *q = colon + 1; /* as sscanf with nine %llu: received bytes first, sent bytes ninth */
+            for (int i = 0; i < 9 && q; i++) q = scan_u64(q, &f[i]);
+            if (q) { rx += f[0]; tx += f[8]; }
         }
         line = strchr(line, '\n');
     }
@@ -495,7 +565,7 @@ static void sample(struct metrics *m) {
         m->v[M_DISK] = 100.0 * used / (used + avail);
     }
     read0(fd_up);
-    m->v[M_UPTIME_H] = atof(rbuf) / 3600.0;
+    m->v[M_UPTIME_H] = parse_dec(rbuf, NULL) / 3600.0;
     m->now = time(NULL);
 }
 
@@ -520,13 +590,12 @@ static void sample_worst(struct metrics *m, int k) {
 static void widget_text(const struct widget *w, const struct metrics *m, char *out, size_t n) {
     if (w->metric == M_CLOCK || w->metric == M_DATE) {
         struct tm tm; localtime_r(&m->now, &tm);
-        if (!strftime(out, n, w->fmt, &tm)) out[0] = 0;
+        tf_time(out, n, w->fmt, &tm);
         return;
     }
     double v = m->v[w->metric];
-    if (isnan(v)) { snprintf(out, n, "%s", w->missing); return; }
-    if (w->conv == 'd') snprintf(out, n, w->fmt, (int)lround(v));
-    else snprintf(out, n, w->fmt, v);
+    if (isnan(v)) { join(out, n, w->missing, NULL); return; }
+    tf_number(out, n, w->fmt, v, w->conv == 'd' ? (int)lround(v) : 0);
 }
 
 static int widget_pct(const struct widget *w, const struct metrics *m) {
@@ -644,7 +713,7 @@ static void draw_bar(int y0, const struct widget *w, const struct placed *p) {
 /* What a widget shows, as text: its string, or its percentage. Equal keys draw equal pixels. */
 static void widget_key(const struct widget *w, const struct metrics *m, char *t, size_t n) {
     if (w->type == W_TEXT) widget_text(w, m, t, n);
-    else snprintf(t, n, "%d", widget_pct(w, m));
+    else { char d[24]; join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), NULL); }
 }
 
 /* Mark regions whose widgets would show something different. */
@@ -930,7 +999,7 @@ struct panel_info { int answered, w, h, on; };
 
 static int json_int(const char *j, const char *key) {
     const char *p = strstr(j, key);
-    return p ? atoi(p + strlen(key)) : -1;
+    return p ? (int)parse_int(p + strlen(key), NULL) : -1;
 }
 
 static void raw_tty(int fd) {
@@ -984,21 +1053,13 @@ static struct panel_info query(const char *port) {
 
 /* Every CDC-ACM port of a HONGTAI screen (USB 33c3:7792). */
 static int hongtai_ports(char ports[][32], int max) {
-    glob_t gl;
-    int n = 0;
-    if (glob("/dev/ttyACM*", 0, NULL, &gl) != 0) return 0;
-    for (size_t i = 0; i < gl.gl_pathc && n < max; i++) {
-        const char *name = gl.gl_pathv[i] + 5;
-        char p[PATH_MAX], id[2][8] = {{0}};
-        static const char *f[2] = {"idVendor", "idProduct"};
-        for (int k = 0; k < 2; k++) {
-            snprintf(p, sizeof p, "/sys/class/tty/%s/device/../%s", name, f[k]);
-            FILE *fp = fopen(p, "re");
-            if (fp) { if (!fgets(id[k], sizeof id[k], fp)) id[k][0] = 0; fclose(fp); }
-        }
-        if (!strncmp(id[0], "33c3", 4) && !strncmp(id[1], "7792", 4)) snprintf(ports[n++], 32, "%s", gl.gl_pathv[i]);
+    char tty[MAX_NAMES][32], p[PATH_MAX], id[2][8];
+    int n = 0, nt = list_names("/dev", "ttyACM", tty);
+    for (int i = 0; i < nt && n < max; i++) {
+        read_small(join(p, sizeof p, "/sys/class/tty/", tty[i], "/device/../idVendor", NULL), id[0], sizeof id[0]);
+        read_small(join(p, sizeof p, "/sys/class/tty/", tty[i], "/device/../idProduct", NULL), id[1], sizeof id[1]);
+        if (!strncmp(id[0], "33c3", 4) && !strncmp(id[1], "7792", 4)) join(ports[n++], 32, "/dev/", tty[i], NULL);
     }
-    globfree(&gl);
     return n;
 }
 
@@ -1018,22 +1079,23 @@ static void open_panel(const char *port, int w, int h) {
         fake_port = 1;
         tty = open(port, O_WRONLY | O_TRUNC | O_CLOEXEC);
         if (tty < 0) die(port);
-        fprintf(stderr, "test port %s\n", port);
+        tf_say(2, "test port ", port, "\n", NULL);
         return;
     }
     for (int attempt = 0; attempt < 2 && !stopping; attempt++) {
         char ports[8][32];
         int n = port ? 1 : hongtai_ports(ports, 8), restarted = 0;
-        if (port) snprintf(ports[0], sizeof ports[0], "%s", port);
+        if (port) join(ports[0], sizeof ports[0], port, NULL);
         for (int i = 0; i < n; i++) {
             struct panel_info in = query(ports[i]);
             if (tty < 0) continue;
             if (in.answered && in.w == w && in.h == h) {
-                if (in.on) { fprintf(stderr, "panel %s (%dx%d)\n", ports[i], w, h); return; }
-                if (attempt == 0) { fprintf(stderr, "panel %s is off; restarting it\n", ports[i]); restart_open_screen(); restarted = 1; break; }
+                char a[24], c[24];
+                if (in.on) { tf_say(2, "panel ", ports[i], " (", tf_u64(a, w), "x", tf_u64(c, h), ")\n", NULL); return; }
+                if (attempt == 0) { tf_say(2, "panel ", ports[i], " is off; restarting it\n", NULL); restart_open_screen(); restarted = 1; break; }
             }
             if (!in.answered && attempt == 0) { /* older firmware: a blanked screen answers nothing */
-                fprintf(stderr, "%s silent; restarting it\n", ports[i]);
+                tf_say(2, ports[i], " silent; restarting it\n", NULL);
                 restart_open_screen();
                 restarted = 1;
                 continue;
@@ -1042,7 +1104,8 @@ static void open_panel(const char *port, int w, int h) {
         }
         if (!restarted) break;
     }
-    fprintf(stderr, "no %dx%d HONGTAI panel found\n", w, h);
+    char a[24], c[24];
+    tf_say(2, "no ", tf_u64(a, w), "x", tf_u64(c, h), " HONGTAI panel found\n", NULL);
     exit(1);
 }
 
@@ -1066,7 +1129,8 @@ static int write_once(struct bundle *b, const char *out) {
     if (fd < 0) die(out);
     emit(fd, pc, cnt);
     close(fd);
-    printf("{\"bytes\":%zu}\n", len);
+    char d[24];
+    tf_say(1, "{\"bytes\":", tf_u64(d, len), "}\n", NULL);
     return 0;
 }
 
@@ -1093,7 +1157,8 @@ static int check(const char *dir) {
         }
     }
     worst = fixed;
-    printf("{\"worst_frame\":%zu,\"budget\":%d,\"ok\":%s}\n", worst, MAX_FRAME, worst <= MAX_FRAME ? "true" : "false");
+    char d1[24], d2[24];
+    tf_say(1, "{\"worst_frame\":", tf_u64(d1, worst), ",\"budget\":", tf_u64(d2, MAX_FRAME), ",\"ok\":", worst <= MAX_FRAME ? "true" : "false", "}\n", NULL);
     return worst <= MAX_FRAME ? 0 : 1;
 }
 
@@ -1111,7 +1176,7 @@ static int run(int argc, char **argv) {
     }
     if (!dir) {
         const char *home = getenv("HOME");
-        snprintf(def, sizeof def, "%s/.local/share/arc/current/panel", home ? home : ".");
+        join(def, sizeof def, home ? home : ".", "/.local/share/arc/current/panel", NULL);
         dir = def;
     }
     struct sigaction sa = {0};
@@ -1126,9 +1191,9 @@ static int run(int argc, char **argv) {
     open_sources();
     struct metrics m = {0};
     if (fixed) {
-        char *e = (char *)fixed;
-        for (int k = 0; k < M_COUNT; k++) m.v[k] = strtod(e, &e), e += *e == ',';
-        m.now = (time_t)strtoll(e, NULL, 10);
+        const char *e = fixed;
+        for (int k = 0; k < M_COUNT; k++) m.v[k] = parse_dec(e, &e), e += *e == ',';
+        m.now = (time_t)parse_int(e, NULL);
     } else { sample(&m); usleep(200000); sample(&m); }
     if (load_bundle(dir, b) || prime(b, &m)) return 1;
     if (once) return write_once(b, once);
@@ -1153,15 +1218,15 @@ static int run(int argc, char **argv) {
                 struct bundle *old = b; b = spare; spare = old;
                 bundle_free(spare);
                 set_brightness(b->brightness);
-                fprintf(stderr, "reloaded %s\n", b->dir);
+                tf_say(2, "reloaded ", b->dir, "\n", NULL);
             } else {
                 bundle_free(spare);
-                fprintf(stderr, "reload refused; keeping %s\n", b->dir);
+                tf_say(2, "reload refused; keeping ", b->dir, "\n", NULL);
             }
         }
         int cnt; uint32_t s;
         size_t jlen = assemble(b, pc + 1, &cnt, &s);
-        if (!jlen || jlen > MAX_FRAME) { fprintf(stderr, "frame error (%zu bytes)\n", jlen); return 1; }
+        if (!jlen || jlen > MAX_FRAME) { char d[24]; tf_say(2, "frame error (", tf_u64(d, jlen), " bytes)\n", NULL); return 1; }
         uint32_t jl = (uint32_t)jlen;
         memcpy(lenb, &jl, 4);
         s += lenb[0] + lenb[1] + lenb[2] + lenb[3];
@@ -1189,13 +1254,14 @@ static int run(int argc, char **argv) {
     }
     if (keep_on_exit) write_all(CLEAR, sizeof CLEAR);
     else screen_off();
-    fprintf(stderr, "stopping after %llu frames%s\n", frames, keep_on_exit ? "" : "; screen off");
+    char d[24];
+    tf_say(2, "stopping after ", tf_u64(d, frames), " frames", keep_on_exit ? "" : "; screen off", "\n", NULL);
     return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "check")) return check(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
-    fprintf(stderr, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH]] | check DIR\n");
+    tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH]] | check DIR\n", NULL);
     return 2;
 }

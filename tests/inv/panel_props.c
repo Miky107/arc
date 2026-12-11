@@ -786,6 +786,145 @@ static int cmd_fuzz(const char *src, long iters, unsigned seed) {
     return 0;
 }
 
+/* -------------------------------------------------------------- textfmt */
+
+static const char *pick(const char *const *a, size_t n) { return a[rnd() % n]; }
+#define PICK(a) pick(a, sizeof a / sizeof *a)
+
+static void gen_numfmt(char *f) {
+    static const char *const lit[] = {"x", " ", "%%", "Mb/s", "\xc2\xb0", "up ", "h", "-", "."};
+    char *p = f;
+    for (int i = rnd() % 3; i > 0; i--) p += sprintf(p, "%s", PICK(lit));
+    *p++ = '%';
+    for (int i = rnd() % 4; i > 0; i--) *p++ = "-+ #0"[rnd() % 5];
+    if (rnd() % 3) { unsigned w = rnd() % (rnd() % 2 ? 10 : 100); if (w) p += sprintf(p, "%u", w); }
+    if (rnd() % 3 == 0) { *p++ = '.'; if (rnd() % 4) p += sprintf(p, "%u", rnd() % 10); }
+    *p++ = rnd() % 2 ? 'd' : 'f';
+    for (int i = rnd() % 3; i > 0; i--) p += sprintf(p, "%s", PICK(lit));
+    *p = 0;
+}
+
+static double gen_double(void) {
+    static const double sp[] = {0.0, -0.0, 0.5, 1.5, 2.5, -2.5, 0.125, 0.375, 9.995, 99.95, 0.05, 1e22, 1e23,
+                                9007199254740993.0, 1.7976931348623157e308, 2.2250738585072014e-308, 4.9e-324,
+                                123456789.5, 0.0049999999999999999, 37.45, 54.25};
+    double v; uint64_t b;
+    switch (rnd() % 7) {
+    case 0: return ((double)rnd() / 4294967296.0 * 2 - 1) * 1e6;
+    case 1: return (rnd() % 2 ? -1 : 1) * (double)(rnd() % 100000) / (double)(1u << (rnd() % 12)); /* binary ties */
+    case 2: { double d = 1; for (unsigned i = rnd() % 8; i; i--) d *= 10; return (rnd() % 2 ? -1 : 1) * (double)(rnd() % 10000000) / d; }
+    case 3: do { b = (uint64_t)rnd() << 32 | rnd(); memcpy(&v, &b, 8); } while (!isfinite(v)); return v;
+    case 4: return sp[rnd() % (sizeof sp / sizeof *sp)];
+    case 5: return rnd() % 2 ? INFINITY : rnd() % 2 ? -INFINITY : rnd() % 2 ? NAN : -NAN;
+    default: return (double)(int32_t)rnd();
+    }
+}
+
+static int gen_int(void) {
+    switch (rnd() % 4) {
+    case 0: return (int32_t)rnd();
+    case 1: return (int)(rnd() % 200) - 100;
+    case 2: return rnd() % 2 ? INT_MIN : INT_MAX;
+    default: return (int)(rnd() % 100000);
+    }
+}
+
+static void gen_timefmt(char *f) {
+    static const char *const lit[] = {" ", ":", "/", "-", "at ", "\xc2\xb0", "%%", "%n", "%t"};
+    const char *conv = "aAbBcCdDeFgGhHIjmMprRsStTuUVwWxXyYzZ", *num = "CdegGHIjmMsSuUVwWyY";
+    char *p = f;
+    for (int i = 1 + rnd() % 4; i > 0; i--) {
+        if (rnd() % 3 == 0) { p += sprintf(p, "%s", PICK(lit)); continue; }
+        *p++ = '%';
+        if (rnd() % 3 == 0) { *p++ = "-_0"[rnd() % 3]; *p++ = num[rnd() % strlen(num)]; }
+        else *p++ = conv[rnd() % strlen(conv)];
+    }
+    *p = 0;
+}
+
+static int cmd_textfmt(const char *libc) {
+    char name[64], first[256] = "";
+    long cases = 0, bad = 0;
+    /* numbers: tf_number against snprintf, every format the loader accepts */
+    for (int i = 0; i < 200000; i++) {
+        char f[64], a[128], b[128];
+        gen_numfmt(f);
+        int conv = tf_num_conv(f);
+        if (conv < 0) continue;
+        size_t n = rnd() % 4 ? 48 : 1 + rnd() % 64;
+        double v = gen_double(); int iv = gen_int();
+        memset(a, 'A', sizeof a); memset(b, 'B', sizeof b);
+        tf_number(a, n, f, v, iv);
+        if (conv == 'd') snprintf(b, n, f, iv); else snprintf(b, n, f, v);
+        cases++;
+        if (strcmp(a, b) && !bad++)
+            snprintf(first, sizeof first, "\"%s\" n=%zu %s: \"%s\" vs \"%s\"", f, n, conv == 'd' ? "int" : "double", a, b);
+    }
+    snprintf(name, sizeof name, "textfmt-number-%s", libc);
+    PROP(name, bad == 0 && cases > 100000, "%ld random widget number formats (flags -+ #0, width, precision, d|f, literals, %%%%) and values (binary and decimal ties, -0, subnormal, huge, inf, nan, INT_MIN): tf_number equals %s snprintf, truncation included%s%s",
+         cases, libc, bad ? "; first: " : "", first);
+    /* time: tf_time against strftime in several POSIX zones (no tzdata needed) */
+    static const char *const zones[] = {"UTC0", "EST5EDT,M3.2.0,M11.1.0", "<-05>5", "IST-5:30", "<+1345>-13:45<+1445>,M9.5.0/2:45,M4.1.0/3:45", "CET-1CEST,M3.5.0,M10.5.0/3"};
+    cases = 0; bad = 0; first[0] = 0;
+    for (size_t z = 0; z < sizeof zones / sizeof *zones; z++) {
+        setenv("TZ", zones[z], 1); tzset();
+        for (int i = 0; i < 40000; i++) {
+            char f[64], a[128], b[128];
+            gen_timefmt(f);
+            if (!tf_time_ok(f)) { if (!bad++) snprintf(first, sizeof first, "generated format \"%s\" refused", f); continue; }
+            time_t t;
+            if (rnd() % 2) t = (time_t)rnd() + (rnd() % 2 ? 0 : 0x80000000LL); /* 1970..2106 */
+            else { /* around new year: ISO week edges */
+                struct tm s = {0}; s.tm_year = 70 + rnd() % 130; s.tm_mon = rnd() % 2 ? 11 : 0; s.tm_mday = s.tm_mon ? 24 + rnd() % 8 : 1 + rnd() % 8; s.tm_hour = rnd() % 24;
+                t = timegm(&s);
+            }
+            struct tm tm; localtime_r(&t, &tm);
+            size_t n = rnd() % 4 ? 48 : 1 + rnd() % 64;
+            size_t ra = tf_time(a, n, f, &tm), rb = strftime(b, n, f, &tm);
+            cases++;
+            if ((ra != rb || (rb && strcmp(a, b))) && !bad++)
+                snprintf(first, sizeof first, "TZ=%s t=%lld \"%s\" n=%zu: %zu \"%s\" vs %zu \"%s\"", zones[z], (long long)t, f, n, ra, ra ? a : "", rb, rb ? b : "");
+        }
+    }
+    snprintf(name, sizeof name, "textfmt-time-%s", libc);
+    PROP(name, bad == 0, "%ld random clock/date formats (every supported conversion, pad flags - _ 0 on numbers, literals) over 1970..2106 and every new year's week in 1970..2099, in 6 POSIX zones (DST, half and 45-minute offsets): tf_time equals %s strftime (length and text, 0 when it does not fit)%s%s",
+         cases, libc, bad ? "; first: " : "", first);
+    /* parsing: scan_u64 / parse_int / parse_dec against sscanf %%llu / strtoll / strtod */
+    cases = 0; bad = 0; first[0] = 0;
+    for (int i = 0; i < 200000; i++) {
+        char in[80], *p = in;
+        for (int k = rnd() % 3; k > 0; k--) *p++ = " \t\n"[rnd() % 3];
+        int kind = rnd() % 3, nd = 1 + rnd() % (kind == 2 ? 15 : 18);
+        if (kind && rnd() % 3 == 0) *p++ = rnd() % 2 ? '-' : '+';
+        int dot = kind == 2 && rnd() % 2 ? (int)(rnd() % (nd + 1)) : -1;
+        for (int k = 0; k < nd; k++) { if (k == dot) *p++ = '.'; *p++ = (char)('0' + rnd() % 10); }
+        if (kind == 2 && rnd() % 20 == 0) { p = in; p += sprintf(p, "%snan", rnd() % 2 ? "-" : ""); }
+        p += sprintf(p, "%s", rnd() % 2 ? " 12" : rnd() % 2 ? ":x" : "");
+        *p = 0;
+        int ok = 1;
+        if (kind == 0) {
+            unsigned long long x = 0, y = 0;
+            const char *e = scan_u64(in, &x);
+            int r = sscanf(in, "%llu", &y);
+            ok = (e != NULL) == (r == 1) && (!e || x == y);
+        } else if (kind == 1) {
+            const char *e; char *e2;
+            long long x = parse_int(in, &e), y = strtoll(in, &e2, 10);
+            ok = x == y && e == e2;
+        } else {
+            const char *e; char *e2;
+            double x = parse_dec(in, &e), y = strtod(in, &e2);
+            ok = e == e2 && ((isnan(x) && isnan(y)) || !memcmp(&x, &y, sizeof x));
+        }
+        cases++;
+        if (!ok && !bad++) snprintf(first, sizeof first, "kind %d \"%s\"", kind, in);
+    }
+    snprintf(name, sizeof name, "parse-numbers-%s", libc);
+    PROP(name, bad == 0, "%ld procfs-style numbers (whitespace, sign, up to 18 digits; decimals up to 15 digits, nan; trailing text): scan_u64, parse_int and parse_dec equal %s sscanf %%llu, strtoll and strtod (value, bits and end)%s%s",
+         cases, libc, bad ? "; first: " : "", first);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 3 && !strcmp(argv[1], "jpeg")) cmd_jpeg(argv[2]);
@@ -795,6 +934,7 @@ int main(int argc, char **argv) {
     else if (argc >= 3 && !strcmp(argv[1], "size")) cmd_size(argv[2]);
     else if (argc >= 2 && !strcmp(argv[1], "sample")) cmd_sample();
     else if (argc >= 2 && !strcmp(argv[1], "envelope")) cmd_envelope();
+    else if (argc >= 3 && !strcmp(argv[1], "textfmt")) cmd_textfmt(argv[2]);
     else if (argc >= 4 && !strcmp(argv[1], "frame")) return cmd_frame(argv[2], argv[3]);
     else if (argc >= 5 && !strcmp(argv[1], "fuzz")) cmd_fuzz(argv[2], atol(argv[3]), (unsigned)atoi(argv[4]));
     else { fprintf(stderr, "usage: see the header\n"); return 2; }
