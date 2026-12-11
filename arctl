@@ -49,7 +49,11 @@ case $cmd in
       n=$(basename "$p")
       ssh "$host" "rm -rf ~/.local/share/arc/profiles/.$n.new && mkdir -p ~/.local/share/arc/profiles/.$n.new"
       # unchanged files are hard-linked from the live profile, so only changes cross the link
-      push --link-dest="../$n" "$p" "$host:.local/share/arc/profiles/.$n.new/"
+      if ssh "$host" "[ -d ~/.local/share/arc/profiles/$n ]"; then
+        push --link-dest="../$n" "$p" "$host:.local/share/arc/profiles/.$n.new/"
+      else
+        push "$p" "$host:.local/share/arc/profiles/.$n.new/"
+      fi
       # swap in place so a running player never sees a half-copied profile
       ssh "$host" "cd ~/.local/share/arc/profiles && { [ -e $n ] && mv $n .$n.old || true; } && mv .$n.new $n && rm -rf .$n.old"
     done
