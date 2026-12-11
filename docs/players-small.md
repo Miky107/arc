@@ -163,3 +163,65 @@ Before trusting it on the device, check:
 
 The 6.67" panel's path depends on none of this. Its bundle carries the same
 values the player had as constants, and its frame is pinned.
+
+## arc-lights: only the windows that changed
+
+On arc, arc-lights used about 8 ms/s of CPU, 91 % of it kernel time in about
+200 hidraw writes per second. Each write is one 65-byte report, and 25 fps ×
+4 strips × 2 windows of 20 LEDs makes 200. The player already skipped a strip
+equal to what the controller held. It now also skips a strip's windows that
+are equal, except the last one. The last window carries the apply flag, and
+OpenRGB only ever applies there (`SendDirect` in `AsusAuraUSBController.cpp`).
+Every 5 s it sends every window once. The `[lights] fps` key now also takes
+values such as 12.5 (ARCL version 2, only for fps that are not whole). See
+`docs/lights.md`, "Frame rate" and "What the player sends".
+
+**Nothing visible changes.** `lights-same-frames-as-reference` replays both
+this player and the one at `2fc9f8b` through a fake hidraw onto a controller
+model. After every frame the two leave the controller showing identical
+colours, which are also the table's frame. `lights-packets` checks the exact
+stream over a whole loop (`docs/invariants.md`).
+
+**Writes per second over a whole loop** (exact, from the replay):
+
+| table | main | this branch |
+|---|---|---|
+| fixture `full` (every window changes every frame) | 200.0 | 200.0 |
+| fixture `aurora` = real `winter` (byte-identical table, `da029f94…`) | 198.5 | 188.3 (−5.1 %) |
+| real `blossom` (simulated from its table, without the refresh) | 199.3 | 191.3 (−4.0 %) |
+
+At 25 fps a moving effect changes nearly every window every frame, so the
+window diff saves little. The frame rate is the lever. It is the theme's
+choice (`docs/lights.md`).
+
+**Local measurement** (`MODES=lights-file PROFILE=… bench/local.sh BASE CAND 5 30`,
+Docker linux/amd64 under Rosetta, 5 rounds × 30 s, medians with the round
+range; base = main `2fc9f8b`):
+
+| table, candidate | main writes/s | branch writes/s | main CPU ms/s | branch CPU ms/s |
+|---|---|---|---|---|
+| `full`, 25 fps | 201.1 | 200.8 | 1.20 [0.39–3.14] | 2.33 [0.39–3.14] |
+| `aurora`, 25 fps | 200.9 | 190.2 | 0.83 [0.67–1.31] | 1.13 [0.66–1.46] |
+| `aurora` rebuilt at 12.5 fps | 200.9 | 95.9 | 2.90 [2.68–3.33] | 1.53 [1.12–1.65] |
+| `aurora` rebuilt at 10 fps | 200.9 | 77.0 | 1.82 [1.23–2.97] | 0.61 [0.39–1.26] |
+
+How to read the table:
+- The writes/s figures cover seconds 3–33 of the loop. That is why `aurora`
+  at 25 fps reads 190 here and 188.3 over the whole loop.
+- The CPU column does not resolve a 5 % change. Main's own median moves from
+  0.83 to 2.90 ms/s between runs of the same binary and table. Writing to a
+  regular file is also far cheaper than a hidraw write through USB.
+- Only the large reductions, at 10 and 12.5 fps, show up in CPU.
+
+**Expected on arc** (inferred, not measured: arc was not used). Kernel time
+there is 91 % and follows the writes, and user time follows the frames. The
+estimates are 8 ms/s × (0.91 × write ratio + 0.09 × frame ratio):
+- `winter` at 25 fps: about 7.6 ms/s, 0.4 ms/s less.
+- A theme at 12.5 fps: about 3.9 ms/s.
+- A theme at 10 fps: about 3.1 ms/s.
+
+**Not done (unproven on hardware).** Setting the apply flag on the last
+*changed* window, instead of always sending the strip's last window, would
+bring `winter` to 177.3 writes/s (−10.7 %). OpenRGB never applies on any other
+window, so whether the controller shows the strip after such a packet is
+unknown. One look at the fans with such a build would settle it.
