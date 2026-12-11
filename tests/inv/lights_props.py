@@ -1,12 +1,13 @@
 """arc-lights properties: packets replayed onto a model of the Aura controller (test container).
 
-    python3 lights_props.py ARC_LIGHTS WINTER_LIGHTS_BIN SIGSUSPEND_SHIM.so
+    python3 lights_props.py ARC_LIGHTS WINTER_LIGHTS_BIN SIGSUSPEND_SHIM.so [MORE_LIGHTS_BIN ...]
 
-Prints one PASS/FAIL line per property.
+Prints one PASS/FAIL line per property. The table properties (packets, seamless
+loop) also run on each MORE_LIGHTS_BIN, named after its profile.
 """
 import os, pty, signal, struct, subprocess, sys, tempfile, time, tty
 
-BIN, WINTER, SHIM = sys.argv[1], sys.argv[2], sys.argv[3]
+BIN, WINTER, SHIM, MORE = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 failures = 0
 work = tempfile.mkdtemp()
 
@@ -52,55 +53,63 @@ class Model:
 
 
 hdr = struct.Struct("<HHBBHI")
-lb = open(WINTER, "rb").read()
-fps, zones, off, leds, frames = hdr.unpack_from(lb, 4)[1:]
-fb = zones * leds * 3
-table = [lb[16 + k * fb:16 + (k + 1) * fb] for k in range(frames)]
 
-# ---------------------------------------------------------------- packet layout over one full loop (+1 frame: the wrap)
-out = os.path.join(work, "loop.pkts")
-open(out, "wb").close()
-r = subprocess.run([BIN, "--bundle", os.path.dirname(WINTER), "--hidraw", out, "--frames", str(frames + 1)], capture_output=True, text=True)
-pk, rem = packets(out)
-init, rest = pk[:1 + zones], pk[1 + zones:]
-errs = []
-if rem:
-    errs.append(f"{rem} trailing bytes")
-if init[0][:5] != bytes([0xEC, 0x52, 0x53, 0, 1]) or any(p[:2] != b"\xec\x35" or p[5] != 0xFF for p in init[1:]):
-    errs.append("init sequence")
-it = iter(rest)
-prev = None
-sent = skipped = 0
-model = Model()
-for k in list(range(frames)) + [0]:
-    cur = table[k]
-    for z in range(zones):
-        want = cur[z * leds * 3:(z + 1) * leds * 3]
-        if prev is not None and prev[z * leds * 3:(z + 1) * leds * 3] == want:
-            skipped += 1
-            continue
-        for o in range(0, leds, 20):
-            p = next(it, None)
-            n = min(20, leds - o)
-            if p is None or p[:2] != b"\xec\x40" or p[2] & 0x7F != z or p[3] != o or p[4] != n:
-                errs.append(f"frame {k} zone {z} offset {o}: {p[:5].hex() if p else 'missing'}"); break
-            if bool(p[2] & 0x80) != (o + n >= leds):
-                errs.append(f"apply flag at frame {k} zone {z} offset {o}")
-            if any(p[5 + n * 3:]):
-                errs.append("bytes after the colours")
-            model.feed(p)
-            sent += 1
-        if bytes(model.ch[z][:leds * 3]) != want:
-            errs.append(f"model differs after frame {k} zone {z}")
-    prev = cur
-extra = sum(1 for _ in it)
-prop("lights-packets", not errs and extra == 0 and r.returncode == 0,
-     f"{frames} frames + wrap: {sent} colour packets, all <=20 LEDs, apply flag only on each strip's last, model equals the table; "
-     f"{skipped} unchanged strips sent nothing; {extra} unexpected packets{'; ' + errs[0] if errs else ''}")
 
-step = max(max(abs(a - b) for a, b in zip(table[k], table[k + 1])) for k in range(frames - 1))
-seam = max(abs(a - b) for a, b in zip(table[-1], table[0]))
-prop("lights-seamless-loop", seam <= step, f"last->first frame step {seam} <= largest step inside the loop {step} (per channel, 0..255)")
+def table_props(path, tag):
+    suffix = "" if tag == "winter" else f"[{tag}]"
+    lb = open(path, "rb").read()
+    fps, zones, off, leds, frames = hdr.unpack_from(lb, 4)[1:]
+    fb = zones * leds * 3
+    table = [lb[16 + k * fb:16 + (k + 1) * fb] for k in range(frames)]
+
+    # ---------------------------------------------------------------- packet layout over one full loop (+1 frame: the wrap)
+    out = os.path.join(work, tag + ".loop.pkts")
+    open(out, "wb").close()
+    r = subprocess.run([BIN, "--bundle", os.path.dirname(path), "--hidraw", out, "--frames", str(frames + 1)], capture_output=True, text=True)
+    pk, rem = packets(out)
+    init, rest = pk[:1 + zones], pk[1 + zones:]
+    errs = []
+    if rem:
+        errs.append(f"{rem} trailing bytes")
+    if init[0][:5] != bytes([0xEC, 0x52, 0x53, 0, 1]) or any(p[:2] != b"\xec\x35" or p[5] != 0xFF for p in init[1:]):
+        errs.append("init sequence")
+    it = iter(rest)
+    prev = None
+    sent = skipped = 0
+    model = Model()
+    for k in list(range(frames)) + [0]:
+        cur = table[k]
+        for z in range(zones):
+            want = cur[z * leds * 3:(z + 1) * leds * 3]
+            if prev is not None and prev[z * leds * 3:(z + 1) * leds * 3] == want:
+                skipped += 1
+                continue
+            for o in range(0, leds, 20):
+                p = next(it, None)
+                n = min(20, leds - o)
+                if p is None or p[:2] != b"\xec\x40" or p[2] & 0x7F != z or p[3] != o or p[4] != n:
+                    errs.append(f"frame {k} zone {z} offset {o}: {p[:5].hex() if p else 'missing'}"); break
+                if bool(p[2] & 0x80) != (o + n >= leds):
+                    errs.append(f"apply flag at frame {k} zone {z} offset {o}")
+                if any(p[5 + n * 3:]):
+                    errs.append("bytes after the colours")
+                model.feed(p)
+                sent += 1
+            if bytes(model.ch[z][:leds * 3]) != want:
+                errs.append(f"model differs after frame {k} zone {z}")
+        prev = cur
+    extra = sum(1 for _ in it)
+    prop("lights-packets" + suffix, not errs and extra == 0 and r.returncode == 0,
+         f"{frames} frames + wrap: {sent} colour packets, all <=20 LEDs, apply flag only on each strip's last, model equals the table; "
+         f"{skipped} unchanged strips sent nothing; {extra} unexpected packets{'; ' + errs[0] if errs else ''}")
+
+    step = max(max(abs(a - b) for a, b in zip(table[k], table[k + 1])) for k in range(frames - 1))
+    seam = max(abs(a - b) for a, b in zip(table[-1], table[0]))
+    prop("lights-seamless-loop" + suffix, seam <= step, f"last->first frame step {seam} <= largest step inside the loop {step} (per channel, 0..255)")
+
+
+for path in [WINTER] + MORE:
+    table_props(path, os.path.basename(os.path.dirname(os.path.dirname(path))))
 
 # ---------------------------------------------------------------- 8-bit offsets: largest accepted strip, and refusal above it
 big = bundle("big", 1, 120, [bytes([1, 2, 3]) * 120])

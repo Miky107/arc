@@ -32,6 +32,13 @@ that names them, and a remote source is `{ url, sha256 }`, fetched once into
 the build cache and checked. `extends = "../winter/theme.toml"` inherits a
 theme and overrides parts of it (see `themes/night`).
 
+Fan effects are declared in the theme as a stack of layers (solid, gradient,
+wave, breath, glints) with palettes, blend modes and periods that snap to the
+loop; winter's aurora is three of them and `themes/glacier` is a small example.
+A theme may instead ship `effect.py`, which runs on the build machine only with
+`run_effect_py = true` in its own theme.toml. Schema and the trust boundary:
+`docs/lights.md`.
+
 ## Checks
 
 - `tests/run.sh`: builds everything, runs the invariants (`docs/invariants.md`)

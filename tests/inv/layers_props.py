@@ -1,0 +1,232 @@
+"""Light-layer properties (Mac): the maths of [[lights.layers]], the effect.py opt-in, and a layered theme's table.
+
+    uv run --with pillow==13.0.0 python tests/inv/layers_props.py
+
+Prints one PASS/FAIL line per property. The player-side replay of the layered
+example's table is in lights_props.py (run by tests/invariants.sh).
+"""
+import hashlib
+import math
+import random
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+import arctl_build as ab  # noqa: E402
+
+failures = 0
+work = Path(tempfile.mkdtemp())
+
+
+def prop(name, ok, detail):
+    global failures
+    print(f"{'PASS' if ok else 'FAIL'} {name} {detail}", flush=True)
+    failures += 0 if ok else 1
+
+
+def refused(fn):
+    """The ThemeError message fn raises, or None if it does not raise one."""
+    try:
+        fn()
+    except ab.ThemeError as e:
+        return str(e)
+    return None
+
+
+def stack(specs, zones=1, leds=1, fps=1, loop=1, **extra):
+    return {"kind": "baked", "fps": fps, "loop_seconds": loop, "zones": zones, "leds": leds, **extra, "layers": specs}
+
+
+def bake(L):
+    frame, _ = ab.layer_frames(L, L["layers"])
+    return ab.bake(L, frame)
+
+
+# ---------------------------------------------------------------- period snapping
+rng = random.Random(1)
+bad = []
+for _ in range(20000):
+    loop = rng.choice([1, 7, 60, 240, rng.uniform(0.5, 600)])
+    period = rng.choice([-1, 1]) * rng.uniform(0.01, 3 * loop)
+    P = ab.snap(period, loop)
+    k = loop / abs(P)
+    want = max(1, round(loop / abs(period)))
+    if abs(k - round(k)) > 1e-9 or round(k) != want or math.copysign(1, P) != math.copysign(1, period):
+        bad.append(f"loop {loop} period {period} -> {P}")
+if ab.snap(0, 240) != 0 or ab.snap(-0.0, 240) != 0:
+    bad.append("0 is not kept still")
+# the snapped periods make every moving layer kind return to its start at t = loop
+for _ in range(200):
+    loop = rng.choice([4, 30, 240])
+    specs = [{"kind": "wave", "palette": ["#000000", "#ffffff"],
+              "components": [{"cycles": rng.uniform(-3, 3), "period": rng.uniform(-50, 50), "phase_per_zone": rng.uniform(0, 7)}
+                             for _ in range(3)]},
+             {"kind": "gradient", "axis": rng.choice(["leds", "zones", "both"]), "period": rng.uniform(-50, 50),
+              "palette": ["#ff0000", "#00ff00", "#0000ff"], "blend": "add", "amount": 0.5},
+             {"kind": "breath", "period": rng.uniform(-50, 50), "depth": rng.uniform(0, 0.5)}]
+    frame, _ = ab.layer_frames(stack(specs, zones=4, leds=40, fps=25, loop=loop), specs)
+    d = max(abs(a - b) for a, b in zip(frame(0.0), frame(loop)))
+    if d > 1e-6:
+        bad.append(f"stack differs by {d} between t=0 and t=loop={loop}")
+        break
+prop("layers-period-snap", not bad,
+     f"20000 random periods: loop/period is a whole number of cycles, the nearest one, sign kept, 0 stays still; "
+     f"200 random wave+gradient+breath stacks equal at t=0 and t=loop within 1e-6; {bad[0] if bad else 'none off'}")
+
+# ---------------------------------------------------------------- palettes
+p2 = ab.Palette(["#000000", "#ff8000"], "p")
+p4 = ab.Palette([[0.0, "#000000"], [0.25, "#640000"], [0.25, "#0000c8"], [1.0, "#0000ff"]], "p")
+cyc = ab.Palette(["#000000", "#ff0000"], "p", cyclic=True)
+checks = [
+    (p2(0.5), (127.5, 64.0, 0.0)), (p2(-1), (0, 0, 0)), (p2(2), (255, 128, 0)),
+    (p4(0.125), (50.0, 0.0, 0.0)), (p4(0.25), (0, 0, 200)), (p4(0.625), (0.0, 0.0, 227.5)),
+    (cyc(0.25), (127.5, 0.0, 0.0)), (cyc(0.5), (255, 0, 0)), (cyc(0.75), (127.5, 0.0, 0.0)),
+    (ab.Palette(["#123456"], "p")(0.7), (0x12, 0x34, 0x56)),
+]
+bad = [f"{got} != {want}" for got, want in checks if any(abs(g - w) > 1e-9 for g, w in zip(got, want))]
+prop("layers-palette", not bad, f"even spacing, stops with a hard edge, a cyclic palette and one colour; {bad[0] if bad else 'all as specified'}")
+
+# ---------------------------------------------------------------- blend modes on one LED
+below, top = "#6432c8", "#ff0064"  # (100, 50, 200) under (255, 0, 100)
+want = {"over": (177.5, 25.0, 150.0), "add": (227.5, 50.0, 250.0),
+        "multiply": (50.0, 0.0, 200 * 100 / 255 * 0.5), "max": (127.5, 50.0, 200.0)}
+bad = []
+for mode, w in want.items():
+    specs = [{"kind": "solid", "palette": [below]}, {"kind": "solid", "palette": [top], "blend": mode, "amount": 0.5}]
+    frame, _ = ab.layer_frames(stack(specs), specs)
+    got = frame(0.0)
+    if any(abs(g - x) > 1e-9 for g, x in zip(got, w)):
+        bad.append(f"{mode}: {got} != {w}")
+# identities: over with amount 0 and multiply by white leave what is below exactly; off is skipped
+for spec in ({"kind": "solid", "palette": [top], "amount": 0.0}, {"kind": "solid", "palette": ["#ffffff"], "blend": "multiply"},
+             {"kind": "off", "palette": "anything"}):
+    specs = [{"kind": "solid", "palette": [below]}, spec]
+    frame, _ = ab.layer_frames(stack(specs), specs)
+    if frame(0.0) != [100.0, 50.0, 200.0]:
+        bad.append(f"{spec} changed the colour below: {frame(0.0)}")
+# the output clamps: add past 255 bakes 255
+table, _ = bake(stack([{"kind": "solid", "palette": [below]}, {"kind": "solid", "palette": [top], "blend": "add"}]))
+if table != bytes([255, 50, 255]):
+    bad.append(f"add past 255 baked {list(table)}")
+prop("layers-blend-modes", not bad, f"over/add/multiply/max at amount 0.5 as documented, identities exact, output clamped; {bad[0] if bad else 'all exact'}")
+
+# ---------------------------------------------------------------- deterministic seeds
+def glints(layer_seed=None, **extra):
+    spec = {"kind": "glints", "mean_interval": 0.5, "duration": 0.4, "palette": ["#ffffff"]}
+    if layer_seed is not None:
+        spec["seed"] = layer_seed
+    return bake(stack([{"kind": "solid", "palette": ["#000010"]}, spec], zones=4, leds=40, fps=25, loop=8, **extra))[0]
+
+
+a, b, c, d = glints(5), glints(5), glints(6), glints(None, seed=5)
+lit = sum(1 for k in range(0, len(a), 3) if a[k] > 0)
+prop("layers-seeded-glints", a == b and a != c and a == d and lit > 0,
+     f"same seed -> identical table {a == b}; another seed differs {a != c}; no layer seed uses [lights] seed {a == d}; {lit} lit LED-frames")
+
+# ---------------------------------------------------------------- refusals of malformed layers
+cases = {
+    "unknown kind": [{"kind": "sparkle", "palette": ["#ffffff"]}],
+    "unknown key (typo)": [{"kind": "wave", "palette": ["#ffffff"], "perod": 3.0}],
+    "unknown blend": [{"kind": "solid", "palette": ["#ffffff"], "blend": "screen"}],
+    "stops out of order": [{"kind": "wave", "palette": [[0.5, "#ffffff"], [0.2, "#000000"]], "period": 1.0}],
+    "no palette": [{"kind": "gradient"}],
+    "amount above 1": [{"kind": "solid", "palette": ["#ffffff"], "amount": 2}],
+    "breath without period": [{"kind": "breath"}],
+    "breath deeper than 0.5": [{"kind": "breath", "period": 1.0, "depth": 0.7}],
+    "float seed": [{"kind": "glints", "mean_interval": 1.0, "duration": 0.5, "palette": ["#ffffff"], "seed": 1.5}],
+    "no layers": [],
+}
+missed = [name for name, specs in cases.items() if refused(lambda s=specs: ab.layer_frames(stack(s), s)) is None]
+prop("layers-refuse-malformed", not missed, f"{len(cases)} malformed stacks refused with a ThemeError; accepted: {missed or 'none'}")
+
+# ---------------------------------------------------------------- aurora: the preset and winter's layers bake the pinned table
+pin = {l.split()[1]: l.split()[0] for l in (REPO / "tests" / "pin.sha256").read_text().splitlines()}["winter/lights/lights.bin"]
+old = {"kind": "baked", "effect": "aurora", "fps": 25, "loop_seconds": 240, "zones": 4, "leds": 40, "level": 1.0, "seed": 1,
+       "params": {"night": "#030612", "steel": "#101e46", "ice": "#304e87", "glint": "#6e87be",
+                  "wave1": {"cycles_per_led_span": 1.3, "period": -17.0, "phase_per_zone": 1.7},
+                  "wave2": {"cycles_per_led_span": 0.7, "period": 29.0, "phase_per_zone": 0.9},
+                  "breath": {"period": 23.0, "depth": 0.15}, "glints": {"mean_interval": 4.0, "duration": 2.0}}}
+ab.build_lights({"lights": old}, work / "aurora", work)
+winter, _ = ab.load_theme(REPO / "themes" / "winter" / "theme.toml")
+ab.build_lights(winter, work / "winter", REPO / "themes" / "winter")
+h_old = hashlib.sha256((work / "aurora" / "lights.bin").read_bytes()).hexdigest()
+h_win = hashlib.sha256((work / "winter" / "lights.bin").read_bytes()).hexdigest()
+prop("layers-aurora-exact", h_old == pin == h_win,
+     f"effect = \"aurora\" with the old params {h_old[:12]}, winter's [[lights.layers]] {h_win[:12]}, pin {pin[:12]}")
+
+# ---------------------------------------------------------------- effect.py runs only with the theme's own opt-in
+EFFECT = '''import math, pathlib
+pathlib.Path(__file__).with_name("ran").write_text("imported")
+def frame(t, ctx):
+    v = 127.5 + 127.5 * math.sin(2 * math.pi * t / ctx.snap(0.9))
+    return [(v, 0, 255 - v)] * (ctx.zones * ctx.leds)
+'''
+LIGHTS = '[lights]\nkind = "baked"\neffect = "effect.py"\nfps = 10\nloop_seconds = 2\nzones = 2\nleds = 3\n'
+
+
+def theme_dir(name, toml, effect=EFFECT):
+    d = work / "fx" / name
+    d.mkdir(parents=True)
+    (d / "theme.toml").write_text(toml)
+    if effect is not None:
+        (d / "effect.py").write_text(effect)
+    return d
+
+
+def build(d, out):
+    theme, _ = ab.load_theme(d / "theme.toml")
+    ab.build_lights(theme, work / "fx" / out, d)
+    return (work / "fx" / out / "lights.bin").read_bytes()
+
+
+bare = theme_dir("bare", LIGHTS)
+parent = theme_dir("parent", LIGHTS + "run_effect_py = true\n", effect=None)
+child = theme_dir("child", 'extends = "../parent/theme.toml"\n')
+falsy = theme_dir("falsy", LIGHTS + 'run_effect_py = "yes"\n')
+ok = theme_dir("ok", LIGHTS + "run_effect_py = true\n")
+msgs = {n: refused(lambda d=d, n=n: build(d, n + ".out")) for n, d in (("bare", bare), ("child", child), ("falsy", falsy))}
+ran = [n for n, d in (("bare", bare), ("child", child), ("falsy", falsy)) if (d / "ran").exists()]
+out = build(ok, "ok.out")
+fps, zones, off, leds, frames = struct.unpack_from("<HBBHI", out, 6)
+want = b"".join(bytes(max(0, min(255, math.floor(x + 0.5))) for x in (v, 0, 255 - v)) * 6
+                 for v in (127.5 + 127.5 * math.sin(2 * math.pi * (f * 0.1) / 1.0) for f in range(20)))
+prop("effect-py-needs-opt-in",
+     all(m and "run_effect_py" in m for m in msgs.values()) and not ran and (ok / "ran").exists() and out[16:] == want
+     and not list(ok.glob("__pycache__")),
+     f"refused without the key, with it only in the extended theme, and with a non-true value ({sum(map(bool, msgs.values()))}/3), "
+     f"effect.py never imported in those ({ran or 'none ran'}); with run_effect_py = true it ran and baked "
+     f"{frames} frames equal to frame(t, ctx), period snapped to {1.0}s, no __pycache__ left in the theme")
+
+bad = []
+for name, src, why in (("short", "def frame(t, ctx):\n    return [(0, 0, 0)]\n", "returned 1"),
+                       ("noloop", "import math\ndef frame(t, ctx):\n    return [(127 + 127 * math.sin(t / 0.3),) * 3] * 6\n", "not seamless"),
+                       ("nofn", "x = 1\n", "defines no frame")):
+    m = refused(lambda: build(theme_dir(name, LIGHTS + "run_effect_py = true\n", src), name + ".out"))
+    if not m or why not in m:
+        bad.append(f"{name}: {m}")
+prop("effect-py-checked", not bad, f"wrong LED count, a loop that does not close, and no frame() are refused; {bad[0] if bad else 'all three'}")
+
+# ---------------------------------------------------------------- the layered example builds a valid ARCL table that loops
+glacier, _ = ab.load_theme(REPO / "themes" / "glacier" / "theme.toml")
+L = glacier["lights"]
+info = ab.build_lights(glacier, work / "glacier", REPO / "themes" / "glacier")
+data = (work / "glacier" / "lights.bin").read_bytes()
+magic, ver, fps, zones, off, leds, frames = data[:4], *struct.unpack_from("<HHBBHI", data, 4)
+fb = zones * leds * 3
+table = [data[16 + k * fb:16 + (k + 1) * fb] for k in range(frames)]
+step = max(max(abs(x - y) for x, y in zip(table[k], table[k + 1])) for k in range(frames - 1))
+seam = max(abs(x - y) for x, y in zip(table[-1], table[0]))
+valid = (magic == b"ARCL" and ver == 1 and off == 0 and 1 <= zones <= 8 and 1 <= leds <= 120 and 1 <= fps <= 100
+         and frames == round(L["fps"] * L["loop_seconds"]) and len(data) == 16 + frames * fb
+         and "effect" not in {k for spec in L["layers"] for k in spec})
+again = ab.build_lights(glacier, work / "glacier2", REPO / "themes" / "glacier") and (work / "glacier2" / "lights.bin").read_bytes()
+prop("layers-example-builds", valid and seam <= step and step > 0 and again == data,
+     f"themes/glacier: ARCL v1, {fps} fps, {zones}x{leds}, {frames} frames, {len(data)} B = header + table; "
+     f"last->first step {seam} <= largest step inside {step}; a rebuild is byte-identical {again == data}; "
+     f"layers {[s['kind'] for s in L['layers']]}")
+
+sys.exit(1 if failures else 0)
