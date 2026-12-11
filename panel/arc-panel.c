@@ -592,14 +592,20 @@ static void sample(struct metrics *m) {
     m->now = time(NULL);
 }
 
-/* Worst case for the size check: the most ink each widget can show over the metric
- * domain (cpu/ram/disk 0..100, temp -50..150, net 0..100000, uptime 0..1e6 h), as found
- * by tests/inv (panel_props size) for the DejaVu themes: 8-digit net, 6-digit uptime,
- * and Wed 28 May 08:08. tests/invariants.sh re-checks it against an exhaustive sweep. */
-static void sample_worst(struct metrics *m) {
-    double w[M_COUNT] = {100, 108, 100, 100, 100000, 100000, 888888, 0, 0};
-    memcpy(m->v, w, sizeof w);
-    m->now = 1937740080; /* 2031-05-28 08:08 in Bogota */
+/* Worst cases for the size check: candidates for the most ink a widget can show over the
+ * metric domain (cpu/ram/disk 0..100, temp -50..150, net 0..100000, uptime 0..1e6 h).
+ * Which digits carry the most ink depends on the font and the format, so no single
+ * vector fits every theme; check keeps the largest stats strip over N_WORST of them:
+ * 0: widest numbers (8-digit net, temp 108) on Wed 28 May 2031 08:08;
+ * 1: eights (temp 128, net 88888.8) on Wed 28 May 2098 08:28 (for a format with %Y).
+ * tests/invariants.sh (panel_props size) compares them with an exhaustive sweep. */
+#define N_WORST 2
+static void sample_worst(struct metrics *m, int k) {
+    static const double w[N_WORST][M_COUNT] = {{100, 108, 100, 100, 100000, 100000, 888888, 0, 0},
+                                               {100, 128, 100, 100, 88888.8, 88888.8, 888888, 0, 0}};
+    static const time_t at[N_WORST] = {1937740080, 4052122080}; /* the times above, in Bogota */
+    memcpy(m->v, w[k], sizeof w[k]);
+    m->now = at[k];
 }
 
 /* ------------------------------- rendering -------------------------------- */
@@ -1046,15 +1052,20 @@ static int write_once(struct bundle *b, const char *out) {
 static int check(const char *dir) {
     static struct bundle b;
     if (load_bundle(dir, &b)) return 1;
-    struct metrics m = {0};
-    sample_worst(&m);
-    if (prime(&b, &m)) return 1;
-    size_t worst = 0, fixed = b.hdr_len + 2;
+    size_t stats = 0; /* the largest stats strip over the worst-case candidates */
+    for (int k = 0; k < N_WORST; k++) {
+        struct metrics m = {0};
+        sample_worst(&m, k);
+        if (prime(&b, &m)) return 1;
+        size_t s = 0;
+        for (int i = 0; i < b.nreg; i++) if (b.reg[i].kind == R_STATS) s += b.reg[i].scan_len;
+        if (s > stats) stats = s;
+    }
+    size_t worst = 0, fixed = b.hdr_len + 2 + stats;
     for (int i = 0; i < b.nreg; i++) {
         struct region *r = &b.reg[i];
         if (i + 1 < b.nreg) fixed += 2;
-        if (r->kind == R_STATS) fixed += r->scan_len;
-        else {
+        if (r->kind != R_STATS) {
             uint32_t mx = 0;
             for (uint32_t k = 0; k < r->count; k++) if (r->offs[k + 1] - r->offs[k] > mx) mx = r->offs[k + 1] - r->offs[k];
             fixed += mx;

@@ -383,7 +383,7 @@ static int cmd_size(const char *dir) {
     }
     /* candidate metric vectors */
     struct metrics c[8]; int nc = 0;
-    sample_worst(&c[nc++]);
+    for (int k = 0; k < N_WORST; k++) sample_worst(&c[nc++], k); /* what arc-panel check sizes */
     struct metrics hi = {0}, lo = {0}, ink = {0};
     for (int i = 0; i < M_COUNT; i++) { hi.v[i] = DOM_HI[i]; lo.v[i] = DOM_LO[i]; ink.v[i] = ink_worst[i] >= 0 ? ink_worst_v[i] : DOM_HI[i]; }
     hi.now = lo.now = 1796958000;
@@ -401,7 +401,7 @@ static int cmd_size(const char *dir) {
     size_t worst_stats = 0, at_worst_vec = 0, sw = 0;
     for (int k = 0; k < nc; k++) {
         size_t s = stats_scan_for(&b, &c[k]);
-        if (k == 0) sw = s;
+        if (k < N_WORST && s > sw) sw = s;
         if (s > worst_stats) { worst_stats = s; at_worst_vec = k; }
     }
     /* noise envelope: every text widget's widest ink box filled with random pixels, rings and bars full */
