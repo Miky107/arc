@@ -1,6 +1,7 @@
 /*
- * arc-lights: plays a baked looping colour table on the ASUS Aura USB mainboard
- * controller (0b05:1aa6) through its hidraw node. Every effect is computed on
+ * arc-lights: plays a baked looping colour table through a lights port: the
+ * ASUS Aura USB mainboard controller (0b05:1aa6) on its hidraw node is the one
+ * compiled in (lights_ports[]). Every effect is computed on
  * the Mac by `arctl build`; this program only reads frame i (one pread) and
  * sends the strips whose colours changed. An "off" bundle blanks the LEDs once
  * and then sleeps until a signal.
@@ -111,7 +112,9 @@ static int load(const char *path, struct bundle *b) {
     return 0;
 }
 
-static int find_hidraw(char *out, size_t n) {
+/* ---------------------------------------------------- port: ASUS Aura (USB HID) */
+
+static int aura_find(char *out, size_t n) {
     DIR *d = opendir("/sys/class/hidraw");
     if (!d) return -1;
     struct dirent *e;
@@ -134,9 +137,11 @@ static int find_hidraw(char *out, size_t n) {
 
 static int argb_headers = MAXCH, effect_base;
 
-static void init_controller(int zones) {
+/* Returns the addressable headers the controller has. */
+static int aura_setup(int zones) {
     unsigned char b[65];
-    if (!test_mode) {
+    if (test_mode) argb_headers = zones; /* a regular file: no config table to read */
+    else {
         memset(b, 0, sizeof b); b[0] = 0xEC; b[1] = 0xB0;
         send_report(b);
         struct pollfd pfd = {dev, POLLIN, 0};
@@ -158,33 +163,71 @@ static void init_controller(int zones) {
         memset(b, 0, sizeof b); b[0] = 0xEC; b[1] = 0x35; b[2] = effect_base + ch; b[5] = 0xFF;
         send_report(b);
     }
+    return argb_headers;
 }
 
-static unsigned char cur[MAXCH * MAXLEDS * 3], sent[MAXCH][MAXLEDS * 3];
-static int have_sent[MAXCH];
-
-static void send_strip(int z, const unsigned char *rgb, int leds) {
+/* LEDs first..first+n of zone z: direct-colour packets of at most 20 LEDs, the
+ * last one flagged (0x80) so the controller shows the window. */
+static void aura_window(int z, int first, int n, const unsigned char *rgb) {
     unsigned char b[65];
-    for (int off = 0; off < leds; off += 20) {
-        int n = leds - off < 20 ? leds - off : 20;
+    for (int off = first; off < first + n; off += 20) {
+        int k = first + n - off < 20 ? first + n - off : 20;
         memset(b, 0, sizeof b);
         b[0] = 0xEC; b[1] = 0x40;
-        b[2] = z | (off + n >= leds ? 0x80 : 0);
-        b[3] = off; b[4] = n;
-        memcpy(b + 5, rgb + off * 3, (size_t)n * 3);
+        b[2] = z | (off + k >= first + n ? 0x80 : 0);
+        b[3] = off; b[4] = k;
+        memcpy(b + 5, rgb + (off - first) * 3, (size_t)k * 3);
         send_report(b);
     }
 }
 
+/* Aura has no off command: a dark window over the zone. */
+static void aura_blank(int z, int leds) {
+    static const unsigned char dark[MAXLEDS * 3];
+    aura_window(z, 0, leds, dark);
+}
+
+/* ------------------------------------------------------------------- ports */
+
+/* A lights port drives one kind of controller. Compiled in: the player stays
+ * one static binary. */
+struct lights_port {
+    const char *name;
+    int (*find)(char *out, size_t n);   /* the device node, found by identity */
+    int (*setup)(int zones);            /* controller setup; returns the zones it can drive */
+    void (*window)(int z, int first, int n, const unsigned char *rgb); /* LEDs first..first+n of zone z */
+    void (*blank)(int z, int leds);     /* zone z dark */
+};
+static const struct lights_port lights_ports[] = {
+    {"aura-usb", aura_find, aura_setup, aura_window, aura_blank},
+};
+static const struct lights_port *lp = &lights_ports[0];
+static int port_zones = MAXCH;
+
+static unsigned char cur[MAXCH * MAXLEDS * 3], sent[MAXCH][MAXLEDS * 3];
+static int have_sent[MAXCH];
+
 /* Send each zone of `rgb` that differs from what the controller already holds. */
 static void show(const struct bundle *bd, const unsigned char *rgb) {
     size_t zb = (size_t)bd->leds * 3;
-    for (int z = 0; z < bd->zones && z < argb_headers; z++) {
+    for (int z = 0; z < bd->zones && z < port_zones; z++) {
         const unsigned char *c = rgb + z * zb;
         if (have_sent[z] && !memcmp(c, sent[z], zb)) continue;
         memcpy(sent[z], c, zb);
         have_sent[z] = 1;
-        send_strip(z, c, bd->leds);
+        lp->window(z, 0, bd->leds, c);
+    }
+}
+
+/* Every zone dark that is not known to be dark already. */
+static void blank(const struct bundle *bd) {
+    size_t zb = (size_t)bd->leds * 3;
+    static const unsigned char dark[MAXLEDS * 3];
+    for (int z = 0; z < bd->zones && z < port_zones; z++) {
+        if (have_sent[z] && !memcmp(dark, sent[z], zb)) continue;
+        memset(sent[z], 0, zb);
+        have_sent[z] = 1;
+        lp->blank(z, bd->leds);
     }
 }
 
@@ -212,15 +255,14 @@ int main(int argc, char **argv) {
     struct bundle bd, nb;
     if (load(dir, &bd)) return 1;
     if (!path) {
-        if (find_hidraw(found, sizeof found)) { say("Aura controller not found\n"); return 1; }
+        if (lp->find(found, sizeof found)) { say(lp->name, ": controller not found\n"); return 1; }
         path = found;
     }
     struct stat st;
     test_mode = stat(path, &st) == 0 && S_ISREG(st.st_mode);
     dev = open(path, (test_mode ? O_WRONLY | O_APPEND : O_RDWR) | O_CLOEXEC);
     if (dev < 0) { say(path, ": ", strerror(errno), "\n"); return 1; }
-    if (test_mode) argb_headers = bd.zones;
-    init_controller(bd.zones);
+    port_zones = lp->setup(bd.zones);
 
     uint32_t i = 0;
     unsigned long long frames = 0;
@@ -230,10 +272,7 @@ int main(int argc, char **argv) {
         if (reload) {
             reload = 0;
             if (load(dir, &nb) == 0) {
-                if (nb.zones < bd.zones || nb.leds < bd.leds) { /* blank what the new bundle will not drive */
-                    memset(cur, 0, (size_t)bd.zones * bd.leds * 3);
-                    show(&bd, cur);
-                }
+                if (nb.zones < bd.zones || nb.leds < bd.leds) blank(&bd); /* what the new bundle will not drive */
                 close(bd.fd); bd = nb; i = 0; say("reloaded ", bd.dir, "\n");
             }
             else say("reload refused; keeping ", bd.dir, "\n");
@@ -241,8 +280,7 @@ int main(int argc, char **argv) {
         }
         size_t fb = (size_t)bd.zones * bd.leds * 3;
         if (bd.off) {
-            memset(cur, 0, fb);
-            show(&bd, cur);
+            blank(&bd);
             /* idle: no timer, no wakeups. Block the signals while checking the flags so
              * one landing between the check and the sleep stays pending for sigsuspend. */
             sigset_t block, old;
