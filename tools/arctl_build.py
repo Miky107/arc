@@ -601,7 +601,15 @@ def check_panel(dest: Path, preview: Path) -> dict:
 # theme code on this machine). Both go through bake(), which refuses a loop
 # that does not close.
 
-PLAYER_LIMITS = {"zones": (1, 8), "leds": (1, 120), "fps": (1, 100)}  # what arc-lights loads
+PLAYER_LIMITS = {"zones": (1, 8), "leds": (1, 120)}  # what arc-lights loads; fps: 1..100 in steps of 0.01
+
+
+def lights_rate(fps: float) -> tuple[int, int]:
+    """The ARCL (version, rate) for fps: whole fps keep version 1 (rate = fps, so every existing
+    table stays byte-identical); others take version 2, rate in hundredths of a frame per second."""
+    return (1, int(fps)) if fps == int(fps) else (2, round(fps * 100))
+
+
 BLENDS = ("over", "add", "multiply", "max")
 COMMON_KEYS = {"kind", "palette", "blend", "amount"}
 LAYER_KEYS = {
@@ -910,11 +918,19 @@ def build_lights(theme: dict, dest: Path, folder: Path) -> dict:
     if L["kind"] != "baked":
         raise ThemeError(f"lights kind {L['kind']!r}")
     for key, (lo, hi) in PLAYER_LIMITS.items():
-        v = {"zones": zones, "leds": leds, "fps": L.get("fps")}[key]
+        v = {"zones": zones, "leds": leds}[key]
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             raise ThemeError(f"lights: {key} must be an integer in {lo}..{hi} (what arc-lights plays), not {v!r}")
+    fps = L.get("fps")
+    if (isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 1 <= fps <= 100
+            or abs(fps * 100 - round(fps * 100)) > 1e-6):
+        raise ThemeError(f"lights: fps must be a number in 1..100 in steps of 0.01, such as 10 or 12.5 "
+                         f"(what arc-lights plays), not {fps!r}")
     if number(L, "loop_seconds", "lights") <= 0:
         raise ThemeError("lights: loop_seconds must be > 0")
+    if abs(fps * L["loop_seconds"] - round(fps * L["loop_seconds"])) > 1e-6:
+        raise ThemeError(f"lights: fps x loop_seconds must be a whole number of frames, so the loop plays in "
+                         f"exactly loop_seconds; {fps} x {L['loop_seconds']} = {fps * L['loop_seconds']:g}")
     effect = L.get("effect", "layers")
     periods: list[float] = []
     if effect == "effect.py":
@@ -925,7 +941,7 @@ def build_lights(theme: dict, dest: Path, folder: Path) -> dict:
     else:
         raise ThemeError(f"lights: effect is layers, effect.py or a preset ({', '.join(PRESETS)}), not {effect!r}")
     table, info = bake(L, frame)
-    head = b"ARCL" + struct.pack("<HHBBHI", 1, L["fps"], zones, 0, leds, info["frames"])
+    head = b"ARCL" + struct.pack("<HHBBHI", *lights_rate(fps), zones, 0, leds, info["frames"])
     (dest / "lights.bin").write_bytes(head + table)
     return {"kind": "baked", "effect": effect, "fps": L["fps"], "zones": zones, "leds": leds,
             "bytes": len(head) + len(table), "periods_s": periods, **info}

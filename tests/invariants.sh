@@ -14,12 +14,17 @@ fi
 for p in full dim aurora sources strip90 strip270; do [ -f "$here/build/test/profiles/$p/panel/panel.bin" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel |
+# The lights player before it skipped unchanged windows: frame by frame, the controller must
+# show what it showed with this one (lights-same-frames-as-reference).
+mkdir -p "$here/build/test/ref"
+git -C "$here" show 2fc9f8b:lights/arc-lights.c > "$here/build/test/ref/arc-lights.c"
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
   gcc $F -o arc-panel panel/arc-panel.c -lm
   gcc $F -o arc-lights lights/arc-lights.c
+  gcc $F -o arc-lights-ref build/test/ref/arc-lights.c
   gcc $F -w -o pp tests/inv/panel_props.c -l:libjpeg.a -lm
   gcc -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -o ppa tests/inv/panel_props.c -l:libjpeg.a -lm
   gcc -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -o arc-panel-asan panel/arc-panel.c -lm
@@ -50,7 +55,7 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
     echo "FAIL load-refuses-malformed $(grep CASE fz.err | tail -1 | cut -c6-): $(grep -m1 -E "ERROR: AddressSanitizer|runtime error" fz.err | sed "s/^.*ERROR: //;s/ on address.*//") at $(grep -m1 -E "#1 .* in " fz.err | sed "s/.* in //;s|tests/inv/../../||")"
   fi
   export PP=/w/pp; run python3 tests/inv/panel_tty.py /w/arc-panel $S /w/arc-panel-asan full dim
-  run python3 tests/inv/lights_props.py /w/arc-lights /w/build/test/profiles/full/lights/lights.bin /w/late.so /w/build/test/profiles/aurora/lights/lights.bin
+  export REF_LIGHTS=/w/arc-lights-ref; run python3 tests/inv/lights_props.py /w/arc-lights /w/build/test/profiles/full/lights/lights.bin /w/late.so /w/build/test/profiles/aurora/lights/lights.bin
   run sh tests/inv/arctl_props.sh arc/arctl full dim
 ' | tee "$out"
 # the player is shipped against musl: its own formatting and parsing are also checked against musl

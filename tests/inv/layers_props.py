@@ -248,4 +248,29 @@ prop("layers-example-builds", valid and covers and seam <= step and step > 0 and
      f"last->first step {seam} <= largest step inside {step}; a rebuild is byte-identical {again == data}; "
      f"layer kinds {sorted(kinds)}, blends {sorted(blends)} (every kind and blend: {covers})")
 
+# ---------------------------------------------------------------- fps in steps of 0.01: 10 and 12.5 build; whole fps keep version 1
+
+
+def built(name, **kw):
+    """lights.bin of the full fixture with [lights] keys replaced, or the ThemeError message."""
+    t = {**full, "lights": {**L, **kw}}
+    msg = refused(lambda: ab.build_lights(t, work / name, FIX / "full"))
+    return msg if msg else (work / name / "lights.bin").read_bytes()
+
+
+heads = {}
+for name, f in (("fps10", 10), ("fps12_5", 12.5)):
+    b = built(name, fps=f)
+    heads[name] = (struct.unpack_from("<HHBBHI", b, 4), len(b)) if isinstance(b, bytes) else b
+ok10 = heads["fps10"] == ((1, 10, zones, 0, leds, 120), 16 + 120 * fb)
+ok125 = heads["fps12_5"] == ((2, 1250, zones, 0, leds, 150), 16 + 150 * fb)
+same25 = built("fps25f", fps=25.0) == data
+bad = {"12.345": built("b1", fps=12.345), "0.5": built("b2", fps=0.5), "100.5": built("b3", fps=100.5), "true": built("b4", fps=True),
+       "12.5 x 12.1 s": built("b5", fps=12.5, loop_seconds=12.1)}
+all_refused = all(isinstance(v, str) for v in bad.values())
+prop("lights-fps-steps", ok10 and ok125 and same25 and all_refused,
+     f"fixture full at fps 10: ARCL v1 rate 10, 120 frames ({ok10}); at 12.5: ARCL v2 rate 1250 (hundredths), 150 frames ({ok125}); "
+     f"fps = 25.0 bakes the fps = 25 file byte for byte ({same25}); refused: "
+     + ", ".join(f"{k} {isinstance(v, str)}" for k, v in bad.items()))
+
 sys.exit(1 if failures else 0)

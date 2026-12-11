@@ -19,7 +19,7 @@ describes the effect in one of three ways, chosen by `[lights] effect`:
 [lights]
 kind = "baked"        # or "off"
 effect = "layers"     # default
-fps = 25              # 1..100
+fps = 25              # 1..100, in steps of 0.01 (10 and 12.5 work)
 loop_seconds = 240    # the table repeats after this
 zones = 4             # 1..8 fans (ARGB headers)
 leds = 40             # 1..120 LEDs per fan
@@ -28,7 +28,37 @@ seed = 1              # default seed of glints layers
 ```
 
 The table is `fps × loop_seconds × zones × leds × 3` bytes (25 fps, 240 s, 4 × 40
-LEDs: 2.9 MB).
+LEDs: 2.9 MB). `fps × loop_seconds` must be a whole number of frames, so the
+loop plays in exactly `loop_seconds`.
+
+### Frame rate and what it costs on arc
+
+The player sends a strip's 20-LED windows only when they change (see "What the
+player sends" below). In a moving effect nearly every window changes every
+frame, so the work on arc follows `fps`: about 8 hidraw writes per frame for
+4 × 40 LEDs. A slow theme (a breath or a drift over tens of seconds) can set
+`fps = 10` or `fps = 12.5`: 60 % or 50 % fewer writes than at 25 fps. Each
+colour then holds for 100 or 80 ms, so the motion is less smooth. That is the
+theme's choice; the engine does not lower it.
+
+### What the player sends
+
+`lights.bin` is a 16-byte header, `ARCL`, then version (u16), rate (u16), zones (u8),
+off (u8), leds (u16), frames (u32), little-endian, then the table. In version 1
+the rate is whole frames per second (1..100). In version 2 it is hundredths
+(100..10000, so 12.5 fps is 1250). The builder writes version 1 whenever `fps`
+is whole, so a table at a whole `fps` is byte-identical to the one older
+builders wrote.
+
+Per frame, for each strip that differs from what the controller holds,
+arc-lights sends the strip's 20-LED windows that differ and then its last window.
+The last window carries the apply flag (0x80) that makes the controller show the
+strip. It is sent even when its colours are unchanged, because OpenRGB only ever
+applies on a strip's last window. An unchanged strip sends nothing. Every
+5 seconds the player sends every window once, so a controller that lost its
+colours gets them back. `tests/inv/lights_props.py` replays the packets on a
+controller model and checks two things: the frames the controller shows equal
+the table, and they equal what the player before this change left it showing.
 
 ## Layers
 

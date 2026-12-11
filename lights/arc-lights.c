@@ -3,15 +3,18 @@
  * ASUS Aura USB mainboard controller (0b05:1aa6) on its hidraw node is the one
  * compiled in (lights_ports[]). Every effect is computed on
  * the Mac by `arctl build`; this program only reads frame i (one pread) and
- * sends the strips whose colours changed. An "off" bundle blanks the LEDs once
- * and then sleeps until a signal.
+ * sends the 20-LED windows whose colours changed, plus each changed strip's
+ * last window, which carries the apply flag. Every REFRESH_NS it sends every
+ * window once, so a controller that lost its colours gets them back. An "off"
+ * bundle blanks the LEDs once and then sleeps until a signal.
  *
  * Protocol follows OpenRGB's AuraUSBController / AuraMainboardController
  * (GPL-2.0-or-later), re-expressed:
  *   EC B0               read config table (reply byte 1 = 0x30, table at 4..63)
  *   EC 52 53 00 01      setup sent once by OpenRGB at init
  *   EC 35 ch 00 00 FF   put effect channel ch in Direct mode
- *   EC 40 cmd off n RGB*n   direct colours, <=20 LEDs per packet, cmd |= 0x80 on the last
+ *   EC 40 cmd off n RGB*n   direct colours, <=20 LEDs per packet, cmd |= 0x80 on the
+ *                       strip's last window (offset + n = LEDs: the only place OpenRGB applies)
  *
  *   arc-lights [--bundle DIR] [--hidraw PATH] [--frames N]
  * With --hidraw pointing at a regular file, packets are appended to it (test mode).
@@ -38,6 +41,7 @@
 #define MAXCH 8
 #define MAXLEDS 120
 #define HDR 16
+#define REFRESH_NS 5000000000ULL /* every window resent at least this often */
 
 /* dst = the strings up to NULL, joined and cut to n - 1 bytes. */
 static char *join(char *dst, size_t n, ...) {
@@ -89,7 +93,10 @@ static void send_report(const unsigned char *b) {
     }
 }
 
-struct bundle { int fd; uint16_t fps, leds; uint8_t zones, off; uint32_t frames; char dir[PATH_MAX]; };
+/* lights.bin: "ARCL", u16 version, u16 rate, u8 zones, u8 off, u16 leds, u32 frames, then the
+ * table. Version 1: rate is whole frames per second (1..100); version 2: hundredths of a frame
+ * per second (100..10000, so 12.5 fps is 1250). The builder writes version 1 when fps is whole. */
+struct bundle { int fd; uint16_t leds; uint8_t zones, off; uint32_t frames, refresh; uint64_t period_ns; char dir[PATH_MAX]; };
 
 static int load(const char *path, struct bundle *b) {
     memset(b, 0, sizeof *b);
@@ -100,13 +107,22 @@ static int load(const char *path, struct bundle *b) {
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     unsigned char h[HDR];
     if (fd < 0 || pread(fd, h, HDR, 0) != HDR || memcmp(h, "ARCL", 4)) { say("bundle: bad ", p, "\n"); if (fd >= 0) close(fd); return -1; }
-    uint16_t ver;
-    memcpy(&ver, h + 4, 2); memcpy(&b->fps, h + 6, 2); b->zones = h[8]; b->off = h[9];
+    uint16_t ver, rate;
+    memcpy(&ver, h + 4, 2); memcpy(&rate, h + 6, 2); b->zones = h[8]; b->off = h[9];
     memcpy(&b->leds, h + 10, 2); memcpy(&b->frames, h + 12, 4);
+    if (ver != 1 && ver != 2) {
+        char d[24];
+        say("bundle: ", p, " has version ", num(d, ver), "; this player reads 1 and 2\n"); close(fd); return -1;
+    }
+    uint32_t hundredths = ver == 1 ? rate * 100u : rate;
     off_t want = HDR + (off_t)b->frames * b->zones * b->leds * 3;
-    if (ver != 1 || b->zones < 1 || b->zones > MAXCH || b->leds < 1 || b->leds > MAXLEDS ||
-        (!b->off && (!b->frames || !b->fps || b->fps > 100)) || lseek(fd, 0, SEEK_END) != want) {
+    if (b->zones < 1 || b->zones > MAXCH || b->leds < 1 || b->leds > MAXLEDS ||
+        (!b->off && (!b->frames || hundredths < 100 || hundredths > 10000)) || lseek(fd, 0, SEEK_END) != want) {
         say("bundle: inconsistent ", p, "\n"); close(fd); return -1;
+    }
+    if (!b->off) {
+        b->period_ns = 100000000000ULL / hundredths; /* version 1: exactly 1e9 / fps, as before */
+        b->refresh = (uint32_t)((REFRESH_NS + b->period_ns - 1) / b->period_ns);
     }
     b->fd = fd;
     return 0;
@@ -166,25 +182,28 @@ static int aura_setup(int zones) {
     return argb_headers;
 }
 
-/* LEDs first..first+n of zone z: direct-colour packets of at most 20 LEDs, the
- * last one flagged (0x80) so the controller shows the window. */
-static void aura_window(int z, int first, int n, const unsigned char *rgb) {
+/* Zone z (leds LEDs) to `rgb`: direct-colour packets of at most 20 LEDs. With `was` (what the
+ * controller holds), a window equal to it is skipped, except the last: it carries the apply
+ * flag (0x80) that makes the controller show the strip, and OpenRGB only ever applies on a
+ * strip's last window. Without `was`, every window. */
+static void aura_update(int z, int leds, const unsigned char *rgb, const unsigned char *was) {
     unsigned char b[65];
-    for (int off = first; off < first + n; off += 20) {
-        int k = first + n - off < 20 ? first + n - off : 20;
+    for (int off = 0; off < leds; off += 20) {
+        int k = leds - off < 20 ? leds - off : 20, last = off + k >= leds;
+        if (was && !last && !memcmp(rgb + off * 3, was + off * 3, (size_t)k * 3)) continue;
         memset(b, 0, sizeof b);
         b[0] = 0xEC; b[1] = 0x40;
-        b[2] = z | (off + k >= first + n ? 0x80 : 0);
+        b[2] = z | (last ? 0x80 : 0);
         b[3] = off; b[4] = k;
-        memcpy(b + 5, rgb + (off - first) * 3, (size_t)k * 3);
+        memcpy(b + 5, rgb + off * 3, (size_t)k * 3);
         send_report(b);
     }
 }
 
-/* Aura has no off command: a dark window over the zone. */
+/* Aura has no off command: every window of the zone dark. */
 static void aura_blank(int z, int leds) {
     static const unsigned char dark[MAXLEDS * 3];
-    aura_window(z, 0, leds, dark);
+    aura_update(z, leds, dark, NULL);
 }
 
 /* ------------------------------------------------------------------- ports */
@@ -195,11 +214,11 @@ struct lights_port {
     const char *name;
     int (*find)(char *out, size_t n);   /* the device node, found by identity */
     int (*setup)(int zones);            /* controller setup; returns the zones it can drive */
-    void (*window)(int z, int first, int n, const unsigned char *rgb); /* LEDs first..first+n of zone z */
+    void (*update)(int z, int leds, const unsigned char *rgb, const unsigned char *was); /* zone z to rgb; was: what it holds, or NULL */
     void (*blank)(int z, int leds);     /* zone z dark */
 };
 static const struct lights_port lights_ports[] = {
-    {"aura-usb", aura_find, aura_setup, aura_window, aura_blank},
+    {"aura-usb", aura_find, aura_setup, aura_update, aura_blank},
 };
 static const struct lights_port *lp = &lights_ports[0];
 static int port_zones = MAXCH;
@@ -207,15 +226,16 @@ static int port_zones = MAXCH;
 static unsigned char cur[MAXCH * MAXLEDS * 3], sent[MAXCH][MAXLEDS * 3];
 static int have_sent[MAXCH];
 
-/* Send each zone of `rgb` that differs from what the controller already holds. */
+/* Send each zone of `rgb` that differs from what the controller already holds; the port
+ * skips the parts of it that are unchanged. */
 static void show(const struct bundle *bd, const unsigned char *rgb) {
     size_t zb = (size_t)bd->leds * 3;
     for (int z = 0; z < bd->zones && z < port_zones; z++) {
         const unsigned char *c = rgb + z * zb;
         if (have_sent[z] && !memcmp(c, sent[z], zb)) continue;
+        lp->update(z, bd->leds, c, have_sent[z] ? sent[z] : NULL);
         memcpy(sent[z], c, zb);
         have_sent[z] = 1;
-        lp->window(z, 0, bd->leds, c);
     }
 }
 
@@ -292,10 +312,11 @@ int main(int argc, char **argv) {
             continue;
         }
         if (pread(bd.fd, cur, fb, HDR + (off_t)i * fb) != (ssize_t)fb) { say("frame read failed\n"); return 1; }
+        if (frames % bd.refresh == 0) memset(have_sent, 0, sizeof have_sent); /* every window again */
         show(&bd, cur);
         frames++;
         i = (i + 1) % bd.frames;
-        next.tv_nsec += 1000000000L / bd.fps;
+        next.tv_nsec += (long)bd.period_ns;
         while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
