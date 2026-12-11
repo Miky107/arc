@@ -276,7 +276,7 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
 
     widgets = panel.get("widgets", [])
     font_ids: dict[str, int] = {}
-    used: dict[int, list] = {}
+    charsets: dict[int, list] = {}
     rings: list[tuple[int, int]] = []
     records = []
     for wi, w in enumerate(widgets):
@@ -297,7 +297,7 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             fmt, missing = w["format"], w.get("missing", "--")
             chars = strftime_charset(fmt) if metric in ("clock", "date") else printf_charset(fmt)
             chars += missing
-            used.setdefault(ref, [F[fname], set()])[1].update(chars)
+            charsets.setdefault(ref, [F[fname], set()])[1].update(chars)
             anchor = w.get("anchor", "la")
             ha, va = HALIGN[anchor[0]], VALIGN[anchor[1]]
             X, Y = w["at"]
@@ -323,7 +323,7 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                        + fixed(fmt, 32) + fixed(missing, 8))
 
     glyph_sets = {}
-    for fid, (font, chars) in used.items():
+    for fid, (font, chars) in charsets.items():
         chars = "".join(sorted(chars))
         bad = [c for c in chars if missing_glyph(font, c)]
         if bad:
