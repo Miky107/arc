@@ -225,3 +225,57 @@ estimates are 8 ms/s × (0.91 × write ratio + 0.09 × frame ratio):
 bring `winter` to 177.3 writes/s (−10.7 %). OpenRGB never applies on any other
 window, so whether the controller shows the strip after such a packet is
 unknown. One look at the fans with such a build would settle it.
+
+## History graphs (bundle v6)
+
+A graph keeps its samples in 16 bits, two series per graph, in a ring of
+`window / period` entries: `winter`'s three graphs hold 3 × 2 × 60 × 2 B =
+720 B. Each sample scrolls the whole graph, so every band its box spans is
+drawn and encoded again. That cost is paid once per period, so the period is
+the theme's lever.
+
+**Stats encode** (`bench/encode.sh`, 600 simulated seconds × 5 rounds,
+medians, ms of CPU per simulated second). An earlier layout of `winter`
+(three 1040 × 150 graphs) against main with the old `winter` (rings and a
+list), the period forced with `encode_bench`'s third argument:
+
+| Side | ms/s |
+|---|---|
+| main, old `winter` | 1.19–1.24 |
+| graphs every 1 s | 2.45–2.54 |
+| graphs every 2 s | 1.53–1.59 |
+| graphs every 3 s | 1.30–1.35 |
+
+So one scroll of three 1040-wide graphs costs about 1.3 ms. The final
+`winter` (three 976 × 150 graphs every 3 s, stats on x 0..1104) against
+main f89319f with the old `winter`: 1.254 against 1.213 ms/s (+3 %).
+
+**Frame budget.** A graph's worst history (a value swinging between bottom
+and top every few samples) is what sizes the frame, and it, not the CPU,
+chose `winter`'s period. `arc-panel check`, worst frame in bytes of 266 240:
+
+| `winter` layout | every 2 s | every 3 s |
+|---|---|---|
+| stats 0..1296, graphs 1168 wide, video 1104 | 258 840 (3 %) | 236 123 (11 %) |
+| stats 0..1104, graphs 976 wide, video 1296 (shipped) | 244 247 (8 %) | 227 684 (14 %) |
+
+The moonlit grade of the video costs about 9 KB over a grey one (249 886
+against 258 840 at the first layout, every 2 s).
+
+**Player** (`bench/local.sh`, real `winter` on each side):
+3 rounds × 30 s, main f89319f's player with the old `winter` against this
+branch with the final one, medians:
+
+| Mode | Side | CPU ms/s | RSS kB (anon + file) |
+|---|---|---|---|
+| panel-file | main | 5.53 | 412 (316 + 96) |
+| panel-file | graphs | 6.06 | 408 (304 + 104) |
+| panel-pty | main | 6.42 | 412 (316 + 96) |
+| panel-pty | graphs | 6.27 | 408 (304 + 104) |
+
+RSS is 4 kB lower: 12 kB less anonymous memory (the new `winter` loads no
+ring tables, 12 kB in the old one, and 7 kB fewer glyphs; a graph's own ring
+is under 1 kB) and 8 kB more file pages (the graph code). The CPU column does not resolve the +3 % the
+encode bench shows: within one side the three runs spread from 3.15 to 6.77
+ms/s (another container was benchmarking at the same time). An earlier
+5 × 30 s run with the 1168-wide layout every 2 s gave the same RSS.

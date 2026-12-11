@@ -144,7 +144,8 @@ from the right, a sample with no value is a gap, and a reload onto a graph of
 the same metrics, period and scale keeps the history. Every sample scrolls the
 graph, so every band its box spans is encoded again: on the 6.67" panel about
 1.3 ms of CPU for three 1040-wide graphs (docs/players-small.md), which the
-period divides. A graph's worst case for the frame budget is a value that
+period divides (`winter`: three 976-wide graphs every 3 s, 1.25 ms of stats
+work per second against 1.21 for its old rings). A graph's worst case for the frame budget is a value that
 swings between the bottom and the top every sample or two; `arc-panel check`
 sizes every graph at its worst history, so a theme with large graphs may need
 a longer period, a lower box or a thinner line to fit (`winter` in
