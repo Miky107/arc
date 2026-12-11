@@ -4,9 +4,12 @@
  * temp now and then, the clock every minute), each followed by detect_changes
  * and render_dirty, as run() does once a second.
  *
- *   encode_bench DIR N     prints CPU time per simulated second, the number of
+ *   encode_bench DIR N [P] prints CPU time per simulated second, the number of
  *                          strip encodes, and an FNV-1a hash over every encoded
  *                          stats scan: equal hashes = byte-identical output.
+ *                          Graphs (bundle v6) take a sample each second as in
+ *                          run(), every P seconds when P is given (else the
+ *                          bundle's period).
  *
  * Built against whichever arc-panel.c is on the include path (bench/local.sh
  * compiles it once per side).
@@ -20,11 +23,14 @@ static uint64_t rng = 0x9E3779B97F4A7C15ULL;
 static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: encode_bench DIR N\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: encode_bench DIR N [GRAPH_PERIOD]\n"); return 2; }
     static struct bundle b;
     long n = atol(argv[2]);
     struct metrics m = {{20, 45, 38, 61, 0.4, 0.1, 1234.0, 0, 0}, 1796958000};
     if (load_bundle(argv[1], &b) || prime(&b, &m)) return 1;
+#ifdef G_NONE /* a player with graphs */
+    for (int i = 0; argc > 3 && i < b.ngr; i++) b.gr[i].period = (uint16_t)atoi(argv[3]);
+#endif
     uint64_t h = 1469598103934665603ULL;
     long encodes = 0;
     struct timespec t0, t1;
@@ -39,6 +45,9 @@ int main(int argc, char **argv) {
         m.v[M_NET_UP] = (rnd() % 4 == 0) ? (rnd() % 20000) / 100.0 : (rnd() % 10) / 10.0;
         m.v[M_UPTIME_H] += 1 / 3600.0;
         int before[MAX_REGIONS];
+#ifdef G_NONE
+        graph_sample(&b, &m);
+#endif
         detect_changes(&b, &m);
         for (int i = 0; i < b.nreg; i++) before[i] = b.reg[i].kind == R_STATS && b.reg[i].dirty;
         if (render_dirty(&b, &m)) return 1;

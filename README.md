@@ -6,8 +6,8 @@ and a theme builder that runs on another machine.
 
 - `panel/arc-panel.c`: plays a bundle on the LCD. Animation strips are
   pre-encoded and sent by sendfile; the stats strip's bands are re-encoded only
-  when a value they show changes. A static musl binary, about 0.4 MB RSS
-  (docs/players-small.md).
+  when a value they show changes (or a history graph scrolls). A static musl
+  binary, about 0.4 MB RSS (docs/players-small.md).
 - `panel/arc-bake.c`: build-machine tool that bakes video frames into
   animation strips; only it links the JPEG decoder.
 - `lights/arc-lights.c`: plays a baked colour loop on the Aura controller
@@ -42,25 +42,33 @@ A theme is a folder with a `theme.toml` and the assets it names (fonts,
 images, video); the profile takes the folder's name. Paths are relative to the
 file that names them, and a remote source is `{ url, sha256 }`, fetched once
 into the build cache and checked. `extends = "../base/theme.toml"` inherits a
-sibling theme and overrides parts of it. Build one folder with
+sibling theme and overrides parts of it. Numbers named in `[vars]` can be
+used anywhere as `${expression}` (numbers, vars, `+ - * / // %`, brackets): a
+string that is only `${...}` becomes the number, one inside a longer string
+(an ffmpeg filter) is replaced by it. They resolve after `extends`, so a child
+that changes a var moves everything computed from it; a var may use the vars
+above it. Build one folder with
 `./arctl build path/to/theme --out build/profiles`, or a folder of them with
 `make THEMES=path/to/themes`.
 
 The schema, by example: `tests/fixtures/themes/full/theme.toml` uses every
-region, static, widget and layer kind (`dim` and `aurora` show `extends`,
-lights off and the aurora preset; `sources` declares metric sources; `strip90`
-and `strip270` are a 428x142 screen at both rotations).
+region, static, widget and layer kind, a graph with two series among them
+(`dim` and `aurora` show `extends`, lights off and the aurora preset; `sources`
+declares metric sources and graphs one; `strip90` and `strip270` are a 428x142
+screen at both rotations, `left` the same with the stats region first and its
+split a var).
 
 ```toml
+[vars]                 # name = number or "${expression}", used elsewhere as "${...}"
 [panel]                # fps, brightness 0..100, JPEG quality, size (the device's landscape), font_dir
 [panel.device]         # the screen: port, usb, reports, framebuffer, rotation (default: the 6.67")
 [panel.fonts]          # name = { file, size, weight?, tabular? }
-[[panel.regions]]      # left to right, each starting on a 16-row framebuffer boundary:
+[[panel.regions]]      # left to right, in any order and widths, each starting on a 16-row framebuffer boundary:
                        # kind = "video" (source, start, duration, ffmpeg filter)
                        # or "stats" (gradient = [top, bottom])
 [panel.sources.NAME]   # a metric read from a file: path, key?, field?, scale?, offset?, rate?, range
 [[panel.static]]       # baked into a stats region: text, line, rect, image
-[[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar;
+[[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar, graph;
                        # metric: cpu temp ram disk net_down net_up uptime_h clock date, or a source
 [lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
 [[lights.layers]]      # docs/lights.md
@@ -104,6 +112,43 @@ path = "/proc/pressure/cpu"   # "some avg10=1.25 avg60=..."
 key = "avg10="
 range = [0, 100]
 ```
+
+A history graph draws the last `window` seconds of a metric (built-in or a
+source; not the clock or the date) as an antialiased line over a translucent
+fill, newest at the right, optionally with a second series on the same scale:
+
+```toml
+[[panel.widgets]]
+region = 1
+kind = "graph"
+metric = "net_down"
+at = [80, 850]                # the box (landscape, region-local); nothing is drawn outside it
+size = [1040, 150]
+window = 180                  # seconds shown ...
+period = 2                    # ... one sample every period s (the mean of the values in it):
+                              # window / period samples, 2..the box's width
+scale = "auto"                # or [lo, hi]: fixed, values clamped to it
+floor = 2                     # auto: the top is lo + (floor - lo) * 2^k, the smallest that holds
+                              # every sample shown (lo defaults to 0)
+line = "#8fb4ff"
+fill = "#8fb4ff"              # default: the line's colour
+fill_alpha = 0.3              # 0..1 (0: no fill; default 0.18)
+line_width = 2                # 0.25..16 px in steps of 0.25, at most half the height
+grid = { count = 5, color = "#141c2b", width = 1 }  # horizontal lines, baked into the background
+second = { metric = "net_up", line = "#c9a3ff", fill_alpha = 0.3 }
+```
+
+The player keeps each sample in 16 bits (within 2^-12 of the graph's height)
+in a ring per graph; a graph starts empty when the player starts and fills
+from the right, a sample with no value is a gap, and a reload onto a graph of
+the same metrics, period and scale keeps the history. Every sample scrolls the
+graph, so every band its box spans is encoded again: on the 6.67" panel about
+1.3 ms of CPU for three 1040-wide graphs (docs/players-small.md), which the
+period divides. A graph's worst case for the frame budget is a value that
+swings between the bottom and the top every sample or two; `arc-panel check`
+sizes every graph at its worst history, so a theme with large graphs may need
+a longer period, a lower box or a thinner line to fit (`winter` in
+arc-themes is sized this way).
 
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the

@@ -1,0 +1,26 @@
+# Test fixture: strip90/ with the stats region first (landscape x 0..256) and the
+# video after it (256..428, framebuffer rows 256..428 at rotation 90: the partial
+# MCU row is in the video strips). Same widgets at the same region-local places,
+# so the landmarks move to stats (28, 23) red and (20, 126) blue. The split is a
+# var: the regions and the video filter follow it.
+extends = "../strip90/theme.toml"
+
+[vars]
+stats = 0
+split = 256
+
+[[panel.regions]]
+kind = "stats"
+x = 0
+width = "${split}"
+gradient = ["#101a30", "#301020"]
+
+[[panel.regions]]
+kind = "video"
+x = "${split}"
+width = "${428 - split}"
+source = "clip.mkv"
+start = 0
+duration = 1
+filter = "scale=${428 - split}:142:flags=lanczos,format=rgb24"
+intermediate_q = 4

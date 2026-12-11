@@ -4,8 +4,12 @@
 # Landmarks for the rotation invariant (tests/invariants.sh), placed off-centre so
 # a flip on either axis shows: a red static rect at stats (8..48, 8..38) and a
 # blue bar at stats (8.., 120..132), drawn by the player (disk 48.3% -> 28 px).
-# strip270/ extends this file with the other rotation.
+# strip270/ extends this file with the other rotation; left/ puts the stats region first.
 extends = "../full/theme.toml"
+
+# the stats region's index, so left/ can reorder the regions and keep these widgets
+[vars]
+stats = 1
 
 [panel]
 size = [428, 142]
@@ -39,14 +43,14 @@ width = 268
 gradient = ["#101a30", "#301020"]
 
 [[panel.static]]
-region = 1
+region = "${stats}"
 kind = "rect"
 at = [8, 8]
 size = [40, 30]
 color = "#ff2020"
 
 [[panel.static]]
-region = 1
+region = "${stats}"
 kind = "text"
 text = "STRIP"
 font = "tiny"
@@ -55,7 +59,7 @@ anchor = "la"
 color = "#80b0e8"
 
 [[panel.widgets]]
-region = 1
+region = "${stats}"
 kind = "text"
 metric = "clock"
 format = "%H:%M"
@@ -65,7 +69,7 @@ anchor = "mm"
 color = "#d6e4f8"
 
 [[panel.widgets]]
-region = 1
+region = "${stats}"
 kind = "ring"
 metric = "cpu"
 center = [205, 71]
@@ -75,7 +79,7 @@ track = "#1a243c"
 colors = ["#80b0e8", "#ff5a78"]
 
 [[panel.widgets]]
-region = 1
+region = "${stats}"
 kind = "text"
 metric = "cpu"
 format = "%d%%"
@@ -85,7 +89,7 @@ anchor = "mm"
 color = "#d6e4f8"
 
 [[panel.widgets]]
-region = 1
+region = "${stats}"
 kind = "text"
 metric = "temp"
 format = "%+.1f C"
@@ -96,12 +100,26 @@ anchor = "ls"
 color = "#d6e4f8"
 
 [[panel.widgets]]
-region = 1
+region = "${stats}"
 kind = "bar"
 metric = "disk"
 at = [8, 120]
 size = [60, 12]
 colors = ["#2020ff", "#2020ff"]
+
+# a graph (cpu, fixed scale), away from the landmarks and their mirror images
+[[panel.widgets]]
+region = "${stats}"
+kind = "graph"
+metric = "cpu"
+at = [90, 62]
+size = [64, 56]
+window = 60
+scale = [0, 100]
+line = "#80b0e8"
+fill_alpha = 0.3
+line_width = 1.5
+grid = { count = 3, color = "#1a243c" }
 
 [lights]
 kind = "off"

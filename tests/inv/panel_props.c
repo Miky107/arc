@@ -8,8 +8,9 @@
  *   panel_props size DIR            worst frame over adversarial metrics and a noise envelope
  *   panel_props sample              live sampler stays in the widget domain
  *   panel_props envelope            control frames: length and 16-bit checksum
- *   panel_props frame DIR OUT       deterministic frame (fixed metrics and time) for the pin
+ *   panel_props frame DIR OUT       deterministic frame (fixed metrics, time and graph history) for the pin
  *   panel_props fuzz DIR N SEED     malformed bundles are refused without memory errors (build with ASan)
+ *   panel_props graph DIR DIR2 [LABEL]  graph samples, ring, period, carry-over, scale, bounds, band independence
  *
  * Output: one line per property, "PASS name detail" or "FAIL name counterexample".
  */
@@ -241,6 +242,10 @@ static int cmd_jpeg(const char *dir) {
         MOVE(M_UPTIME_H, rnd() % 1000000);
         if (all || pick == 7) m.now = 1796958000 + (time_t)(rnd() % 3153600000u);
 #undef MOVE
+        /* graphs scroll every step (a sample each); now and then a whole new history */
+        graph_sample(&b, &m);
+        if (k % 50 == 25) for (int gi = 0; gi < b.ngr; gi++) graph_shape(&b.gr[gi], (int)(rnd() % G_SHAPES));
+        if (k % 50 == 49) graph_demo(&b, (uint32_t)k);
         for (int ri = 0; ri < b.nreg; ri++) {
             struct region *r = &b.reg[ri];
             if (r->kind != R_STATS) continue;
@@ -256,9 +261,7 @@ static int cmd_jpeg(const char *dir) {
                     const struct widget *w = &b.wid[i];
                     const struct placed *p = &placed[i];
                     if (w->region != ri || p->hi <= xa || p->lo >= xb) continue;
-                    if (w->type == W_TEXT) draw_text(&b, xa, xb, w, p);
-                    else if (w->type == W_RING) draw_ring(&b, xa, xb, w, p);
-                    else draw_bar(xa, xb, w, p);
+                    draw_widget(&b, xa, xb, w, p);
                 }
                 memcpy(canvas + (size_t)k * BAND * row, band, rows * row);
             }
@@ -567,6 +570,78 @@ static int cmd_text(const char *dir) {
     return 0;
 }
 
+/* ------------------------------------------------------- graph helpers */
+
+static double urand(void) { return (rnd() >> 8) / 16777216.0; }
+
+/* A random value for a graph's metric: inside and around its scale, now and then none. */
+static double graph_value(const struct graph *g) {
+    uint32_t k = rnd() % 16;
+    double span = g->hi - g->lo;
+    if (k == 0) return NAN;
+    if (k == 1) return g->lo - urand() * span;           /* below the scale */
+    if (k == 2) return g->hi + urand() * span * 3000;    /* far above it */
+    if (k == 3) return g->lo + span * ldexp(urand(), -(int)(rnd() % 20)); /* tiny */
+    return g->lo + urand() * span * (k == 4 ? 4 : 1);
+}
+
+/* Landscape drawing for the tests: at() into a region-sized canvas, rows of cw pixels. */
+static unsigned char *land_canvas(const struct bundle *b, const struct region *r) {
+    int cw = r->w, lh = b->lh;
+    size_t bytes = (size_t)cw * lh * 3;
+    unsigned char *fbb = malloc(bytes), *canvas = malloc(bytes);
+    if (pread(r->fd, fbb, bytes, 0) != (ssize_t)bytes) die("background");
+    for (int x = 0; x < cw; x++)
+        for (int y = 0; y < lh; y++)
+            memcpy(canvas + ((size_t)y * cw + x) * 3,
+                   fbb + (b->dev.rot270 ? (size_t)(cw - 1 - x) * lh + y : (size_t)x * lh + (lh - 1 - y)) * 3, 3);
+    free(fbb);
+    return canvas;
+}
+
+static void draw_into(struct bundle *b, unsigned char *canvas, int cw, const struct widget *w, int xa, int xb) {
+    unsigned char *keep = band;
+    ptrdiff_t k0 = at_base, k1 = at_dx, k2 = at_dy;
+    struct placed p;
+    struct metrics m = {0};
+    place(b, w, &m, &p);
+    band = canvas; at_base = 0; at_dx = 3; at_dy = (ptrdiff_t)cw * 3;
+    draw_widget(b, xa, xb, w, &p);
+    band = keep; at_base = k0; at_dx = k1; at_dy = k2;
+}
+
+/* A random history for graph gi, of one of G_KINDS kinds, each with random
+ * parameters (wider than check's graph_shape family): 0 uniform noise, 1 noise
+ * at 0 or 1, 2 noise with gaps, 3 square wave (period 2..16, random phase,
+ * levels low 0..0.3 and high 0.7..1, the second series at its own phase),
+ * 4 sawtooth (random period and phase, the second series either way),
+ * 5 triangle wave, 6 random walk with large steps, 7 lone samples between
+ * gaps, 8 half empty then noise, 9 one of check's own shapes. */
+#define G_KINDS 10
+static void graph_history(struct bundle *b, int gi, int kind) {
+    struct graph *g = &b->gr[gi];
+    if (kind == 9) { graph_shape(g, (int)(rnd() % G_SHAPES)); g->head = rnd() % g->n; return; }
+    int per = 2 + rnd() % 15, ph[2] = {(int)(rnd() % per), (int)(rnd() % per)}, down = rnd() & 1;
+    double lo = urand() * 0.3, hi = 0.7 + urand() * 0.3, walk[2] = {urand(), urand()};
+    for (int k = 0; k < 2; k++)
+        for (int j = 0; j < g->n; j++) {
+            double v, q = (double)((j + ph[k]) % per) / (per - 1);
+            switch (kind) {
+            case 0: v = urand(); break;
+            case 1: v = rnd() & 1; break;
+            case 2: v = rnd() % 3 ? urand() : NAN; break;
+            case 3: v = (j + ph[k]) % per < per / 2 ? lo : hi; break;
+            case 4: v = k && down ? 1 - q : q; break;
+            case 5: v = q < 0.5 ? 2 * q : 2 - 2 * q; break;
+            case 6: walk[k] += (urand() - 0.5) * 1.6; walk[k] = walk[k] < 0 ? -walk[k] : walk[k] > 1 ? 2 - walk[k] : walk[k]; v = walk[k]; break;
+            case 7: v = j % 2 ? NAN : urand(); break;
+            default: v = j < g->n / 2 ? NAN : urand(); break;
+            }
+            g->hist[k * g->n + j] = k && g->metric2 == 0xFF ? G_NONE : g_enc(v);
+        }
+    g->head = rnd() % g->n; g->gen++;
+}
+
 /* ---------------------------------------------------------------- size */
 
 static size_t stats_scan_for(struct bundle *b, const struct metrics *m) {
@@ -617,9 +692,30 @@ static int cmd_size(const char *dir) {
     }
     size_t worst_stats = 0, at_worst_vec = 0, sw = check_stats(&b); /* what arc-panel check sizes */
     (void)nworst;
-    for (int k = 0; k < nc; k++) {
-        size_t s = stats_scan_for(&b, &c[k]);
-        if (s > worst_stats) { worst_stats = s; at_worst_vec = k; }
+    /* graphs: an adversarial search over histories (each graph its own random kind and
+     * parameters, graph_history) with the most-ink vector; the 3 largest are then
+     * tried with every candidate vector */
+    static struct gset { uint16_t hist[MAX_GRAPHS][4800], head[MAX_GRAPHS]; size_t bytes; } top[3], cur;
+    int ntop = 0, trials = b.ngr ? 200 : 0;
+    for (int t = 0; t < trials; t++) {
+        for (int gi = 0; gi < b.ngr; gi++) graph_history(&b, gi, t < G_KINDS ? t : (int)(rnd() % G_KINDS));
+        cur.bytes = stats_scan_for(&b, &ink);
+        for (int gi = 0; gi < b.ngr; gi++) { memcpy(cur.hist[gi], b.gr[gi].hist, (size_t)b.gr[gi].n * 4); cur.head[gi] = b.gr[gi].head; }
+        int at = ntop < 3 ? ntop++ : 2;
+        if (at == 2 && ntop == 3 && cur.bytes <= top[2].bytes) continue;
+        top[at] = cur;
+        for (int q = at; q > 0 && top[q].bytes > top[q - 1].bytes; q--) { struct gset x = top[q]; top[q] = top[q - 1]; top[q - 1] = x; }
+    }
+    for (int h = 0; h < (ntop ? ntop : 1); h++) {
+        for (int gi = 0; gi < b.ngr; gi++) { memcpy(b.gr[gi].hist, top[h].hist[gi], (size_t)b.gr[gi].n * 4); b.gr[gi].head = top[h].head[gi]; b.gr[gi].gen++; }
+        for (int k = 0; k < nc; k++) {
+            size_t s = stats_scan_for(&b, &c[k]);
+            if (s > worst_stats) { worst_stats = s; at_worst_vec = k; }
+        }
+    }
+    if (ntop) {
+        printf("  graphs: %d adversarial histories with the most-ink vector, largest %zu, %zu, %zu B of stats\n", trials, top[0].bytes, ntop > 1 ? top[1].bytes : 0, ntop > 2 ? top[2].bytes : 0);
+        for (int gi = 0; gi < b.ngr; gi++) { memcpy(b.gr[gi].hist, top[0].hist[gi], (size_t)b.gr[gi].n * 4); b.gr[gi].head = top[0].head[gi]; b.gr[gi].gen++; }
     }
     /* noise envelope: every text widget's widest ink box filled with random pixels, rings and bars full */
     size_t envelope = 0;
@@ -641,6 +737,10 @@ static int cmd_size(const char *dir) {
         for (int i = 0; i < b.nwid; i++) {
             struct widget *w = &b.wid[i];
             if (w->region != ri) continue;
+            if (w->type == W_GRAPH) { /* the largest history the search found, drawn by the player's code */
+                draw_into(&b, canvas, cw, w, 0, cw);
+                continue;
+            }
             if (w->type == W_RING || w->type == W_BAR) { /* full: every pixel the widget can paint */
                 unsigned char col[3]; ramp(w, 100, col);
                 int rr = w->type == W_RING ? b.rings[w->ref].r : 0;
@@ -694,8 +794,8 @@ static int cmd_size(const char *dir) {
     }
     size_t worst = fixed + anim + worst_stats, env = fixed + anim + envelope;
     PROP("frame-budget", worst <= MAX_FRAME && env <= MAX_FRAME,
-         "header+markers %zu + largest animation strip %zu + stats: arc-panel check %zu, worst candidate %zu (vector %zu), noise envelope %zu -> worst frame %zu, envelope frame %zu of %d B (margin %.0f%%)",
-         fixed, anim, sw, worst_stats, at_worst_vec, envelope, worst, env, MAX_FRAME, 100.0 * (MAX_FRAME - (double)env) / MAX_FRAME);
+         "header+markers %zu + largest animation strip %zu + stats: arc-panel check %zu, worst candidate %zu (vector %zu), noise envelope %zu%s -> worst frame %zu, envelope frame %zu of %d B (margin %.0f%%)",
+         fixed, anim, sw, worst_stats, at_worst_vec, envelope, b.ngr ? " (graphs at the searched worst, not noise)" : "", worst, env, MAX_FRAME, 100.0 * (MAX_FRAME - (double)env) / MAX_FRAME);
     PROP("check-covers-worst", worst_stats <= sw,
          "arc-panel check (sample_worst and the metric classes, then the time swept by bytes) gives %zu B of stats, the adversarial candidates %zu B (an estimate: the noise envelope is the bound)", sw, worst_stats);
     return 0;
@@ -764,7 +864,9 @@ static int cmd_envelope(void) {
 static int cmd_frame(const char *dir, const char *out) {
     static struct bundle b;
     struct metrics m; fixed_metrics(&m);
-    if (load_bundle(dir, &b) || prime(&b, &m)) return 1;
+    if (load_bundle(dir, &b)) return 1;
+    graph_demo(&b, 3); /* as run --graphs 3 */
+    if (prime(&b, &m)) return 1;
     return write_once(&b, out);
 }
 
@@ -876,7 +978,10 @@ static int cmd_fuzz(const char *src, long iters, unsigned seed) {
         fprintf(stderr, "CASE iter=%ld seed=%u file=%s kind=%d at=%zu len=%zu/%zu\n", it, seed, names[fi], kind, at, n, olen[fi]);
         snprintf(p, sizeof p, "%s/%s", dir, names[fi]);
         writef(p, mut, n);
-        if (load_bundle(dir, &b) == 0 && prime(&b, &m) == 0) accepted++;
+        if (load_bundle(dir, &b) == 0) {
+            for (int gi = 0; gi < b.ngr; gi++) graph_shape(&b.gr[gi], (int)(it % G_SHAPES)); /* draw what the mutated graph records say */
+            if (prime(&b, &m) == 0) accepted++;
+        }
         bundle_free(&b);
         writef(p, orig[fi], olen[fi]);
         free(mut);
@@ -884,6 +989,165 @@ static int cmd_fuzz(const char *src, long iters, unsigned seed) {
     PROP("load-refuses-malformed", 1, "%ld mutated bundles (bit flips, truncation, extreme fields) loaded under AddressSanitizer+UBSan without a memory error; %d accepted", iters, accepted);
     snprintf(p, sizeof p, "rm -rf %s", dir);
     if (system(p)) {}
+    return 0;
+}
+
+/* ---------------------------------------------------------------- graph */
+
+static int cmd_graph(const char *dir, const char *srcdir) {
+    /* every code decodes to a value that encodes back to it, in increasing order */
+    int bad = 0; char first[200] = "";
+    double prev = -1;
+    for (unsigned c = 0; c < G_NONE; c = c ? c + 1 : 2048) { /* 0, then E >= 1: the codes g_enc makes */
+        double v = g_dec((uint16_t)c);
+        if (!(v > prev) || g_enc(v) != c) { if (!bad++) snprintf(first, sizeof first, "code %u -> %.17g -> %u", c, v, g_enc(v)); }
+        prev = v;
+    }
+    PROP("graph-code-exhaustive", bad == 0 && g_enc(NAN) == G_NONE, "every code g_enc makes (0, 2048..65534) decodes to an increasing value that encodes back to the same code; NAN is %u%s%s", G_NONE, bad ? "; first: " : "", bad ? first : "");
+    /* error of a value kept in 16 bits: at most 2^-12 below 1, 2^-12 relative above, saturating at 2^19 */
+    bad = 0; double worst_abs = 0, worst_rel = 0;
+    long n_enc = 0;
+    for (long k = 0; k < 2000000; k++) {
+        double v = k < 64 ? ldexp(1, (int)k - 30) : k < 128 ? ldexp(1, (int)k - 94) * (1 - 0x1p-40) : ldexp(urand(), (int)(rnd() % 36) - 16);
+        double d = g_dec(g_enc(v)), e = fabs(d - v);
+        n_enc++;
+        double big = g_dec(G_NONE - 1); /* 524032: from there on, the largest code */
+        int ok = v >= big ? d == big : v < 1 ? e <= 0x1p-12 : e <= v * 0x1p-12;
+        if (v < 1 && e > worst_abs) worst_abs = e;
+        if (v >= 1 && v < big && e / v > worst_rel) worst_rel = e / v;
+        if (!ok && !bad++) snprintf(first, sizeof first, "%.17g -> %.17g", v, d);
+    }
+    PROP("graph-code-error", bad == 0, "%ld values 2^-30..2^20: kept within 2^-12 below 1 (worst %.3g) and 2^-12 relative above (worst %.3g), the largest code (524032) from there on, so a graph's line is within 2^-12 of its height (0.26 px at 1080)%s%s",
+         n_enc, worst_abs, worst_rel, bad ? "; first: " : "", bad ? first : "");
+
+    static struct bundle b, o;
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || load_bundle(srcdir, &o) || !b.ngr || !o.ngr) { PROP("graph-ring", 0, "bundles did not load or have no graph"); return 0; }
+    /* ring and period: after any number of samples, sample j (oldest first) is the mean of
+     * the available values of period number (pushes - n + j), or none */
+    bad = 0;
+    long pushes_total = 0;
+    struct bundle *bs[2] = {&b, &o};
+    for (int t = 0; t < 400; t++) {
+        struct bundle *B = bs[t & 1];
+        struct graph *g = &B->gr[0];
+        uint16_t n0 = g->n, p0 = g->period;
+        g->n = 2 + rnd() % (n0 - 1); g->period = 1 + rnd() % 5;
+        for (int k = 0; k < 2 * n0; k++) g->hist[k] = G_NONE;
+        g->head = 0; g->tick = 0; g->acc[0] = g->acc[1] = 0; g->nacc[0] = g->nacc[1] = 0;
+        int samples = rnd() % (3 * g->n * g->period + 3), np = samples / g->period;
+        uint16_t *want = malloc(((size_t)np + 1) * 2 * sizeof *want);
+        double sum[2] = {0, 0}; int cnt[2] = {0, 0};
+        int mi[2] = {B->wid[g->wid].metric, g->metric2};
+        for (int k = 0, p = 0; k < samples; k++) {
+            for (int s = 0; s < 2; s++) if (mi[s] != 0xFF) m.v[mi[s]] = graph_value(g);
+            for (int s = 0; s < 2; s++) { double v = mi[s] == 0xFF ? NAN : m.v[mi[s]]; if (!isnan(v)) { sum[s] += v; cnt[s]++; } }
+            graph_sample(B, &m);
+            if ((k + 1) % g->period == 0) {
+                for (int s = 0; s < 2; s++) { want[2 * p + s] = graph_code(g, cnt[s] ? sum[s] / cnt[s] : NAN); sum[s] = 0; cnt[s] = 0; }
+                p++;
+            }
+        }
+        pushes_total += np;
+        for (int j = 0; j < g->n; j++)
+            for (int s = 0; s < 2; s++) {
+                int src = np - g->n + j;
+                uint16_t w = src < 0 ? G_NONE : want[2 * src + s], got = g->hist[s * g->n + (g->head + j) % g->n];
+                if (got != w && !bad++) snprintf(first, sizeof first, "n %d period %d after %d samples: sample %d series %d is %u, not %u", g->n, g->period, samples, j, s, got, w);
+            }
+        free(want);
+        g->n = n0; g->period = p0;
+    }
+    PROP("graph-ring", bad == 0, "400 runs (random n and period 1..5, random values: none, below, far above, tiny): after k samples sample j is the mean of the available values of period k/period - n + j, none before the first; %ld periods%s%s",
+         pushes_total, bad ? "; first: " : "", bad ? first : "");
+    /* carry-over on reload: the newest min(n_old, n_new) samples in order; nothing for another metric */
+    bad = 0;
+    for (int t = 0; t < 200; t++) {
+        static struct bundle nb;
+        bundle_free(&nb);
+        if (load_bundle(dir, &nb)) { bad++; break; }
+        struct graph *g = &b.gr[0], *h = &nb.gr[0];
+        for (int k = 0; k < 2 * g->n; k++) g->hist[k] = (uint16_t)(rnd() % G_NONE);
+        g->head = rnd() % g->n;
+        uint16_t hn = h->n;
+        h->n = 2 + rnd() % (hn - 1);
+        int other = t % 5 == 4;
+        if (other) h->metric2 = h->metric2 == 0xFF ? M_CPU : 0xFF;
+        graph_carry(&nb, &b);
+        int k = g->n < h->n ? g->n : h->n;
+        for (int j = 0; j < h->n; j++)
+            for (int s = 0; s < 2; s++) {
+                int src = j - (h->n - k);
+                uint16_t w = other || src < 0 ? G_NONE : g->hist[s * g->n + (g->head + g->n - k + src) % g->n];
+                if (h->hist[s * h->n + (h->head + j) % h->n] != w && !bad++)
+                    snprintf(first, sizeof first, "old n %d new n %d%s: sample %d series %d differs", g->n, h->n, other ? " (other metric)" : "", j, s);
+            }
+        h->n = hn;
+    }
+    PROP("graph-carry", bad == 0, "200 reloads onto a graph of the same metrics and scale (random sizes) keep the newest samples in order; onto another metric, none%s%s", bad ? "; first: " : "", bad ? first : "");
+    /* scale: the top is 1 on a fixed scale, else the smallest power of two >= every sample */
+    bad = 0;
+    for (int t = 0; t < 2000; t++) {
+        struct bundle *B = bs[t & 1];
+        struct graph *g = &B->gr[0];
+        uint8_t a0 = g->autoscale;
+        g->autoscale = t % 3 != 0;
+        double mx = 0;
+        for (int k = 0; k < 2 * g->n; k++) {
+            double v = rnd() % 4 ? ldexp(urand(), (int)(rnd() % 24) - 4) : NAN;
+            g->hist[k] = g_enc(v);
+            if (g->hist[k] != G_NONE && g_dec(g->hist[k]) > mx) mx = g_dec(g->hist[k]);
+        }
+        double top = graph_top(g), want = 1;
+        if (g->autoscale) while (want < mx) want *= 2;
+        if (top != want && !bad++) snprintf(first, sizeof first, "%s scale, largest sample %.17g: top %.17g, not %.17g", g->autoscale ? "auto" : "fixed", mx, top, want);
+        /* a fixed scale clamps the values it keeps to 0..1 */
+        if (!g->autoscale) {
+            double v = graph_value(g), s = g_dec(graph_code(g, v));
+            if (!isnan(v) && (s < 0 || s > 1) && !bad++) snprintf(first, sizeof first, "fixed scale keeps %.17g as %.17g", v, s);
+        }
+        g->autoscale = a0;
+    }
+    PROP("graph-scale", bad == 0, "2000 histories (auto and fixed): the top is 1 on a fixed scale (values clamped to lo..hi), the smallest power of two holding every sample on an auto scale%s%s", bad ? "; first: " : "", bad ? first : "");
+    /* bounds and band independence: random boxes, line widths, sample counts and histories;
+     * nothing outside the box changes, and drawing in random column chunks equals one pass */
+    bad = 0;
+    long px_checked = 0;
+    for (int t = 0; t < 300; t++) {
+        struct bundle *B = bs[t & 1];
+        struct graph *g = &B->gr[0];
+        struct widget *w = &B->wid[g->wid], w0 = *w;
+        struct graph g0 = *g;
+        const struct region *r = &B->reg[w->region];
+        int cw = r->w;
+        w->w = 2 + rnd() % (cw < 400 ? cw - 1 : 399); w->h = 2 + rnd() % 300;
+        if (w->h > B->lh) w->h = B->lh;
+        w->x = rnd() % (cw - w->w + 1); w->y = rnd() % (B->lh - w->h + 1);
+        g->lw4 = 1 + rnd() % (2 * w->h < 64 ? 2 * w->h : 64);
+        uint16_t n = 2 + rnd() % (w->w - 1 < g0.n - 1 ? w->w - 1 : g0.n - 1);
+        g->n = n;
+        g->autoscale = rnd() & 1;
+        graph_history(B, 0, rnd() % G_KINDS);
+        unsigned char *bg = land_canvas(B, r), *one = malloc((size_t)cw * B->lh * 3), *parts = malloc((size_t)cw * B->lh * 3);
+        memcpy(one, bg, (size_t)cw * B->lh * 3); memcpy(parts, bg, (size_t)cw * B->lh * 3);
+        draw_into(B, one, cw, w, 0, cw);
+        for (int a = 0; a < cw;) { int e = a + 1 + rnd() % 16; if (e > cw) e = cw; draw_into(B, parts, cw, w, a, e); a = e; }
+        for (int y = 0; y < B->lh; y++)
+            for (int x = 0; x < cw; x++) {
+                size_t o = ((size_t)y * cw + x) * 3;
+                int inside = x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h;
+                px_checked++;
+                if (!inside && memcmp(one + o, bg + o, 3) && !bad++)
+                    snprintf(first, sizeof first, "box %d,%d %dx%d line %.2f: pixel %d,%d outside changed", w->x, w->y, w->w, w->h, g->lw4 / 4.0, x, y);
+                if (memcmp(one + o, parts + o, 3) && !bad++)
+                    snprintf(first, sizeof first, "box %d,%d %dx%d line %.2f n %d: pixel %d,%d differs drawn in chunks", w->x, w->y, w->w, w->h, g->lw4 / 4.0, n, x, y);
+            }
+        free(bg); free(one); free(parts);
+        *w = w0; g->n = g0.n; g->lw4 = g0.lw4; g->autoscale = g0.autoscale;
+    }
+    PROP("graph-bounds", bad == 0, "300 random graphs (box up to 400x300, line 0.25..16 px, 2..width samples, %d kinds of history): no pixel outside the box changes, and drawing in random chunks of 1..16 columns equals one pass (%ld pixels)%s%s",
+         G_KINDS, px_checked, bad ? "; first: " : "", bad ? first : "");
+    bundle_free(&b); bundle_free(&o);
     return 0;
 }
 
@@ -1009,7 +1273,7 @@ static int cmd_sources(const char *dir, const char *paths) {
     char old[] = "/tmp/oldXXXXXX", pb[PATH_MAX], msg[512] = "";
     if (!mkdtemp(old)) die("mkdtemp");
     size_t n; unsigned char *raw = slurp_at(dir, "panel.bin", &n);
-    raw[4] = 4; raw[5] = 0;
+    raw[4] = BUNDLE_VERSION - 1; raw[5] = 0;
     snprintf(pb, sizeof pb, "%s/panel.bin", old);
     int fd = open(pb, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0 || write(fd, raw, n) != (ssize_t)n) die(pb);
@@ -1022,8 +1286,8 @@ static int cmd_sources(const char *dir, const char *paths) {
     ssize_t k = pread(err, msg, sizeof msg - 1, 0);
     msg[k > 0 ? k : 0] = 0; msg[strcspn(msg, "\n")] = 0;
     close(err); unlink(pb); rmdir(old);
-    PROP("old-bundle-refused", refused && strstr(msg, "panel.bin has version 4 (this player reads 5; rebuild the theme)"),
-         "a version-4 panel.bin is refused: \"%s\"", msg);
+    PROP("old-bundle-refused", refused && strstr(msg, "panel.bin has version 5 (this player reads 6; rebuild the theme)"),
+         "a version-5 panel.bin is refused: \"%s\"", msg);
     return 0;
 }
 
@@ -1186,6 +1450,7 @@ int main(int argc, char **argv) {
     }
     else if (argc >= 4 && !strcmp(argv[1], "orient")) { prop_suffix = argv[3]; cmd_orient(argv[2], argc - 4, argv + 4); }
     else if (argc >= 5 && !strcmp(argv[1], "fuzz")) cmd_fuzz(argv[2], atol(argv[3]), (unsigned)atoi(argv[4]));
+    else if (argc >= 4 && !strcmp(argv[1], "graph")) { if (argc >= 5) prop_suffix = argv[4]; cmd_graph(argv[2], argv[3]); }
     else { fprintf(stderr, "usage: see the header\n"); return 2; }
     return failures ? 1 : 0;
 }

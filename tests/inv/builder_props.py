@@ -113,4 +113,46 @@ except ab.ThemeError:
     pass
 prop("builder-source-declarations", not bad, f"{len(rows)} paths from tests/inv/source_paths.txt judged as listed, {len(refused) + 1} malformed declarations refused, good ones encoded as 196-byte records; {'; '.join(bad[:3]) or 'all as expected'}")
 
+# named values: [vars] and ${...}, resolved after extends (a child's var moves what is computed from it)
+bad = []
+vdir = Path(tempfile.mkdtemp())
+(vdir / "a").mkdir(); (vdir / "b").mkdir()
+(vdir / "a" / "theme.toml").write_text("""
+[vars]
+split = 1296
+safe = 48
+right = "${split - safe}"
+[panel]
+regions = [{ kind = "stats", x = 0, width = "${split}" },
+           { kind = "video", x = "${split}", width = "${2400 - split}", filter = "crop=w=ih*${2400 - split}/1080:h=ih,scale=${2400 - split}:1080" }]
+widgets = [{ kind = "text", format = "%d%% ${x}", at = ["${right - 86}", "${(1080 - 2 * 150) // 4}"], alpha = "${safe / 96}" }]
+""")
+(vdir / "b" / "theme.toml").write_text('extends = "../a/theme.toml"\n[vars]\nsplit = 1504\n')
+try:
+    ab.resolve_vars(ab.load_theme(vdir / "a" / "theme.toml")[0])
+    bad.append("an unknown name in a longer string accepted")
+except ab.ThemeError:
+    pass
+for f in (vdir / "a" / "theme.toml",):
+    f.write_text(f.read_text().replace(" ${x}", ""))
+want = {"a": (1296, 1104, 1162), "b": (1504, 896, 1370)}
+for t, (sp, vw, rx) in want.items():
+    th = ab.resolve_vars(ab.load_theme(vdir / t / "theme.toml")[0])
+    r, w = th["panel"]["regions"], th["panel"]["widgets"][0]
+    got = (r[0]["width"], r[1]["x"], r[1]["width"], r[1]["filter"], w["at"], w["alpha"], w["format"], "vars" in th)
+    exp = (sp, sp, vw, f"crop=w=ih*{vw}/1080:h=ih,scale={vw}:1080", [rx, 195], 0.5, "%d%%", False)
+    if got != exp or not all(type(x) is int for x in (r[0]["width"], r[1]["x"], w["at"][0], w["at"][1])):
+        bad.append(f"{t}: {got} != {exp}")
+refusals = {"a var used before it is declared": {"vars": {"a": "${b}", "b": 1}},
+            "a var that is not a number": {"vars": {"a": "wide"}}, "a call": {"vars": {"a": 1}, "p": "${abs(a)}"},
+            "an attribute": {"p": "${a.b}"}, "division by zero": {"vars": {"a": 0}, "p": "${4 // a}"},
+            "a syntax error": {"p": "${1 +}"}, "a name with a dash": {"vars": {"a-b": 1}}, "an undeclared name": {"p": ["${a}"]}}
+for what, t in refusals.items():
+    try:
+        ab.resolve_vars(t)
+        bad.append(f"{what}: accepted")
+    except ab.ThemeError:
+        pass
+prop("builder-vars", not bad, f"[vars] and ${{...}} resolve after extends (a child changing split moves the regions, the widget and the ffmpeg filter; whole-string expressions give numbers, integral ones ints), {len(refusals) + 1} malformed uses refused; {'; '.join(bad[:3]) or 'all as expected'}")
+
 sys.exit(1 if failures else 0)

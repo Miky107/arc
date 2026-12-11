@@ -3,7 +3,7 @@
 #   tests/fixtures/stage.sh      then: ./arctl build build/test/fixtures/themes/<name> --out build/test/profiles
 # The clip is ffmpeg's testsrc2 pattern, encoded losslessly (FFV1), so the test
 # needs no network and the repo carries no video. Profiles: full, dim, aurora, sources,
-# strip90, strip270 (a 428x142 screen at both rotations);
+# strip90, strip270 (a 428x142 screen at both rotations), left (strip90 with the stats region first);
 # fx is refused by design (tests/inv/layers_props.py).
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)

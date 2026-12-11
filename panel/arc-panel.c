@@ -15,7 +15,7 @@
  * frame; animation strips go from their file to the panel by sendfile. Stats strips are
  * encoded by jpegenc.h, which gives libjpeg-turbo's bytes for this setting.
  *
- *   arc-panel run   [--bundle DIR] [--port P] [--once OUT.jpg]
+ *   arc-panel run   [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..] [--graphs SEED]]
  *   arc-panel check  DIR            worst-case frame size against the 260 KB budget
  *
  * Animation strips are baked on the build machine by arc-bake (panel/arc-bake.c),
@@ -57,6 +57,7 @@
 #define MAX_WIDGETS 64
 #define MAX_FONTS 16
 #define MAX_RINGS 8
+#define MAX_GRAPHS 8
 #define HDR_CAP 1024
 
 /* One band of framebuffer rows: where a stats band is drawn, and a scratch
@@ -197,7 +198,7 @@ static uint32_t bsum(const unsigned char *p, size_t n) {
 /* --------------------------------- bundle ---------------------------------- */
 
 enum { R_ANIM = 0, R_STATS = 1 };
-enum { W_TEXT = 0, W_RING = 1, W_BAR = 2 };
+enum { W_TEXT = 0, W_RING = 1, W_BAR = 2, W_GRAPH = 3 };
 enum { M_CPU, M_TEMP, M_RAM, M_DISK, M_NET_DOWN, M_NET_UP, M_UPTIME_H, M_CLOCK, M_DATE, M_COUNT };
 /* Metric sources a theme declares (panel.bin v4): widget metric M_COUNT + i reads
  * source i. A number from a file: after the first occurrence of key (or from the
@@ -220,11 +221,30 @@ enum { V_ASC, V_MID, V_BASE };
 /* Glyph alpha and ring thresholds stay in the compact forms the builder writes
  * (run-length rows, per-row spans): checked whole at load, decoded per band. */
 #define GLYPH_W_MAX 1024
-#define BUNDLE_VERSION 5
+#define BUNDLE_VERSION 6
 struct glyph { uint32_t cp; int16_t adv, x0, y0; uint16_t w, h; const unsigned char *rle; uint32_t rle_len; };
 struct font { int present; int16_t ascent, descent; int n; struct glyph *g; };
 struct ringmap { int r; const unsigned char *spans; };
 
+/* A history graph (panel.bin v6): the widget's box (x, y, w, h), line colour a
+ * and fill colour b for its metric; optionally a second series (metric2, its
+ * own colours) drawn on the same scale. Every `period` samples (one a second)
+ * it keeps the mean of the available values, so `n` samples span n * period
+ * seconds, oldest at the left. A sample is 16 bits (g_enc): no floats are kept.
+ * The scale is lo..hi (fixed), or for auto lo..lo + (hi - lo) * 2^k with the
+ * smallest k that holds every sample shown (hi is the floor). */
+#define GRAPH_REC 32
+#define G_NONE 0xFFFF      /* a sample with no value: nothing is drawn there */
+struct graph {
+    uint8_t wid, metric2, lw4, autoscale; /* metric2 0xFF: one series; lw4: line width in quarter pixels */
+    uint8_t a2[3], b2[3], alpha[2];       /* second series' line and fill colours; fill alpha per series */
+    uint16_t n, period;
+    double lo, hi;
+    uint16_t *hist;                       /* 2 series x n samples, a ring: hist[k * n + (head + j) % n] is sample j */
+    uint16_t head, tick;                  /* head: the oldest sample (the next write); tick: samples in acc */
+    uint32_t gen;                         /* bumped on every change of hist: the widget's change key */
+    double acc[2]; uint16_t nacc[2];      /* the period's sum and count of available values */
+};
 struct widget {
     uint8_t type, region, metric, ref, halign, valign;
     int16_t x, y, w, h;
@@ -276,6 +296,7 @@ struct bundle {
     unsigned char *glyph_blob, *ring_blob;
     unsigned char hdr[HDR_CAP]; size_t hdr_len; uint32_t hdr_sum;
     struct msource src[MAX_SOURCES]; int nsrc;
+    struct graph gr[MAX_GRAPHS]; int ngr;
 };
 
 static void bundle_free(struct bundle *b) {
@@ -286,6 +307,7 @@ static void bundle_free(struct bundle *b) {
     }
     for (int i = 0; i < MAX_FONTS; i++) free(b->fonts[i].g);
     for (int i = 0; i < b->nsrc; i++) if (b->src[i].fd >= 0) close(b->src[i].fd);
+    for (int i = 0; i < b->ngr; i++) free(b->gr[i].hist);
     free(b->glyph_blob); free(b->ring_blob);
     memset(b, 0, sizeof *b);
 }
@@ -568,9 +590,34 @@ static int load_bundle(const char *path, struct bundle *b) {
         }
         s->fd = open(s->path, O_RDONLY | O_CLOEXEC); /* may not exist yet: retried every sample */
     }
+    if (q + 1 > end) { fail("truncated", "panel.bin"); goto out; }
+    uint8_t ng; RD(ng, q, 1);
+    if (ng > MAX_GRAPHS) { fail("too many graphs", NULL); goto out; }
+    for (int i = 0; i < ng; i++) {
+        struct graph *g = &b->gr[i];
+        if (end - q < GRAPH_REC) { fail("truncated", "panel.bin"); goto out; }
+        RD(g->wid, q, 1); RD(g->metric2, q, 1); RD(g->lw4, q, 1); RD(g->autoscale, q, 1);
+        RD(g->a2, q, 3); RD(g->b2, q, 3); RD(g->alpha, q, 2); RD(g->n, q, 2); RD(g->period, q, 2);
+        RD(g->lo, q, 8); RD(g->hi, q, 8);
+        b->ngr = i + 1;
+        const struct widget *w = g->wid < nw ? &b->wid[g->wid] : NULL;
+        if (!w || w->type != W_GRAPH || w->ref != i || g->autoscale > 1 || !g->lw4 || g->lw4 > 64 || g->n < 2 || g->n > (w->w > 0 ? w->w : 0)
+            || !g->period || g->period > 3600 || !isfinite(g->lo) || !isfinite(g->hi) || !(g->lo < g->hi) || 4 * w->h < 2 * g->lw4) {
+            fail("bad graph", NULL); goto out;
+        }
+        if (!(g->hist = malloc((size_t)g->n * 2 * sizeof *g->hist))) { fail("out of memory", NULL); goto out; }
+        for (int k = 0; k < 2 * g->n; k++) g->hist[k] = G_NONE;
+    }
     if (q != end) { fail("trailing bytes in", "panel.bin"); goto out; }
     for (int i = 0; i < nw; i++)
         if (b->wid[i].metric >= M_COUNT + ns) { fail("widget names a metric source the bundle lacks", NULL); goto out; }
+    for (int i = 0; i < ng; i++) {
+        const struct graph *g = &b->gr[i];
+        int m1 = b->wid[g->wid].metric, m2 = g->metric2;
+        if (m1 == M_CLOCK || m1 == M_DATE || (m2 != 0xFF && (m2 >= M_COUNT + ns || m2 == M_CLOCK || m2 == M_DATE))) {
+            fail("a graph shows a number: not the clock or the date, or a source the bundle lacks", NULL); goto out;
+        }
+    }
     if (load_glyphs(b) || load_rings(b)) goto out;
     for (int i = 0; i < nw; i++) {
         struct widget *w = &b->wid[i];
@@ -587,6 +634,9 @@ static int load_bundle(const char *path, struct bundle *b) {
             if (w->x - r < 0 || w->x + r >= rw || w->y - r < 0 || w->y + r >= lh) { fail("ring outside region", NULL); goto out; }
         } else if (w->type == W_BAR) {
             if (w->x < 0 || w->y < 0 || w->x + w->w > b->reg[w->region].w || w->y + w->h > lh) { fail("bar outside region", NULL); goto out; }
+        } else if (w->type == W_GRAPH) {
+            if (w->ref >= ng || b->gr[w->ref].wid != i) { fail("graph widget without its graph", NULL); goto out; }
+            if (w->x < 0 || w->y < 0 || w->w < 2 || w->h < 2 || w->x + w->w > b->reg[w->region].w || w->y + w->h > lh) { fail("graph outside region", NULL); goto out; }
         } else { fail("unknown widget", NULL); goto out; }
     }
     for (int i = 0; i < nr; i++)
@@ -709,6 +759,148 @@ static void sample_sources(struct bundle *b, struct metrics *m) {
     }
 }
 
+/* ------------------------------ graph history ------------------------------ */
+
+/* A graph sample is s = (value - lo) / (hi - lo) >= 0 kept in 16 bits, a float
+ * without sign: code 0 is 0 (and every s below 2^-12), code E<<11 | m (E 1..31)
+ * is (2048 + m) * 2^(E - 24), so 2^-12 <= s < 2^19 with 12 significant bits;
+ * from 524032 (the largest code) on, s keeps the largest code. s is drawn as a fraction of a top >= 1 that
+ * holds every s shown, so the error is at most 2^-12 of the graph's height
+ * (0.26 px on a 1080 px tall graph). Only frexp, ldexp and lround, all exact:
+ * the glibc tests and the musl player draw the same pixels. */
+static uint16_t g_enc(double s) {
+    if (isnan(s)) return G_NONE;
+    if (!(s >= 0x1p-12)) return 0;
+    if (s >= 0x1p19) return G_NONE - 1;
+    int e;
+    double f = frexp(s, &e); /* s = f * 2^e, f in [0.5, 1), -11 <= e <= 19 */
+    long m = lround((2 * f - 1) * 2048);
+    if (m == 2048) { m = 0; e++; }
+    unsigned c = (unsigned)(e + 12) << 11 | (unsigned)m;
+    return c >= G_NONE ? G_NONE - 1 : (uint16_t)c;
+}
+
+static double g_dec(uint16_t c) { return c ? ldexp(2048 + (c & 2047), (c >> 11) - 24) : 0; }
+
+/* A value as a graph's sample: below lo is lo; above hi is hi on a fixed scale. */
+static uint16_t graph_code(const struct graph *g, double v) {
+    if (isnan(v)) return G_NONE;
+    double s = (v - g->lo) / (g->hi - g->lo);
+    return g_enc(s < 0 ? 0 : !g->autoscale && s > 1 ? 1 : s);
+}
+
+static void graph_push(struct graph *g, uint16_t c0, uint16_t c1) {
+    g->hist[g->head] = c0; g->hist[g->n + g->head] = c1;
+    g->head = (uint16_t)((g->head + 1) % g->n);
+    g->gen++;
+}
+
+/* Once a sample (a second): every graph adds the values to its period's sums,
+ * and at the end of a period keeps their mean (none when no value was available). */
+static void graph_sample(struct bundle *b, const struct metrics *m) {
+    for (int i = 0; i < b->ngr; i++) {
+        struct graph *g = &b->gr[i];
+        for (int k = 0; k < 2; k++) {
+            int mi = k ? g->metric2 : b->wid[g->wid].metric;
+            double v = mi == 0xFF ? NAN : m->v[mi];
+            if (!isnan(v)) { g->acc[k] += v; g->nacc[k]++; }
+        }
+        if (++g->tick < g->period) continue;
+        uint16_t c[2];
+        for (int k = 0; k < 2; k++) c[k] = graph_code(g, g->nacc[k] ? g->acc[k] / g->nacc[k] : NAN);
+        graph_push(g, c[0], c[1]);
+        g->tick = 0; g->acc[0] = g->acc[1] = 0; g->nacc[0] = g->nacc[1] = 0;
+    }
+}
+
+/* Metric mi of bundle a reads what metric mj of bundle b reads (a source by its declaration). */
+static int same_metric(const struct bundle *a, int mi, const struct bundle *b, int mj) {
+    if (mi == 0xFF || mj == 0xFF || mi < M_COUNT || mj < M_COUNT) return mi == mj;
+    const struct msource *s = &a->src[mi - M_COUNT], *t = &b->src[mj - M_COUNT];
+    return !strcmp(s->path, t->path) && !strcmp(s->key, t->key) && s->field == t->field && s->rate == t->rate
+        && s->scale == t->scale && s->offset == t->offset && s->lo == t->lo && s->hi == t->hi;
+}
+
+/* On a reload, a graph that shows what a graph of the old bundle showed (same
+ * metrics, period and scale) keeps its newest samples, so switching profiles
+ * does not empty the history. */
+static void graph_carry(struct bundle *nb, const struct bundle *ob) {
+    for (int i = 0; i < nb->ngr; i++) {
+        struct graph *g = &nb->gr[i];
+        for (int j = 0; j < ob->ngr; j++) {
+            const struct graph *o = &ob->gr[j];
+            if (!same_metric(nb, nb->wid[g->wid].metric, ob, ob->wid[o->wid].metric) || !same_metric(nb, g->metric2, ob, o->metric2)
+                || o->period != g->period || o->autoscale != g->autoscale || o->lo != g->lo || o->hi != g->hi) continue;
+            int k = o->n < g->n ? o->n : g->n;
+            for (int t = 0; t < k; t++) {
+                int at_ = (o->head + o->n - k + t) % o->n;
+                graph_push(g, o->hist[at_], o->hist[o->n + at_]);
+            }
+            g->tick = o->tick;
+            memcpy(g->acc, o->acc, sizeof g->acc); memcpy(g->nacc, o->nacc, sizeof g->nacc);
+            break;
+        }
+    }
+}
+
+/* The top a graph is drawn to, in units of hi - lo: 1 on a fixed scale; the
+ * smallest power of two that holds every sample on an auto scale. */
+static double graph_top(const struct graph *g) {
+    if (!g->autoscale) return 1;
+    double mx = 0, t = 1;
+    for (int k = 0; k < 2 * g->n; k++)
+        if (g->hist[k] != G_NONE && g_dec(g->hist[k]) > mx) mx = g_dec(g->hist[k]);
+    while (t < mx) t *= 2;
+    return t;
+}
+
+/* Histories for check, between 0 and the scale's floor (an auto graph scales
+ * to fit, so 0..1 spans the box either way). Shape 0 is full; then for each
+ * period p of 2..12 samples a square wave with the second series in phase and
+ * in opposite phase, a sawtooth with the second series rising and falling;
+ * then 24 seeds of uniform noise and 8 of noise at 0 or 1. Which costs most
+ * depends on the box (on the fixtures: a sawtooth, or noise), so check tries
+ * them all per graph. tests/inv (panel_props size) searches wider. */
+#define G_PERIODS 11
+#define G_SHAPES (1 + 4 * G_PERIODS + 32)
+static void graph_shape(struct graph *g, int shape) {
+    int n = g->n, p = 2 + (shape - 1) / 4 % G_PERIODS, v = (shape - 1) % 4;
+    uint32_t r = 2463534242u + (uint32_t)shape * 2654435761u;
+    for (int k = 0; k < 2; k++)
+        for (int j = 0; j < n; j++) {
+            double s;
+            r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+            if (shape == 0) s = 1;
+            else if (shape <= 4 * G_PERIODS) {
+                int q = (j + (k && (v & 1) ? p / 2 : 0)) % p;
+                if (v < 2) s = q < p / 2 ? 0 : 1;
+                else { s = (double)(j % p) / (p - 1); if (k && v == 3) s = 1 - s; }
+            } else if (shape <= 4 * G_PERIODS + 24) s = (r >> 8) / 16777216.0;
+            else s = r >> 31;
+            g->hist[k * n + j] = k && g->metric2 == 0xFF ? G_NONE : g_enc(s);
+        }
+    g->head = 0; g->tick = 0; g->gen++;
+}
+
+/* A plausible history for previews and the pinned frame (run --once --graphs
+ * SEED): a seeded random walk per series, the second one lower. */
+static void graph_demo(struct bundle *b, uint32_t seed) {
+    uint32_t r = seed ? seed : 1;
+    for (int i = 0; i < b->ngr; i++) {
+        struct graph *g = &b->gr[i];
+        for (int k = 0; k < 2; k++) {
+            double s = k ? 0.12 : 0.35;
+            for (int j = 0; j < g->n; j++) {
+                r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+                s += ((r >> 8) / 16777216.0 - 0.5) * (k ? 0.05 : 0.12);
+                s = s < 0.02 ? 0.02 : s > (k ? 0.4 : 0.9) ? (k ? 0.4 : 0.9) : s;
+                g->hist[k * g->n + j] = k && g->metric2 == 0xFF ? G_NONE : g_enc(s);
+            }
+        }
+        g->head = 0; g->tick = 0; g->gen++;
+    }
+}
+
 /* The ink of a glyph: its alpha summed (the size check's measure of a string). */
 static uint32_t glyph_ink(const struct glyph *g) {
     unsigned char a[GLYPH_W_MAX];
@@ -826,6 +1018,7 @@ static void ramp(const struct widget *w, int pct, unsigned char col[3]) {
 /* A widget resolved once per render: text laid out, value and colour fixed. */
 struct placed {
     int pct, lo, hi;              /* lo..hi: landscape x range it can touch */
+    double top;                   /* graph: the scale's top (graph_top) */
     unsigned char col[3];
     int base, n;                  /* text: baseline and glyph count */
     const struct glyph *g[47];
@@ -885,10 +1078,13 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
         ramp(w, p->pct, p->col);
         int r = b->rings[w->ref].r;
         p->lo = p->pct > 0 ? w->x - r : 0; p->hi = p->pct > 0 ? w->x + r + 1 : 0;
-    } else {
+    } else if (w->type == W_BAR) {
         p->pct = widget_pct(w, m);
         ramp(w, p->pct, p->col);
         p->lo = w->x; p->hi = w->x + w->w * p->pct / 100;
+    } else {
+        p->top = graph_top(&b->gr[w->ref]);
+        p->lo = w->x; p->hi = w->x + w->w;
     }
 }
 
@@ -941,10 +1137,128 @@ static void draw_bar(int xa, int xb, const struct widget *w, const struct placed
         for (int px = lo; px < hi; px++) { unsigned char *d = at(px, py); d[0] = c0; d[1] = c1; d[2] = c2; }
 }
 
-/* What a widget shows, as text: its string, or its percentage. Equal keys draw equal pixels. */
-static void widget_key(const struct widget *w, const struct metrics *m, char *t, size_t n) {
+/* Graph series k: colour c over the pixel by alpha a (0..255), rounded as text is. */
+static inline void blend(unsigned char *d, const unsigned char *c, int a) {
+    for (int k = 0; k < 3; k++) d[k] = d[k] + ((int)(c[k] - d[k]) * a + 127) / 255;
+}
+
+/* A graph, in the band's columns [xa, xb): each series' fill (its colour at its
+ * alpha from the line down to the box's bottom, the top pixel by coverage),
+ * then each series' line (an antialiased stroke of width L with round ends,
+ * coverage = L/2 + 1/2 - the distance from the pixel's centre). Sample j of n
+ * is at x = X + 1/2 + j (W - 1) / (n - 1), its line's centre at
+ * y = Y + L/2 + (H - L)(1 - s/top), so the stroke stays in the box. Segments
+ * join samples that both have a value; a lone sample is a dot. Every pixel's
+ * value depends only on its own position, so bands drawn apart join exactly. */
+#define G_LOCAL 64
+static void graph_cols(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
+    const struct graph *g = &b->gr[w->ref];
+    int X = w->x, Y = w->y, Yb = w->y + w->h, n = g->n;
+    int c0 = xa > X ? xa : X, c1 = xb < X + w->w ? xb : X + w->w;
+    if (c0 >= c1) return;
+    double L = g->lw4 / 4.0, R = L / 2 + 0.5, dx = (double)(w->w - 1) / (n - 1), span = w->h - L;
+    /* the samples the columns and a stroke's reach need, with a neighbour on each side */
+    int j0 = (int)floor((c0 - X - R) / dx) - 1, j1 = (int)floor((c1 - X + R) / dx) + 2;
+    if (j0 < 0) j0 = 0;
+    if (j1 > n - 1) j1 = n - 1;
+    if (j1 - j0 >= G_LOCAL) j1 = j0 + G_LOCAL - 1; /* not reached: 16 columns, dx >= 1 and L <= 16 need at most 40 */
+    double sy[2][G_LOCAL];
+    for (int k = 0; k < 2; k++)
+        for (int j = j0; j <= j1; j++) {
+            uint16_t c = g->hist[k * n + (g->head + j) % n];
+            double f = c == G_NONE ? 0 : g_dec(c) / p->top;
+            sy[k][j - j0] = c == G_NONE ? NAN : Y + L / 2 + span * (1 - (f > 1 ? 1 : f));
+        }
+#define SY(k, j) ((j) < j0 || (j) > j1 ? NAN : sy[k][(j) - j0])
+    for (int k = 0; k < 2; k++) {
+        if (!g->alpha[k]) continue;
+        const unsigned char *col = k ? g->b2 : w->b;
+        for (int px = c0; px < c1; px++) {
+            double u = (px - X) / dx;
+            int j = (int)u;
+            if (j > n - 2) j = n - 2;
+            double ya = SY(k, j), yb = SY(k, j + 1);
+            if (isnan(ya) || isnan(yb)) continue;
+            double yl = ya + (yb - ya) * (u - j);
+            int full = g->alpha[k];
+            unsigned char in[3] = {0, 0, 0}, out[3] = {0, 0, 0};
+            int have = 0;
+            for (int py = (int)yl; py < Yb; py++) {
+                double cov = py + 1 - yl;
+                unsigned char *d = at(px, py);
+                if (cov < 1) { int a = (int)(cov * full + 0.5); if (a) blend(d, col, a); continue; }
+                /* the fill over a background that repeats down the column: reuse the last result */
+                if (have && d[0] == in[0] && d[1] == in[1] && d[2] == in[2]) { d[0] = out[0]; d[1] = out[1]; d[2] = out[2]; continue; }
+                in[0] = d[0]; in[1] = d[1]; in[2] = d[2];
+                blend(d, col, full);
+                out[0] = d[0]; out[1] = d[1]; out[2] = d[2]; have = 1;
+            }
+        }
+    }
+    for (int k = 0; k < 2; k++) {
+        if (k && g->metric2 == 0xFF) break;
+        const unsigned char *col = k ? g->a2 : w->a;
+        for (int px = c0; px < c1; px++) {
+            double cx = px + 0.5, sx[2 * G_LOCAL][4];
+            int ns = 0, ja = (int)floor((cx - R - X - 0.5) / dx), jb = (int)floor((cx + R - X - 0.5) / dx);
+            if (ja < 0) ja = 0;
+            if (jb > n - 1) jb = n - 1;
+            double ylo = Yb, yhi = Y;
+            for (int j = ja; j <= jb; j++) {
+                double y = SY(k, j), yn = SY(k, j + 1);
+                if (isnan(y)) continue;
+                double x = X + 0.5 + j * dx;
+                if (!isnan(yn) && j + 1 < n) { sx[ns][0] = x; sx[ns][1] = y; sx[ns][2] = X + 0.5 + (j + 1) * dx; sx[ns][3] = yn; }
+                else if (isnan(SY(k, j - 1))) { sx[ns][0] = sx[ns][2] = x; sx[ns][1] = sx[ns][3] = y; }
+                else continue;
+                if (sx[ns][1] < ylo) ylo = sx[ns][1];
+                if (sx[ns][3] < ylo) ylo = sx[ns][3];
+                if (sx[ns][1] > yhi) yhi = sx[ns][1];
+                if (sx[ns][3] > yhi) yhi = sx[ns][3];
+                ns++;
+            }
+            if (!ns) continue;
+            int r0 = (int)floor(ylo - R), r1 = (int)ceil(yhi + R);
+            if (r0 < Y) r0 = Y;
+            if (r1 > Yb) r1 = Yb;
+            double in2 = R > 1 ? (R - 1) * (R - 1) : -1, out2 = R * R;
+            for (int py = r0; py < r1; py++) {
+                double cy = py + 0.5, d2 = out2;
+                for (int s = 0; s < ns; s++) {
+                    double vx = sx[s][2] - sx[s][0], vy = sx[s][3] - sx[s][1], ex = cx - sx[s][0], ey = cy - sx[s][1];
+                    double ll = vx * vx + vy * vy, t = ll > 0 ? (ex * vx + ey * vy) / ll : 0;
+                    t = t < 0 ? 0 : t > 1 ? 1 : t;
+                    double qx = ex - t * vx, qy = ey - t * vy, e2 = qx * qx + qy * qy;
+                    if (e2 < d2) d2 = e2;
+                }
+                if (d2 >= out2) continue;
+                int a = d2 <= in2 ? 255 : (int)((R - sqrt(d2)) * 255 + 0.5);
+                if (a > 255) a = 255;
+                if (a > 0) blend(at(px, py), col, a);
+            }
+        }
+    }
+#undef SY
+}
+
+static void draw_graph(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
+    for (int a = xa; a < xb; a += BAND) graph_cols(b, a, a + BAND < xb ? a + BAND : xb, w, p);
+}
+
+static void draw_widget(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
+    if (w->type == W_TEXT) draw_text(b, xa, xb, w, p);
+    else if (w->type == W_RING) draw_ring(b, xa, xb, w, p);
+    else if (w->type == W_BAR) draw_bar(xa, xb, w, p);
+    else draw_graph(b, xa, xb, w, p);
+}
+
+/* What a widget shows, as text: its string, its percentage, or a graph's
+ * generation (every change of its history). Equal keys draw equal pixels. */
+static void widget_key(const struct bundle *b, const struct widget *w, const struct metrics *m, char *t, size_t n) {
+    char d[24];
     if (w->type == W_TEXT) widget_text(w, m, t, n);
-    else { char d[24]; join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), NULL); }
+    else if (w->type == W_GRAPH) join(t, n, "g", tf_u64(d, b->gr[w->ref].gen), NULL);
+    else join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), NULL);
 }
 
 /* Mark regions whose widgets would show something different. */
@@ -952,7 +1266,7 @@ static void detect_changes(struct bundle *b, const struct metrics *m) {
     char t[48];
     for (int i = 0; i < b->nwid; i++) {
         struct widget *w = &b->wid[i];
-        widget_key(w, m, t, sizeof t);
+        widget_key(b, w, m, t, sizeof t);
         if (strcmp(t, w->shown)) { memcpy(w->shown, t, sizeof w->shown); b->reg[w->region].dirty = 1; }
     }
 }
@@ -987,7 +1301,7 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
         struct widget *w = &b->wid[i];
         if (w->region != ri) continue;
         place(b, w, m, &placed[i]);
-        widget_key(w, m, t, sizeof t);
+        widget_key(b, w, m, t, sizeof t);
         if (r->cached && !strcmp(t, w->drawn)) continue;
         int lo[2] = {w->dlo, placed[i].lo}, hi[2] = {w->dhi, placed[i].hi};
         for (int k = 0; k < 2; k++) {
@@ -1021,9 +1335,7 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
                 const struct widget *wd = &b->wid[i];
                 const struct placed *p = &placed[i];
                 if (wd->region != ri || p->hi <= xa || p->lo >= xb) continue;
-                if (wd->type == W_TEXT) draw_text(b, xa, xb, wd, p);
-                else if (wd->type == W_RING) draw_ring(b, xa, xb, wd, p);
-                else draw_bar(xa, xb, wd, p);
+                draw_widget(b, xa, xb, wd, p);
             }
             size_t n = 0;
             for (;;) {
@@ -1512,10 +1824,31 @@ static size_t check_stats_over(struct bundle *b, struct metrics *c, int nc) {
     return stats;
 }
 
+/* Each graph's history for check: graph by graph, the shape (graph_shape)
+ * whose stats strip is largest with the others kept, under the first worst
+ * vector. A graph's pixels touch only its own box, so the bytes of one graph's
+ * blocks do not depend on another's history. Returns 0 on a render error. */
+static int graph_worst(struct bundle *b, const struct metrics *m) {
+    for (int i = 0; i < b->ngr; i++) graph_shape(&b->gr[i], 0);
+    for (int i = 0; i < b->ngr; i++) {
+        int best = 0;
+        size_t most = 0;
+        for (int sh = 0; sh < G_SHAPES; sh++) {
+            struct metrics v = *m;
+            graph_shape(&b->gr[i], sh);
+            if (prime(b, &v)) return 0;
+            if (stats_bytes(b) > most) { most = stats_bytes(b); best = sh; }
+        }
+        graph_shape(&b->gr[i], best);
+    }
+    return 1;
+}
+
 static size_t check_stats(struct bundle *b) {
     struct metrics *c = malloc(MAX_WORST * sizeof *c); /* check only: not in the player's static data */
     if (!c) return 0;
-    size_t stats = check_stats_over(b, c, worst_vectors(b, c));
+    int nc = worst_vectors(b, c);
+    size_t stats = nc && graph_worst(b, &c[0]) ? check_stats_over(b, c, nc) : 0;
     free(c);
     return stats;
 }
@@ -1545,6 +1878,7 @@ static int keep_on_exit; /* default: screen off when the player stops (shutdown)
 
 static int run(int argc, char **argv) {
     const char *dir = NULL, *port = NULL, *once = NULL, *fixed = NULL; /* --metrics v,v,...,epoch: fixed values for --once */
+    long demo = -1; /* --graphs SEED: graphs start with a seeded history (previews, the pin) */
     char def[PATH_MAX];
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--bundle") && i + 1 < argc) dir = argv[++i];
@@ -1552,6 +1886,7 @@ static int run(int argc, char **argv) {
         else if (!strcmp(argv[i], "--once") && i + 1 < argc) once = argv[++i];
         else if (!strcmp(argv[i], "--keep-on-exit")) keep_on_exit = 1;
         else if (!strcmp(argv[i], "--metrics") && i + 1 < argc) fixed = argv[++i];
+        else if (!strcmp(argv[i], "--graphs") && i + 1 < argc) demo = parse_int(argv[++i], NULL);
     }
     if (!dir) {
         const char *home = getenv("HOME");
@@ -1579,6 +1914,7 @@ static int run(int argc, char **argv) {
             else m.v[M_COUNT + i] = NAN;
         }
     } else { sample(&m); sample_sources(b, &m); usleep(200000); sample(&m); sample_sources(b, &m); }
+    if (demo >= 0) graph_demo(b, (uint32_t)demo);
     if (prime(b, &m)) return 1;
     if (once) return write_once(b, once);
 
@@ -1599,7 +1935,7 @@ static int run(int argc, char **argv) {
             if (loaded && memcmp(&spare->dev, &b->dev, sizeof b->dev)) {
                 bundle_free(spare);
                 tf_say(2, "reload refused: the bundle is for another device (restart the player); keeping ", b->dir, "\n", NULL);
-            } else if (loaded && (sample_sources(spare, &m), prime(spare, &m) == 0)) {
+            } else if (loaded && (sample_sources(spare, &m), graph_carry(spare, b), prime(spare, &m) == 0)) {
                 struct bundle *old = b; b = spare; spare = old;
                 bundle_free(spare);
                 dp->brightness(b->brightness);
@@ -1623,6 +1959,7 @@ static int run(int argc, char **argv) {
             last_sample = now;
             sample(&m);
             sample_sources(b, &m);
+            graph_sample(b, &m);
             detect_changes(b, &m);
             if (render_dirty(b, &m)) return 1;
         }
@@ -1641,6 +1978,6 @@ static int run(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "check")) return check(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
-    tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH]] | check DIR\n", NULL);
+    tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH] [--graphs SEED]] | check DIR\n", NULL);
     return 2;
 }

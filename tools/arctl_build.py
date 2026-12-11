@@ -16,12 +16,14 @@ ffmpeg, and Docker for the linux/amd64 arc-bake (bakes strips) and arc-panel
 from __future__ import annotations
 
 import argparse
+import ast
 import bisect
 import datetime as dt
 import hashlib
 import io
 import json
 import math
+import operator
 import random
 import re
 import shutil
@@ -43,8 +45,12 @@ IMAGE = "arc-build:24.04"
 MAX_FRAME = 260 * 1024
 FB_MAX = 2400  # largest framebuffer side the player encodes
 METRICS = ["cpu", "temp", "ram", "disk", "net_down", "net_up", "uptime_h", "clock", "date"]
+# the values a built-in metric can take (arc-panel's METRIC_LO/HI); a source declares its range
+DOMAIN = {"cpu": (0, 100), "temp": (-50, 150), "ram": (0, 100), "disk": (0, 100),
+          "net_down": (0, 100000), "net_up": (0, 100000), "uptime_h": (0, 1e6)}
 MAX_SOURCES = 8
-PANEL_VERSION = 5
+MAX_GRAPHS = 8
+PANEL_VERSION = 6
 DISPLAY_PORTS = ["hongtai-cdc"]  # arc-panel's display_ports[], in order
 HALIGN = {"l": 0, "m": 1, "r": 2}
 VALIGN = {"a": 0, "m": 1, "s": 2}
@@ -78,6 +84,66 @@ def load_theme(path: Path) -> tuple[dict, Path]:
         parent, base_dir = load_theme(path.parent / raw.pop("extends"))
         raw = merge(parent, raw)
     return raw, base_dir
+
+
+# A theme may name numbers in [vars] and use them anywhere as ${expression}: a string
+# that is only "${...}" becomes the number, "${...}" inside a longer string (an ffmpeg
+# filter) is replaced by it. Resolved after extends, so a child that changes a var
+# moves everything computed from it. Vars are read in order; each may use the ones above.
+VAR_REF = re.compile(r"\$\{([^}]*)\}")
+VAR_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+           ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
+
+
+def evaluate(expr: str, names: dict, where: str) -> int | float:
+    def ev(n: ast.AST) -> int | float:
+        if isinstance(n, ast.Constant) and type(n.value) in (int, float):
+            return n.value
+        if isinstance(n, ast.Name):
+            if n.id not in names:
+                raise ThemeError(f"{where}: ${{{expr}}}: {n.id!r} is not a var declared above")
+            return names[n.id]
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            v = ev(n.operand)
+            return -v if isinstance(n.op, ast.USub) else v
+        if isinstance(n, ast.BinOp) and type(n.op) in VAR_OPS:
+            a, b = ev(n.left), ev(n.right)
+            if b == 0 and not isinstance(n.op, (ast.Add, ast.Sub, ast.Mult)):
+                raise ThemeError(f"{where}: ${{{expr}}} divides by zero")
+            return VAR_OPS[type(n.op)](a, b)
+        raise ThemeError(f"{where}: ${{{expr}}}: only numbers, vars, + - * / // %, unary minus and brackets")
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError:
+        raise ThemeError(f"{where}: ${{{expr}}} is not an expression") from None
+    v = ev(tree.body)
+    return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+def substitute(v, names: dict, where: str):
+    if isinstance(v, dict):
+        return {k: substitute(x, names, f"{where}.{k}" if where else k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [substitute(x, names, f"{where}[{i}]") for i, x in enumerate(v)]
+    if isinstance(v, str):
+        m = VAR_REF.fullmatch(v)
+        if m:
+            return evaluate(m[1], names, where)
+        return VAR_REF.sub(lambda m: str(evaluate(m[1], names, where)), v)
+    return v
+
+
+def resolve_vars(theme: dict) -> dict:
+    theme = dict(theme)
+    names: dict = {}
+    for k, v in theme.pop("vars", {}).items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            raise ThemeError(f"vars.{k}: a var name is letters, digits and _")
+        v = substitute(v, names, f"vars.{k}")
+        if type(v) not in (int, float):
+            raise ThemeError(f"vars.{k}: a var is a number or a ${{...}} of the vars above")
+        names[k] = v
+    return substitute(theme, names, "")
 
 
 def colour(s: str) -> tuple[int, int, int]:
@@ -370,6 +436,96 @@ def metric_sources(panel: dict) -> list[tuple[str, bytes]]:
     return out
 
 
+GRAPH_KEYS = {"region", "kind", "metric", "at", "size", "window", "period", "scale", "lo", "floor", "line", "fill",
+              "fill_alpha", "line_width", "grid", "second"}
+
+
+def num(v, where: str, what: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ThemeError(f"{where}: {what} must be a finite number")
+    return float(v)
+
+
+def graph_spec(w: dict, wi: int, metric_names: list, domains: dict, region_w: int, lh: int) -> dict:
+    """A history graph: the widget's box, its scale and series, checked; the
+    record arc-panel reads (GRAPH_REC) is made from it once the index is known."""
+    where = f"widget {wi} (graph)"
+    unknown = set(w) - GRAPH_KEYS
+    if unknown:
+        raise ThemeError(f"{where}: unknown keys {sorted(unknown)}")
+    X, Y = w["at"]
+    W, H = w["size"]
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (X, Y, W, H)) or X < 0 or Y < 0 or W < 2 or H < 2 \
+            or X + W > region_w or Y + H > lh:
+        raise ThemeError(f"{where}: at {w['at']} size {w['size']} must lie inside the region ({region_w}x{lh})")
+    period = w.get("period", 1)
+    window = w.get("window")
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (period, window)) or not 1 <= period <= 3600 or window % period:
+        raise ThemeError(f"{where}: window (seconds shown) and period (seconds per sample, 1..3600) are integers, "
+                         f"and the window a whole number of periods")
+    n = window // period
+    if not 2 <= n <= W:
+        raise ThemeError(f"{where}: window / period = {n} samples; a graph shows 2..its width ({W}) samples")
+    lw = num(w.get("line_width", 2), where, "line_width")
+    if lw * 4 != int(lw * 4) or not 0.25 <= lw <= min(16, H / 2):
+        raise ThemeError(f"{where}: line_width is 0.25..16 px in steps of 0.25, at most half the height")
+    series = [{"metric": w["metric"], "line": w.get("line"), "fill": w.get("fill"), "fill_alpha": w.get("fill_alpha", 0.18)}]
+    if "second" in w:
+        sec = w["second"]
+        if not isinstance(sec, dict) or set(sec) - {"metric", "line", "fill", "fill_alpha"}:
+            raise ThemeError(f"{where}: second = {{ metric, line, fill, fill_alpha }}")
+        series.append({"metric": sec.get("metric"), "line": sec.get("line"), "fill": sec.get("fill", sec.get("line")),
+                       "fill_alpha": sec.get("fill_alpha", series[0]["fill_alpha"])})
+    for k, s in enumerate(series):
+        if s["metric"] not in metric_names or s["metric"] in ("clock", "date"):
+            raise ThemeError(f"{where}: series {k + 1} metric {s['metric']!r}: a number (built-ins or a [panel.sources] name)")
+        if not isinstance(s["line"], str):
+            raise ThemeError(f"{where}: series {k + 1} needs a line colour")
+        s["line"] = colour(s["line"])
+        s["fill"] = colour(s["fill"] if isinstance(s["fill"], str) else "#" + "".join(f"{c:02x}" for c in s["line"]))
+        a = num(s["fill_alpha"], where, "fill_alpha")
+        if not 0 <= a <= 1:
+            raise ThemeError(f"{where}: fill_alpha is 0..1 (0: no fill)")
+        s["alpha"] = round(a * 255)
+    scale = w.get("scale")
+    if scale == "auto":
+        lo, top = num(w.get("lo", 0), where, "lo"), num(w.get("floor"), where, "floor (the auto scale's smallest top)")
+        if not lo < top:
+            raise ThemeError(f"{where}: an auto scale needs lo < floor")
+        for s in series:  # a sample is kept up to 2^19 floors (arc-panel g_enc)
+            hi = domains[s["metric"]][1]
+            if (hi - lo) / (top - lo) >= 2 ** 19:
+                raise ThemeError(f"{where}: {s['metric']} reaches {hi:g}, 2^19 times the floor above lo or more; raise the floor")
+        auto = 1
+    elif isinstance(scale, list) and len(scale) == 2:
+        lo, top = (num(v, where, "scale") for v in scale)
+        if not lo < top:
+            raise ThemeError(f"{where}: scale = [lo, hi] with lo < hi")
+        if "lo" in w or "floor" in w:
+            raise ThemeError(f"{where}: lo and floor are for scale = \"auto\"")
+        auto = 0
+    else:
+        raise ThemeError(f"{where}: scale is [lo, hi] (fixed) or \"auto\" (with floor, and lo, default 0)")
+    grid = w.get("grid")
+    if grid is not None:
+        if not isinstance(grid, dict) or set(grid) - {"count", "color", "width"} or not isinstance(grid.get("count"), int) \
+                or not 2 <= grid["count"] <= H or not isinstance(grid.get("color"), str):
+            raise ThemeError(f"{where}: grid = {{ count = 2..height (lines from top to bottom), color, width? }}")
+        grid = {"count": grid["count"], "color": colour(grid["color"]), "width": grid.get("width", 1)}
+    return {"at": (X, Y), "size": (W, H), "n": n, "period": period, "lw4": int(lw * 4), "auto": auto, "lo": lo, "hi": top,
+            "series": series, "grid": grid, "metric2": series[1]["metric"] if len(series) > 1 else None}
+
+
+def graph_record(g: dict, wi: int, metric_names: list) -> bytes:
+    s1 = g["series"][0]
+    s2 = g["series"][1] if len(g["series"]) > 1 else {"line": (0, 0, 0), "fill": (0, 0, 0), "alpha": 0}
+    m2 = metric_names.index(g["metric2"]) if g["metric2"] else 0xFF
+    rec = struct.pack("<BBBB3B3B2BHHdd", wi, m2, g["lw4"], g["auto"], *s2["line"], *s2["fill"], s1["alpha"], s2["alpha"],
+                      g["n"], g["period"], g["lo"], g["hi"])
+    assert len(rec) == 32
+    return rec
+
+
 def fixed(s: str, n: int) -> bytes:
     b = s.encode()
     if len(b) >= n:
@@ -460,6 +616,8 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     charsets: dict[int, list] = {}
     rings: list[tuple[int, int]] = []
     records = []
+    graphs: list[tuple[int, dict]] = []  # (widget index, spec)
+    domains = {**DOMAIN, **{n: tuple(struct.unpack_from("<4d", rec, 128 + 32 + 4)[2:]) for n, rec in sources}}
     for wi, w in enumerate(widgets):
         ri = w["region"]
         if regions[ri]["kind"] != "stats":
@@ -498,6 +656,14 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                 X, Y = w["at"]
                 W, H = w["size"]
                 kind = 2
+        elif w["kind"] == "graph":
+            g = graph_spec(w, wi, metric_names, domains, regions[ri]["width"], lh)
+            ref, kind, missing = len(graphs), 3, ""
+            (X, Y), (W, H) = g["at"], g["size"]
+            a, b = g["series"][0]["line"], g["series"][0]["fill"]
+            graphs.append((wi, g))
+            if len(graphs) > MAX_GRAPHS:
+                raise ThemeError(f"at most {MAX_GRAPHS} graphs")
         else:
             raise ThemeError(f"widget {wi}: unknown kind {w['kind']!r}")
         records.append(struct.pack("<6B4h3B3B2h", kind, ri, metric_names.index(metric), ref, ha, va, X, Y, W, H, *a, *b, lo, hi)
@@ -548,6 +714,12 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                 if w["region"] == i and w["kind"] == "bar" and "track" in w:
                     X, Y = w["at"]; W, H = w["size"]
                     d.rectangle((X, Y, X + W - 1, Y + H - 1), fill=colour(w["track"]))
+            for gwi, g in graphs:  # a graph's grid: horizontal lines from its top to its bottom row
+                if widgets[gwi]["region"] == i and g["grid"]:
+                    (X, Y), (W, H), gr = g["at"], g["size"], g["grid"]
+                    for k in range(gr["count"]):
+                        yy = Y + round((H - 1) * k / (gr["count"] - 1))
+                        d.line((X, yy, X + W - 1, yy), fill=gr["color"], width=gr["width"])
             name = f"bg{i}.rgb"
             # framebuffer orientation, so the player reads one 16-row band per pread: turned
             # 90 degrees cw (landscape x = framebuffer row), or 90 ccw at rotation 270
@@ -569,18 +741,20 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     (dest / "rings.bin").write_bytes(bytes(ring_blob))
     head = (b"ARCP" + struct.pack("<HHBBBBHH", PANEL_VERSION, fps, brightness, quality, len(regions), len(records), lw, lh)
             + dev["record"])
-    tail = struct.pack("<B", len(sources)) + b"".join(rec for _, rec in sources)
+    tail = (struct.pack("<B", len(sources)) + b"".join(rec for _, rec in sources)
+            + struct.pack("<B", len(graphs)) + b"".join(graph_record(g, wi, metric_names) for wi, g in graphs))
     (dest / "panel.bin").write_bytes(head + b"".join(region_recs) + b"".join(records) + tail)
     return {"fps": fps, "brightness": brightness, "quality": quality, "regions": len(regions), "widgets": len(records),
             "fonts": {n: i for n, i in font_ids.items()}, "rings": rings,
-            "sources": [n for n, _ in sources],
+            "sources": [n for n, _ in sources], "graphs": len(graphs),
             "device": {k: dev[k] for k in DEVICE_DEFAULTS}}
 
 
 def check_panel(dest: Path, preview: Path) -> dict:
     files = {f"b/{p.name}": p for p in dest.iterdir()}
     files["arc-panel"] = BIN / "arc-panel"
-    out = docker("./arc-panel check b && ./arc-panel run --bundle b --once once.jpg", files, ["once.jpg"], preview.parent / ".chk")
+    # the preview: live metrics, and graphs with a seeded history (the player starts them empty)
+    out = docker("./arc-panel check b && ./arc-panel run --bundle b --once once.jpg --graphs 7", files, ["once.jpg"], preview.parent / ".chk")
     lines = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
     preview.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(preview.parent / ".chk" / "once.jpg", preview)
@@ -963,6 +1137,7 @@ def main(argv: list[str]) -> int:
         raise ThemeError(f"{tfile} not found")
     tfile = tfile.resolve()
     theme, base = load_theme(tfile)
+    theme = resolve_vars(theme)
     name = tfile.parent.name
     cache = a.cache
     cache.mkdir(parents=True, exist_ok=True)

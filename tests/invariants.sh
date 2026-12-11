@@ -1,6 +1,6 @@
 #!/bin/sh
 # Re-check every invariant in docs/invariants.md. Needs Docker and the built
-# fixture profiles (build/test/profiles/{full,dim,aurora,sources,strip90,strip270} from tests/fixtures/themes; tests/run.sh makes them).
+# fixture profiles (build/test/profiles/{full,dim,aurora,sources,strip90,strip270,left} from tests/fixtures/themes; tests/run.sh makes them).
 # Players are compiled from the current sources in a linux/amd64 container.
 # Prints one PASS/FAIL line per property and exits 1 if any fails.
 set -eu
@@ -11,14 +11,14 @@ if ! docker image inspect "$img" >/dev/null 2>&1; then
   printf 'FROM --platform=linux/amd64 arc-build:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 systemd >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
     | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
 fi
-for p in full dim aurora sources strip90 strip270; do [ -f "$here/build/test/profiles/$p/panel/panel.bin" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
+for p in full dim aurora sources strip90 strip270 left; do [ -f "$here/build/test/profiles/$p/panel/panel.bin" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 # The lights player before it skipped unchanged windows: frame by frame, the controller must
 # show what it showed with this one (lights-same-frames-as-reference).
 mkdir -p "$here/build/test/ref"
 git -C "$here" show 2fc9f8b:lights/arc-lights.c > "$here/build/test/ref/arc-lights.c"
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
@@ -32,7 +32,8 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   chmod +x arc/arctl
   W=build/test/profiles/full/panel
   S=/w/share; mkdir -p $S/profiles; cp -R build/test/profiles/full build/test/profiles/dim $S/profiles/; for t in strip90 strip270; do mkdir -p $S/profiles/$t; cp -R build/test/profiles/$t/panel $S/profiles/$t/; done; ln -sfn profiles/full $S/current
-  run() { "$@" 2>/dev/null | grep -E "^(PASS|FAIL)" || true; }
+  # a property command that crashes (exit > 1) is a FAIL, not a missing line
+  run() { out=$("$@" 2>/dev/null) && rc=0 || rc=$?; printf "%s\n" "$out" | grep -E "^(PASS|FAIL)" || true; [ $rc -le 1 ] || echo "FAIL crashed: $* (exit $rc)"; }
   run ./pp jpeg $W
   run ./pp splice
   run ./pp anim $W
@@ -41,9 +42,11 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   run ./pp envelope
   run ./pp textfmt glibc
   run ./pp sources build/test/profiles/sources/panel tests/inv/source_paths.txt
+  run ./pp graph $W build/test/profiles/sources/panel
+  run ./pp graph build/test/profiles/strip270/panel build/test/profiles/strip90/panel -strips
   ./pp size build/test/profiles/sources/panel -sources 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true
-  # the 428x142 strip, framebuffer 142x428 at rotation 90 and 270: device geometry from the bundle
-  for t in strip90 strip270; do
+  # the 428x142 strip, framebuffer 142x428 at rotation 90 and 270 (and left: the stats region first): device geometry from the bundle
+  for t in strip90 strip270 left; do
     T=build/test/profiles/$t/panel
     ./pp jpeg $T 2>/dev/null | grep -E "^(PASS|FAIL) jpeg-stats" | sed "s/^\(PASS\|FAIL\) \(jpeg-stats[a-z-]*\)/\1 \2-$t/" || true
     ./pp anim $T 2>/dev/null | grep -E "^(PASS|FAIL)" | sed "s/^\(PASS\|FAIL\) anim-splice/\1 anim-splice-$t/" || true
@@ -51,6 +54,7 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   done
   run ./pp orient build/test/profiles/strip90/panel -strip90 188,23,ff2020 180,126,2020ff
   run ./pp orient build/test/profiles/strip270/panel -strip270 200,23,ff2020 192,126,2020ff
+  run ./pp orient build/test/profiles/left/panel -left 28,23,ff2020 20,126,2020ff
   if ! ASAN_OPTIONS=detect_leaks=0 ./ppa fuzz $W 3000 1 2> fz.err | grep -E "^(PASS|FAIL)"; then
     echo "FAIL load-refuses-malformed $(grep CASE fz.err | tail -1 | cut -c6-): $(grep -m1 -E "ERROR: AddressSanitizer|runtime error" fz.err | sed "s/^.*ERROR: //;s/ on address.*//") at $(grep -m1 -E "#1 .* in " fz.err | sed "s/.* in //;s|tests/inv/../../||")"
   fi

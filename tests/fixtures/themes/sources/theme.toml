@@ -1,6 +1,7 @@
 # Test fixture: extends full with metric sources declared by the theme (panel.bin v4).
 # Exercises a plain number, a key, a field, a counter rate with scale, a negative
-# scale with offset, and a file that does not exist (its widget shows `missing`).
+# scale with offset, and a file that does not exist (its widget shows `missing`);
+# a graph of a source on a fixed scale, one sample per 2 s.
 # The invariants (tests/inv/panel_props.c sources) point the paths at files they write.
 extends = "../full/theme.toml"
 
@@ -120,3 +121,18 @@ font = "row"
 at = [1110, 990]
 anchor = "rm"
 color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "graph"
+metric = "pressure"
+at = [740, 190]
+size = [270, 160]
+window = 240
+period = 2
+scale = [0, 100]
+line = "#ff9cc8"
+fill = "#ff5a78"
+fill_alpha = 0.25
+line_width = 3
+grid = { count = 3, color = "#43213d", width = 2 }
