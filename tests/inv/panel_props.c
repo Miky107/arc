@@ -16,6 +16,10 @@
 #define ARC_BAKE_NO_MAIN
 #include "../../panel/arc-bake.c" /* the player and libjpeg's encoder, the reference */
 #include <setjmp.h>
+/* The synthetic encoder and splice tests use the 6.67-inch panel's framebuffer;
+ * the tests on a built bundle take its device geometry. */
+#define FB_W 1080
+#define LAND_H 1080
 
 static int failures;
 static const char *prop_suffix = ""; /* `pp size DIR LABEL`: names of a second fixture's run end in -LABEL */
@@ -243,21 +247,25 @@ static int cmd_jpeg(const char *dir) {
             if (render_region(&b, ri, &m)) { if (!bad++) snprintf(first, sizeof first, "render failed"); continue; }
             bands_total += r->rows;
             /* the same drawing, whole region into fb, then libjpeg */
-            unsigned char *canvas = malloc((size_t)r->w * FB_W * 3);
-            for (int y0 = 0; y0 < r->w; y0 += BAND) {
-                if (pread(r->fd, band, sizeof band, (off_t)y0 * FB_W * 3) != (ssize_t)sizeof band) die("bg");
+            size_t row = (size_t)b.dev.fb_w * 3;
+            unsigned char *canvas = malloc((size_t)r->w * row);
+            for (int k = 0; k < r->rows; k++) {
+                int xa, xb, rows = band_cols(&b, r, k, &xa, &xb);
+                if (pread(r->fd, band, rows * row, (off_t)k * BAND * row) != (ssize_t)(rows * row)) die("bg");
                 for (int i = 0; i < b.nwid; i++) {
                     const struct widget *w = &b.wid[i];
                     const struct placed *p = &placed[i];
-                    if (w->region != ri || p->hi <= y0 || p->lo >= y0 + BAND) continue;
-                    if (w->type == W_TEXT) draw_text(&b, r->w, y0, w, p);
-                    else if (w->type == W_RING) draw_ring(&b, y0, w, p);
-                    else draw_bar(y0, w, p);
+                    if (w->region != ri || p->hi <= xa || p->lo >= xb) continue;
+                    if (w->type == W_TEXT) draw_text(&b, xa, xb, w, p);
+                    else if (w->type == W_RING) draw_ring(&b, xa, xb, w, p);
+                    else draw_bar(xa, xb, w, p);
                 }
-                memcpy(canvas + (size_t)y0 * FB_W * 3, band, sizeof band);
+                memcpy(canvas + (size_t)k * BAND * row, band, rows * row);
             }
             encoder_setup(b.quality);
+            tw = b.dev.fb_w;
             size_t n = encode_fb(canvas, r->w, ref, 4 * MAX_FRAME), hl, sl;
+            tw = FB_W;
             free(canvas);
             renders++;
             if (!n || split_jpeg(ref, n, &hl, &sl)) { if (!bad++) snprintf(first, sizeof first, "libjpeg failed"); continue; }
@@ -302,10 +310,11 @@ static int splice_layout(const int *wd, int n, unsigned seed, char *why, size_t 
     for (int i = 0; i < n; i++) {
         struct region *r = &b->reg[i];
         r->kind = R_STATS; r->x = x; r->w = wd[i]; r->start_row = x / 16; r->rows = wd[i] / 16; r->fd = -1;
+        b->order[i] = (uint8_t)i;
         x += wd[i];
         unsigned char *land = malloc((size_t)wd[i] * LAND_H * 3);
         content(land, wd[i], seed + i);
-        size_t jn = encode_strip(land, wd[i], jp, MAX_FRAME * 4), hl, sl;
+        size_t jn = encode_strip(land, wd[i], LAND_H, 0, jp, MAX_FRAME * 4), hl, sl;
         free(land);
         if (!jn || split_jpeg(jp, jn, &hl, &sl)) { snprintf(why, whyn, "encode/split failed region %d", i); ok = 0; n = i; break; }
         if (!b->hdr_len) { memcpy(b->hdr, jp, hl); b->hdr_len = hl; }
@@ -410,13 +419,13 @@ static int cmd_anim(const char *dir) {
         long k = rst_sequence(f + b.hdr_len, fn - b.hdr_len);
         int warn = decode(f, fn, &img, &w, &h);
         if (len > maxlen) maxlen = len;
-        if (len != fn || bsum(f, fn) != sum || k != 2400 / 16 - 1 || warn != 0 || h != 2400 || w != FB_W) {
+        if (len != fn || bsum(f, fn) != sum || k != (b.lw + 15) / 16 - 1 || warn != 0 || h != b.lw || w != b.dev.fb_w) {
             if (!bad++) snprintf(first, sizeof first, "frame %u: len %zu/%zu rst %ld warnings %d size %ux%u", idx[t], len, fn, k, warn, w, h);
         }
         free(img); free(f);
     }
-    PROP("anim-splice", bad == 0, "%u of %u frames: restart markers 0..148 in sequence, no decoder warnings, largest %zu B%s%s",
-         ni, r->count, maxlen, bad ? "; first bad: " : "", first);
+    PROP("anim-splice", bad == 0, "%u of %u frames: restart markers 0..%d in sequence, %ux%u, no decoder warnings, largest %zu B%s%s",
+         ni, r->count, (b.lw + 15) / 16 - 2, b.dev.fb_w, b.lw, maxlen, bad ? "; first bad: " : "", first);
     return 0;
 }
 
@@ -495,11 +504,11 @@ static void consider(const struct bundle *b, const struct widget *w, const char 
     if (bx.x1 > s->ext.x1) s->ext.x1 = bx.x1;
     if (bx.y0 < s->ext.y0) s->ext.y0 = bx.y0;
     if (bx.y1 > s->ext.y1) s->ext.y1 = bx.y1;
-    int out = bx.x1 > bx.x0 && (bx.x0 < 0 || bx.x1 > cw || bx.y0 < 0 || bx.y1 > LAND_H);
+    int out = bx.x1 > bx.x0 && (bx.x0 < 0 || bx.x1 > cw || bx.y0 < 0 || bx.y1 > b->lh);
     if ((bx.miss || out || strlen(t) >= 47) && !s->bad++)
         snprintf(s->first, sizeof s->first, "\"%s\" %s (ink x %d..%d y %d..%d, region %dx%d)", t,
                  bx.miss ? "has a character without a glyph" : out ? "is drawn outside its region" : "is truncated",
-                 bx.x0, bx.x1, bx.y0, bx.y1, cw, LAND_H);
+                 bx.x0, bx.x1, bx.y0, bx.y1, cw, b->lh);
 }
 
 static int cmd_text(const char *dir) {
@@ -551,7 +560,7 @@ static int cmd_text(const char *dir) {
         total += s.strings;
         if (s.bad) bad++;
         printf("  widget %d %-8s \"%s\": %ld strings (%s), ink x %d..%d y %d..%d of %dx%d%s%s\n", i, mname(w->metric), w->fmt,
-               s.strings, how, s.ext.x0, s.ext.x1, s.ext.y0, s.ext.y1, b.reg[w->region].w, LAND_H,
+               s.strings, how, s.ext.x0, s.ext.x1, s.ext.y0, s.ext.y1, b.reg[w->region].w, b.lh,
                s.bad ? "  COUNTEREXAMPLE: " : "", s.bad ? s.first : "");
     }
     PROP("text-glyphs-and-bounds", bad == 0, "%ld strings over the metric domain (cpu/ram/disk 0..100, temp unavailable or -50..150, net 0..100000, uptime 0..1e6 h, dates 2026..2125): every character has a glyph, ink inside the region, no truncation; %d widgets with counterexamples", total, bad);
@@ -606,10 +615,10 @@ static int cmd_size(const char *dir) {
         for (int i = 0; i < M_COUNT + b.nsrc; i++) if (i != M_CLOCK && i != M_DATE) printf(" %s=%g", mname(i), ink.v[i]);
         printf(" time=%s\n", when);
     }
-    size_t worst_stats = 0, at_worst_vec = 0, sw = 0;
+    size_t worst_stats = 0, at_worst_vec = 0, sw = check_stats(&b); /* what arc-panel check sizes */
+    (void)nworst;
     for (int k = 0; k < nc; k++) {
         size_t s = stats_scan_for(&b, &c[k]);
-        if (k < nworst && s > sw) sw = s;
         if (s > worst_stats) { worst_stats = s; at_worst_vec = k; }
     }
     /* noise envelope: every text widget's widest ink box filled with random pixels, rings and bars full */
@@ -618,13 +627,16 @@ static int cmd_size(const char *dir) {
         struct region *r = &b.reg[ri];
         if (r->kind != R_STATS) continue;
         int cw = r->w;
-        size_t bytes = (size_t)cw * LAND_H * 3;
-        /* landscape canvas from the framebuffer-oriented background: land (x, y) = fb row x, column LAND_H-1-y */
+        int lh = b.lh;
+        size_t bytes = (size_t)cw * lh * 3;
+        /* landscape canvas from the framebuffer-oriented background: land (x, y) =
+         * fb row x, column lh-1-y (90 degrees), or fb row cw-1-x, column y (270) */
         unsigned char *fbb = malloc(bytes), *canvas = malloc(bytes);
         if (pread(r->fd, fbb, bytes, 0) != (ssize_t)bytes) die("background");
         for (int x = 0; x < cw; x++)
-            for (int y = 0; y < LAND_H; y++)
-                memcpy(canvas + ((size_t)y * cw + x) * 3, fbb + ((size_t)x * FB_W + (LAND_H - 1 - y)) * 3, 3);
+            for (int y = 0; y < lh; y++)
+                memcpy(canvas + ((size_t)y * cw + x) * 3,
+                       fbb + (b.dev.rot270 ? (size_t)(cw - 1 - x) * lh + y : (size_t)x * lh + (lh - 1 - y)) * 3, 3);
         free(fbb);
         for (int i = 0; i < b.nwid; i++) {
             struct widget *w = &b.wid[i];
@@ -663,7 +675,7 @@ static int cmd_size(const char *dir) {
             if (x0 < 0) x0 = 0;
             if (y0 < 0) y0 = 0;
             if (x1 > cw) x1 = cw;
-            if (y1 > LAND_H) y1 = LAND_H;
+            if (y1 > lh) y1 = lh;
             for (int y = y0; y < y1; y++)
                 for (int x = x0; x < x1; x++) {
                     unsigned char *d = canvas + ((size_t)y * cw + x) * 3;
@@ -673,7 +685,7 @@ static int cmd_size(const char *dir) {
         }
         encoder_setup(b.quality);
         unsigned char *jp = malloc(MAX_FRAME);
-        size_t n = encode_strip(canvas, cw, jp, MAX_FRAME), hl, sl;
+        size_t n = encode_strip(canvas, cw, lh, b.dev.rot270, jp, MAX_FRAME), hl, sl;
         free(canvas);
         int split_bad = !n || split_jpeg(jp, n, &hl, &sl);
         free(jp);
@@ -682,10 +694,10 @@ static int cmd_size(const char *dir) {
     }
     size_t worst = fixed + anim + worst_stats, env = fixed + anim + envelope;
     PROP("frame-budget", worst <= MAX_FRAME && env <= MAX_FRAME,
-         "header+markers %zu + largest animation strip %zu + stats: sample_worst %zu, worst candidate %zu (vector %zu), noise envelope %zu -> worst frame %zu, envelope frame %zu of %d B (margin %.0f%%)",
+         "header+markers %zu + largest animation strip %zu + stats: arc-panel check %zu, worst candidate %zu (vector %zu), noise envelope %zu -> worst frame %zu, envelope frame %zu of %d B (margin %.0f%%)",
          fixed, anim, sw, worst_stats, at_worst_vec, envelope, worst, env, MAX_FRAME, 100.0 * (MAX_FRAME - (double)env) / MAX_FRAME);
     PROP("check-covers-worst", worst_stats <= sw,
-         "arc-panel check's sample_worst gives %zu B of stats, the adversarial candidates %zu B", sw, worst_stats);
+         "arc-panel check (sample_worst and the metric classes, then the time swept by bytes) gives %zu B of stats, the adversarial candidates %zu B (an estimate: the noise envelope is the bound)", sw, worst_stats);
     return 0;
 }
 
@@ -754,6 +766,49 @@ static int cmd_frame(const char *dir, const char *out) {
     struct metrics m; fixed_metrics(&m);
     if (load_bundle(dir, &b) || prime(&b, &m)) return 1;
     return write_once(&b, out);
+}
+
+/* ---------------------------------------------------------------- orient */
+
+/* The frame the player sends for a bundle, decoded by libjpeg, is the device's
+ * framebuffer (fb_w x fb_h), and the theme's landscape points land where the
+ * declared rotation puts them: at 90 degrees landscape (x, y) is framebuffer
+ * row x, column fb_w-1-y; at 270, row fb_h-1-x, column y. Each landmark is a
+ * point in landscape coordinates and the colour the theme gives it there; its
+ * three mirror images (x, y or both flipped) must not show that colour. */
+static int cmd_orient(const char *dir, int nl, char **marks) {
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("rotation-landmarks", 0, "bundle did not load"); return 0; }
+    struct piece pc[MAX_PIECES]; int cnt; uint32_t sum;
+    size_t fn; assemble(&b, pc, &cnt, &sum);
+    unsigned char *f = flatten(pc, cnt, &fn), *img; unsigned w, h;
+    int warn = decode(f, fn, &img, &w, &h), ok = warn == 0 && w == b.dev.fb_w && h == b.dev.fb_h;
+    char why[300] = "";
+    if (!ok) snprintf(why, sizeof why, "decoded %ux%u with %d warnings, want %ux%u", w, h, warn, b.dev.fb_w, b.dev.fb_h);
+    int lw = b.lw, lh = b.lh, r270 = b.dev.rot270;
+#define PX(x, y) (img + ((size_t)(r270 ? lw - 1 - (x) : (x)) * w + (r270 ? (y) : lh - 1 - (y))) * 3)
+    for (int i = 0; ok && i < nl; i++) {
+        int x, y; unsigned rgb;
+        if (sscanf(marks[i], "%d,%d,%x", &x, &y, &rgb) != 3 || x < 0 || y < 0 || x >= lw || y >= lh) die(marks[i]);
+        int want[3] = {(int)(rgb >> 16), (int)(rgb >> 8 & 255), (int)(rgb & 255)};
+        int pts[4][2] = {{x, y}, {lw - 1 - x, y}, {x, lh - 1 - y}, {lw - 1 - x, lh - 1 - y}};
+        for (int k = 0; ok && k < 4; k++) {
+            const unsigned char *p = PX(pts[k][0], pts[k][1]);
+            int d = 0;
+            for (int c = 0; c < 3; c++) { int e = abs(p[c] - want[c]); if (e > d) d = e; }
+            if ((k == 0) != (d <= 40)) {
+                ok = 0;
+                snprintf(why, sizeof why, "landmark %s: landscape (%d,%d) shows #%02x%02x%02x%s", marks[i], pts[k][0], pts[k][1], p[0], p[1], p[2],
+                         k ? " (a mirror image matches)" : "");
+            }
+        }
+    }
+#undef PX
+    PROP("rotation-landmarks", ok, "%s: the --once frame decodes as the %ux%u framebuffer and %d landmark(s) sit where rotation %d puts them, their mirror images not%s%s",
+         dir, b.dev.fb_w, b.dev.fb_h, nl, r270 ? 270 : 90, ok ? "" : "; ", why);
+    free(f); if (warn >= 0) free(img);
+    return 0;
 }
 
 /* ---------------------------------------------------------------- fuzz */
@@ -954,7 +1009,7 @@ static int cmd_sources(const char *dir, const char *paths) {
     char old[] = "/tmp/oldXXXXXX", pb[PATH_MAX], msg[512] = "";
     if (!mkdtemp(old)) die("mkdtemp");
     size_t n; unsigned char *raw = slurp_at(dir, "panel.bin", &n);
-    raw[4] = 3; raw[5] = 0;
+    raw[4] = 4; raw[5] = 0;
     snprintf(pb, sizeof pb, "%s/panel.bin", old);
     int fd = open(pb, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0 || write(fd, raw, n) != (ssize_t)n) die(pb);
@@ -967,8 +1022,8 @@ static int cmd_sources(const char *dir, const char *paths) {
     ssize_t k = pread(err, msg, sizeof msg - 1, 0);
     msg[k > 0 ? k : 0] = 0; msg[strcspn(msg, "\n")] = 0;
     close(err); unlink(pb); rmdir(old);
-    PROP("old-bundle-refused", refused && strstr(msg, "panel.bin has version 3 (this player reads 4; rebuild the theme)"),
-         "a version-3 panel.bin is refused: \"%s\"", msg);
+    PROP("old-bundle-refused", refused && strstr(msg, "panel.bin has version 4 (this player reads 5; rebuild the theme)"),
+         "a version-4 panel.bin is refused: \"%s\"", msg);
     return 0;
 }
 
@@ -1123,6 +1178,13 @@ int main(int argc, char **argv) {
     else if (argc >= 3 && !strcmp(argv[1], "textfmt")) cmd_textfmt(argv[2]);
     else if (argc >= 4 && !strcmp(argv[1], "sources")) cmd_sources(argv[2], argv[3]);
     else if (argc >= 4 && !strcmp(argv[1], "frame")) return cmd_frame(argv[2], argv[3]);
+    else if (argc >= 3 && !strcmp(argv[1], "decode")) { /* FILE: width height warnings, for panel_tty.py */
+        size_t n; unsigned char *j = readf(argv[2], &n), *img; unsigned w = 0, h = 0;
+        int warn = decode(j, n, &img, &w, &h);
+        printf("%u %u %d\n", w, h, warn);
+        free(j); free(img);
+    }
+    else if (argc >= 4 && !strcmp(argv[1], "orient")) { prop_suffix = argv[3]; cmd_orient(argv[2], argc - 4, argv + 4); }
     else if (argc >= 5 && !strcmp(argv[1], "fuzz")) cmd_fuzz(argv[2], atol(argv[3]), (unsigned)atoi(argv[4]));
     else { fprintf(stderr, "usage: see the header\n"); return 2; }
     return failures ? 1 : 0;

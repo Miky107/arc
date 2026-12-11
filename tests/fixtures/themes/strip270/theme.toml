@@ -1,0 +1,25 @@
+# Test fixture: strip90/ turned 270 degrees. The framebuffer now runs the
+# landscape backwards, so regions start where framebuffer MCU rows do counted
+# from the right: the video is 172 wide (framebuffer rows 256..428, the partial
+# MCU row in its strips) and the stats region 256 (rows 0..256). Same widgets
+# and landmarks, at the same region-local places.
+extends = "../strip90/theme.toml"
+
+[panel.device]
+rotation = 270
+
+[[panel.regions]]
+kind = "video"
+x = 0
+width = 172
+source = "clip.mkv"
+start = 0
+duration = 1
+filter = "scale=172:142:flags=lanczos,format=rgb24"
+intermediate_q = 4
+
+[[panel.regions]]
+kind = "stats"
+x = 172
+width = 256
+gradient = ["#101a30", "#301020"]

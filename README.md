@@ -47,16 +47,20 @@ sibling theme and overrides parts of it. Build one folder with
 
 The schema, by example: `tests/fixtures/themes/full/theme.toml` uses every
 region, static, widget and layer kind (`dim` and `aurora` show `extends`,
-lights off and the aurora preset).
+lights off and the aurora preset; `sources` declares metric sources; `strip90`
+and `strip270` are a 428x142 screen at both rotations).
 
 ```toml
-[panel]                # fps, brightness 0..100, JPEG quality, size = [2400, 1080], font_dir
+[panel]                # fps, brightness 0..100, JPEG quality, size (the device's landscape), font_dir
+[panel.device]         # the screen: port, usb, reports, framebuffer, rotation (default: the 6.67")
 [panel.fonts]          # name = { file, size, weight?, tabular? }
-[[panel.regions]]      # left to right on 16-px steps: kind = "video" (source, start,
-                       # duration, ffmpeg filter) or "stats" (gradient = [top, bottom])
+[[panel.regions]]      # left to right, each starting on a 16-row framebuffer boundary:
+                       # kind = "video" (source, start, duration, ffmpeg filter)
+                       # or "stats" (gradient = [top, bottom])
+[panel.sources.NAME]   # a metric read from a file: path, key?, field?, scale?, offset?, rate?, range
 [[panel.static]]       # baked into a stats region: text, line, rect, image
 [[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar;
-                       # metric: cpu temp ram disk net_down net_up uptime_h clock date
+                       # metric: cpu temp ram disk net_down net_up uptime_h clock date, or a source
 [lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
 [[lights.layers]]      # docs/lights.md
 ```
@@ -66,6 +70,39 @@ and `tabular = true` (every digit as wide as the widest, so changing numbers
 don't shift). Static elements are `text`, `line`, `rect` (`at`, `size`,
 `radius`, `color`) and `image`; the build stops if a font lacks a character
 that a static text or a widget can print.
+
+The device defaults to arc's HONGTAI 6.67" panel and states how the player
+finds and drives the screen; nothing about a screen is compiled into the player:
+
+```toml
+[panel.device]
+port = "hongtai-cdc"        # the display port (the player's only one: HONGTAI over CDC-ACM)
+usb = "33c3:7792"           # vendor:product of the ttyACM ports to try
+reports = [2400, 1080]      # the width and height the screen answers in device info (0x06)
+framebuffer = [1080, 2400]  # width x height of the JPEG it takes
+rotation = 90               # 90: landscape x is framebuffer row x, y is column W-1-y; 270: row H-1-x, column y
+```
+
+The landscape is the framebuffer turned, so `size` is `[framebuffer height,
+framebuffer width]` (both at most 2400). Regions tile it left to right and each
+starts on a 16-row framebuffer boundary (at 270 the framebuffer runs from the
+right); only the region at the framebuffer's end may have a width that is not a
+multiple of 16. A strip like the 428x142 one is
+`reports = [428, 142]`, `framebuffer = [142, 428]`, `size = [428, 142]`.
+
+A metric source reads a number from a file once a second: after the first
+`key` (or from the start), skip `field` numbers, then `value * scale + offset`,
+or for `rate = true` its change per second; clamped to `range`. A missing file,
+key or number shows the widget's `missing` text, and the file is tried again on
+the next sample. Paths are absolute, printable, without spaces, `.` or `..`
+components, at most 127 bytes; up to 8 sources:
+
+```toml
+[panel.sources.pressure]
+path = "/proc/pressure/cpu"   # "some avg10=1.25 avg60=..."
+key = "avg10="
+range = [0, 100]
+```
 
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the

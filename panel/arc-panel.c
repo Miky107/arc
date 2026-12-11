@@ -1,11 +1,14 @@
 /*
- * arc-panel: generic player for arc's HONGTAI 6.67" panel (fw 3.4; 2400x1080
- * landscape shown through a 1080x2400 framebuffer, rotated 90 degrees cw).
+ * arc-panel: generic player for HONGTAI USB screens (fw 3.4), such as arc's
+ * 6.67" panel: a 2400x1080 landscape shown through a 1080x2400 framebuffer,
+ * rotated 90 degrees cw. The bundle states the device: its display port, USB
+ * id, the size it reports, its framebuffer and the rotation (90 or 270).
  *
  * The look lives in a bundle built on the Mac by `arctl build`; this program
- * only plays it. The landscape is split along x into regions on 16-px
- * boundaries, so each region is a whole number of JPEG MCU rows in the
- * framebuffer. Animation regions are pre-encoded strips (baked here, with the
+ * only plays it. The landscape is split along x into regions that start on
+ * 16-row framebuffer boundaries, so each region is a whole number of JPEG MCU
+ * rows in the framebuffer (the region at the framebuffer's end may close with a
+ * partial one). Animation regions are pre-encoded strips (baked here, with the
  * restart markers already numbered for their position). Stats regions are a
  * baked background plus a widget table, re-encoded only when a shown value
  * changes. A frame is the strips spliced under one header: no image work per
@@ -28,6 +31,7 @@
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
+#include <stddef.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -45,9 +49,7 @@
 #include "jpegenc.h"
 #include "textfmt.h"
 
-#define FB_W 1080            /* framebuffer width = landscape height */
-#define LAND_H 1080
-#define LAND_W_MAX 2400      /* landscape width = framebuffer height */
+#define FB_MAX JE_W_MAX      /* largest framebuffer width and height (landscape height and width) */
 #define MAX_FRAME (260 * 1024)
 #define SCAN_CAP (MAX_FRAME + JE_SLACK) /* a stats scan's buffer: the budget plus the encoder's slack */
 #define BAND 16              /* rows of a band: one MCU row */
@@ -58,8 +60,10 @@
 #define HDR_CAP 1024
 
 /* One band of framebuffer rows: where a stats band is drawn, and a scratch
- * buffer between renders (strip sums at load, the no-sendfile path). */
-static unsigned char band[BAND * FB_W * 3];
+ * buffer between renders (strip sums at load, the no-sendfile path), used in
+ * CHUNK pieces so a narrow screen's player touches no more of it than before. */
+static unsigned char band[BAND * FB_MAX * 3];
+#define CHUNK (BAND * 1080 * 3)
 
 static volatile sig_atomic_t stopping, reload;
 static void on_term(int s) { (void)s; stopping = 1; }
@@ -207,7 +211,7 @@ enum { V_ASC, V_MID, V_BASE };
 /* Glyph alpha and ring thresholds stay in the compact forms the builder writes
  * (run-length rows, per-row spans): checked whole at load, decoded per band. */
 #define GLYPH_W_MAX 1024
-#define BUNDLE_VERSION 4
+#define BUNDLE_VERSION 5
 struct glyph { uint32_t cp; int16_t adv, x0, y0; uint16_t w, h; const unsigned char *rle; uint32_t rle_len; };
 struct font { int present; int16_t ascent, descent; int n; struct glyph *g; };
 struct ringmap { int r; const unsigned char *spans; };
@@ -226,7 +230,8 @@ struct widget {
 
 struct region {
     uint8_t kind;
-    uint16_t x, w, start_row, rows;
+    uint16_t x, w;                /* landscape columns x..x+w */
+    uint16_t fb_row, start_row, rows; /* framebuffer rows fb_row..fb_row+w: MCU rows start_row.. (the last may be partial) */
     int fd;
     /* anim: strips are sent from the file (sendfile), never read into memory */
     uint32_t count, cur, *offs, *sums; /* sums: per-strip byte sums, computed at load */
@@ -236,10 +241,25 @@ struct region {
     struct { uint32_t off, len; } *bands;
 };
 
+/* The screen a bundle is built for (panel.bin v5): which display port drives
+ * it, how it is found (USB id and the size it reports), and its framebuffer:
+ * fb_w x fb_h, showing the landscape (fb_h x fb_w) rotated 90 degrees cw
+ * (landscape x = framebuffer row, y = column fb_w-1-y) or 270 (x = row
+ * fb_h-1-x, y = column y). */
+struct device {
+    uint8_t port, rot270;
+    uint16_t vid, pid, rep_w, rep_h, fb_w, fb_h;
+};
+#define DEVICE_REC 16
+#define N_DISPLAY_PORTS 1 /* display_ports[] below: 0 = HONGTAI over CDC-ACM */
+
 struct bundle {
     char dir[PATH_MAX];
     uint16_t fps; uint8_t brightness, quality;
+    struct device dev;
+    uint16_t lw, lh;              /* landscape size: fb_h x fb_w */
     int nreg, nwid;
+    uint8_t order[MAX_REGIONS];   /* regions in framebuffer order (reversed at 270) */
     struct region reg[MAX_REGIONS];
     struct widget wid[MAX_WIDGETS];
     struct font fonts[MAX_FONTS];
@@ -394,6 +414,8 @@ static int load_strips(struct bundle *b, struct region *r, const char *name) {
     off_t hpos = 12 + (off_t)(r->count + 1) * 4;
     unsigned char h[HDR_CAP];
     if (pread(r->fd, &hl, 4, hpos) != 4 || hl > HDR_CAP || pread(r->fd, h, hl, hpos + 4) != (ssize_t)hl) return fail("bad header", p);
+    int sof = sof_offset(h, hl);
+    if (sof < 0 || (h[sof + 2] << 8 | h[sof + 3]) != b->dev.fb_w) return fail("strips are not as wide as the framebuffer", p);
     if (!b->hdr_len) { memcpy(b->hdr, h, hl); b->hdr_len = hl; }
     else if (hl != b->hdr_len || !same_tables(b->hdr, h, hl)) return fail("tables differ", p);
     off_t size = lseek(r->fd, 0, SEEK_END);
@@ -409,7 +431,7 @@ static int load_strips(struct bundle *b, struct region *r, const char *name) {
     for (uint32_t i = 0; i < r->count; i++)
         for (uint32_t left = r->offs[i + 1] - r->offs[i]; left;) {
             if (used == have) {
-                ssize_t got = pread(r->fd, chunk, sizeof band, at);
+                ssize_t got = pread(r->fd, chunk, CHUNK, at);
                 if (got <= 0) return fail("cannot read strips", p);
                 at += got; have = (size_t)got; used = 0;
             }
@@ -472,7 +494,16 @@ static int load_bundle(const char *path, struct bundle *b) {
     }
     RD(b->fps, q, 2); RD(b->brightness, q, 1); RD(b->quality, q, 1);
     uint8_t nr, nw; RD(nr, q, 1); RD(nw, q, 1); RD(lw, q, 2); RD(lh, q, 2);
-    if (lh != LAND_H || lw > LAND_W_MAX || nr < 1 || nr > MAX_REGIONS || nw > MAX_WIDGETS || !b->fps || b->fps > 60) { fail("bad geometry", NULL); goto out; }
+    if (nr < 1 || nr > MAX_REGIONS || nw > MAX_WIDGETS || !b->fps || b->fps > 60) { fail("bad geometry", NULL); goto out; }
+    if (end - q < DEVICE_REC) { fail("truncated", "panel.bin"); goto out; }
+    struct device *d = &b->dev;
+    uint16_t rot;
+    RD(d->port, q, 1); q++; RD(rot, q, 2); RD(d->vid, q, 2); RD(d->pid, q, 2);
+    RD(d->rep_w, q, 2); RD(d->rep_h, q, 2); RD(d->fb_w, q, 2); RD(d->fb_h, q, 2);
+    d->rot270 = rot == 270;
+    if (d->port >= N_DISPLAY_PORTS || (rot != 90 && rot != 270) || !d->fb_w || !d->fb_h || d->fb_w > FB_MAX || d->fb_h > FB_MAX
+        || lw != d->fb_h || lh != d->fb_w) { fail("bad device (port, rotation 90 or 270, framebuffer up to 2400x2400 matching the landscape)", NULL); goto out; }
+    b->lw = lw; b->lh = lh;
     b->nreg = nr; b->nwid = nw;
     unsigned expect_x = 0;
     for (int i = 0; i < nr; i++) {
@@ -481,15 +512,20 @@ static int load_bundle(const char *path, struct bundle *b) {
         if (q + 6 + 64 > end) { fail("truncated", "panel.bin"); goto out; }
         RD(r->kind, q, 1); q++; RD(r->x, q, 2); RD(r->w, q, 2); RD(file, q, 64);
         file[63] = 0;
-        if (r->x != expect_x || r->w % 16 || !r->w) { fail("regions must tile the width on 16-px steps", NULL); goto out; }
+        /* at 270 the framebuffer runs the landscape backwards: region i ends where region i-1 starts */
+        r->fb_row = d->rot270 ? lw - r->x - r->w : r->x;
+        if (r->x != expect_x || !r->w || r->x + r->w > lw || r->fb_row % 16 || (r->w % 16 && r->fb_row + r->w != lw)) {
+            fail("regions must tile the width, starting on 16-row framebuffer boundaries (only the framebuffer's last may end off one)", NULL); goto out;
+        }
         expect_x += r->w;
-        r->start_row = r->x / 16; r->rows = r->w / 16;
+        r->start_row = r->fb_row / 16; r->rows = (r->w + 15) / 16;
+        b->order[d->rot270 ? nr - 1 - i : i] = (uint8_t)i;
         if (r->kind == R_ANIM) { if (load_strips(b, r, file)) goto out; }
         else if (r->kind == R_STATS) {
             char p[PATH_MAX];
             join(p, sizeof p, b->dir, "/", file, NULL);
             r->fd = open(p, O_RDONLY | O_CLOEXEC);
-            if (r->fd < 0 || lseek(r->fd, 0, SEEK_END) != (off_t)r->w * FB_W * 3) { fail("bad background", p); goto out; }
+            if (r->fd < 0 || lseek(r->fd, 0, SEEK_END) != (off_t)r->w * d->fb_w * 3) { fail("bad background", p); goto out; }
             r->dirty = 1;
         } else { fail("unknown region kind", NULL); goto out; }
     }
@@ -538,9 +574,9 @@ static int load_bundle(const char *path, struct bundle *b) {
         } else if (w->type == W_RING) {
             if (w->ref >= MAX_RINGS || !b->rings[w->ref].spans) { fail("widget ring missing", NULL); goto out; }
             int r = b->rings[w->ref].r, rw = b->reg[w->region].w;
-            if (w->x - r < 0 || w->x + r >= rw || w->y - r < 0 || w->y + r >= LAND_H) { fail("ring outside region", NULL); goto out; }
+            if (w->x - r < 0 || w->x + r >= rw || w->y - r < 0 || w->y + r >= lh) { fail("ring outside region", NULL); goto out; }
         } else if (w->type == W_BAR) {
-            if (w->x < 0 || w->y < 0 || w->x + w->w > b->reg[w->region].w || w->y + w->h > LAND_H) { fail("bar outside region", NULL); goto out; }
+            if (w->x < 0 || w->y < 0 || w->x + w->w > b->reg[w->region].w || w->y + w->h > lh) { fail("bar outside region", NULL); goto out; }
         } else { fail("unknown widget", NULL); goto out; }
     }
     for (int i = 0; i < nr; i++)
@@ -677,20 +713,26 @@ static uint32_t glyph_ink(const struct glyph *g) {
 
 static void widget_text(const struct widget *w, const struct metrics *m, char *out, size_t n);
 
-/* Candidates for the most ink a source's widgets can show, for check, by class so
- * that every source takes the same class in one vector: 0 unavailable (the missing
- * text), 1 the top of the range, 2 the bottom, 3 a full ring or bar (100), then for
+/* The domain of the built-in metrics (sources declare theirs): cpu, ram and disk
+ * 0..100 %, temp -50..150, net 0..100000 Mb/s, uptime 0..1e6 h. */
+static const double METRIC_LO[M_COUNT] = {0, -50, 0, 0, 0, 0, 0, 0, 0};
+static const double METRIC_HI[M_COUNT] = {100, 150, 100, 100, 100000, 100000, 1e6, 0, 0};
+
+/* Candidates for the most ink a metric's widgets can show, for check, by class so
+ * that every metric takes the same class in one vector: 0 unavailable (the missing
+ * text), 1 the top of the domain, 2 the bottom, 3 a full ring or bar (100), then for
  * each text widget the value whose text has the most ink, found the way tests/inv
- * (panel_props text) finds it: every printable value of the range at the format's
- * precision, sampled when there are more than 4 million. */
-#define SOURCE_CANDS (4 + MAX_WIDGETS)
-static int source_candidates(const struct bundle *b, int si, double *c) {
-    const struct msource *s = &b->src[si];
+ * (panel_props text) finds it: every printable value of the domain at the format's
+ * precision, sampled when there are more than 4 million. Ink is not bytes, so the
+ * ends of the domain are candidates too. mi: a metric other than clock and date. */
+#define METRIC_CANDS (4 + MAX_WIDGETS)
+static int metric_candidates(const struct bundle *b, int mi, double *c) {
+    double dlo = mi < M_COUNT ? METRIC_LO[mi] : b->src[mi - M_COUNT].lo, dhi = mi < M_COUNT ? METRIC_HI[mi] : b->src[mi - M_COUNT].hi;
     int n = 0;
-    c[n++] = NAN; c[n++] = s->hi; c[n++] = s->lo; c[n++] = clamp_to(100, s->lo, s->hi);
+    c[n++] = NAN; c[n++] = dhi; c[n++] = dlo; c[n++] = clamp_to(100, dlo, dhi);
     for (int i = 0; i < b->nwid; i++) {
         const struct widget *w = &b->wid[i];
-        if (w->metric != M_COUNT + si || w->type != W_TEXT) continue;
+        if (w->metric != mi || w->type != W_TEXT) continue;
         int p = 0;
         if (w->conv == 'f') {
             const char *q = strchr(w->fmt, '%');
@@ -703,13 +745,13 @@ static int source_candidates(const struct bundle *b, int si, double *c) {
         for (int k = 0; k < f->n; k++) if (f->g[k].cp < 128) ink[f->g[k].cp] = glyph_ink(&f->g[k]);
         double scale = 1;
         for (int k = 0; k < p; k++) scale *= 10; /* exact: 10^p, p <= 9 */
-        long lo = (long)ceil(s->lo * scale), hi = (long)floor(s->hi * scale), steps = hi - lo + 1;
+        long lo = (long)ceil(dlo * scale), hi = (long)floor(dhi * scale), steps = hi - lo + 1;
         long stride = steps > 4000000 ? steps / 4000000 + 1 : 1, best_ink = -1;
-        double best = s->hi;
+        double best = dhi;
         struct metrics m = {0};
         for (long k = lo; k <= hi; k += stride) {
             char t[48];
-            m.v[M_COUNT + si] = k / scale;
+            m.v[mi] = k / scale;
             widget_text(w, &m, t, sizeof t);
             long sum = 0;
             for (const char *q = t; *q;) { uint32_t cp = utf8_next(&q); if (cp < 128) sum += ink[cp]; else { const struct glyph *g = find_glyph(f, cp); if (g) sum += glyph_ink(g); } }
@@ -762,11 +804,14 @@ static void ramp(const struct widget *w, int pct, unsigned char col[3]) {
     for (int c = 0; c < 3; c++) col[c] = (unsigned char)(w->a[c] + (w->b[c] - w->a[c]) * t);
 }
 
-/* A stats region is drawn and encoded one MCU row (16 framebuffer rows) at a
- * time. Its background is stored in framebuffer orientation, so a band is one
- * pread; widgets are placed in landscape coordinates (px, py), which land at
- * band row px - y0, column LAND_H-1-py. Each pixel gets the same writes, in the
- * same order, as drawing the whole landscape image first would give it. */
+/* A stats region is drawn and encoded one MCU row (16 framebuffer rows, fewer
+ * in a framebuffer's partial last one) at a time. Its background is stored in
+ * framebuffer orientation, so a band is one pread; widgets are placed in
+ * landscape coordinates (px, py), region-local. Band k covers the landscape
+ * columns xa..xb: k*16.. at 90 degrees, counted back from the region's end at
+ * 270. Pixel (px, py) lands at band row px - xa, column fb_w-1-py (90), or row
+ * xb-1-px, column py (270). Each pixel gets the same writes, in the same order,
+ * as drawing the whole landscape image first would give it. */
 
 /* A widget resolved once per render: text laid out, value and colour fixed. */
 struct placed {
@@ -778,8 +823,33 @@ struct placed {
 };
 static struct placed placed[MAX_WIDGETS];
 
-static inline unsigned char *at(int y0, int px, int py) {
-    return band + ((size_t)(px - y0) * FB_W + (LAND_H - 1 - py)) * 3;
+static ptrdiff_t at_base, at_dx, at_dy; /* set per band by band_cols() */
+static inline unsigned char *at(int px, int py) {
+    return band + at_base + px * at_dx + py * at_dy;
+}
+
+/* Band k of region r: its landscape columns [*xa, *xb) and framebuffer rows
+ * (the difference); points at() at it. */
+static int band_cols(const struct bundle *b, const struct region *r, int k, int *xa, int *xb) {
+    int n = r->w - k * BAND < BAND ? r->w - k * BAND : BAND;
+    ptrdiff_t row = (ptrdiff_t)b->dev.fb_w * 3;
+    if (b->dev.rot270) {
+        *xb = r->w - k * BAND; *xa = *xb - n;
+        at_base = (*xb - 1) * row; at_dx = -row; at_dy = 3;
+    } else {
+        *xa = k * BAND; *xb = *xa + n;
+        at_base = -*xa * row + (b->dev.fb_w - 1) * 3; at_dx = row; at_dy = -3;
+    }
+    return n;
+}
+
+/* The bands of region r that landscape columns [lo, hi) meet: [*k0, *k1). */
+static void bands_of(const struct bundle *b, const struct region *r, int lo, int hi, int *k0, int *k1) {
+    if (lo < 0) lo = 0;
+    if (hi > r->w) hi = r->w;
+    if (lo >= hi) { *k0 = *k1 = 0; return; }
+    if (b->dev.rot270) { *k0 = (r->w - hi) / BAND; *k1 = (r->w - lo - 1) / BAND + 1; }
+    else { *k0 = lo / BAND; *k1 = (hi - 1) / BAND + 1; }
 }
 
 static void place(struct bundle *b, const struct widget *w, const struct metrics *m, struct placed *p) {
@@ -812,9 +882,7 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
     }
 }
 
-static void draw_text(struct bundle *b, int cw, int y0, const struct widget *w, const struct placed *p) {
-    (void)b;
-    int xa = y0 > 0 ? y0 : 0, xb = y0 + BAND < cw ? y0 + BAND : cw;
+static void draw_text(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
     for (int k = 0; k < p->n; k++) {
         const struct glyph *g = p->g[k];
         int gx0 = p->pen[k] + g->x0;
@@ -823,23 +891,23 @@ static void draw_text(struct bundle *b, int cw, int y0, const struct widget *w, 
         unsigned char a[GLYPH_W_MAX];
         const unsigned char *q = g->rle, *qend = q + g->rle_len;
         for (int gy = 0; gy < g->h; gy++) {
-            int py = p->base + g->y0 + gy, in = py >= 0 && py < LAND_H;
+            int py = p->base + g->y0 + gy, in = py >= 0 && py < b->lh;
             q = rle_row(q, qend, g->w, in ? a : NULL); /* checked at load: never NULL */
             if (!in) continue;
             for (int px = lo; px < hi; px++) {
                 unsigned v = a[px - gx0];
                 if (!v) continue;
-                unsigned char *d = at(y0, px, py);
+                unsigned char *d = at(px, py);
                 for (int c = 0; c < 3; c++) d[c] = d[c] + ((int)(w->a[c] - d[c]) * (int)v + 127) / 255;
             }
         }
     }
 }
 
-static void draw_ring(struct bundle *b, int y0, const struct widget *w, const struct placed *p) {
+static void draw_ring(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
     const struct ringmap *rm = &b->rings[w->ref];
     int side = 2 * rm->r + 1, x0 = w->x - rm->r;
-    int lo = y0 > x0 ? y0 : x0, hi = y0 + BAND < x0 + side ? y0 + BAND : x0 + side;
+    int lo = xa > x0 ? xa : x0, hi = xb < x0 + side ? xb : x0 + side;
     if (lo >= hi) return;
     const unsigned char *q = rm->spans;
     for (int y = 0; y < side; y++) {
@@ -849,16 +917,16 @@ static void draw_ring(struct bundle *b, int y0, const struct widget *w, const st
             RD(sx, q, 2); RD(sn, q, 2);
             int s0 = x0 + sx, a = lo > s0 ? lo : s0, z = hi < s0 + sn ? hi : s0 + sn;
             for (int px = a; px < z; px++)
-                if (q[px - s0] <= p->pct) { unsigned char *d = at(y0, px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
+                if (q[px - s0] <= p->pct) { unsigned char *d = at(px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
             q += sn;
         }
     }
 }
 
-static void draw_bar(int y0, const struct widget *w, const struct placed *p) {
-    int lo = y0 > p->lo ? y0 : p->lo, hi = y0 + BAND < p->hi ? y0 + BAND : p->hi;
+static void draw_bar(int xa, int xb, const struct widget *w, const struct placed *p) {
+    int lo = xa > p->lo ? xa : p->lo, hi = xb < p->hi ? xb : p->hi;
     for (int py = w->y; py < w->y + w->h; py++)
-        for (int px = lo; px < hi; px++) { unsigned char *d = at(y0, px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
+        for (int px = lo; px < hi; px++) { unsigned char *d = at(px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
 }
 
 /* What a widget shows, as text: its string, or its percentage. Equal keys draw equal pixels. */
@@ -883,6 +951,7 @@ static void detect_changes(struct bundle *b, const struct metrics *m) {
  * its background plus the widgets whose x range meets it, so it is redrawn when a
  * widget whose shown key changed touched it before or touches it now. Band k is
  * framebuffer MCU row start_row + k; the marker after it is RST((start_row + k) mod 8).
+ * At 270 degrees band 0 holds the region's last landscape columns.
  *
  * Splice in place: the bytes from the first changed band on move up by a gap,
  * then each band is copied back or re-encoded in order. The write position w
@@ -898,8 +967,8 @@ static unsigned long bands_encoded; /* for the tests and the benchmark */
 
 static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     struct region *r = &b->reg[ri];
-    int cw = r->w, nb = r->rows;
-    uint8_t dirty[LAND_W_MAX / BAND];
+    int nb = r->rows, fbw = b->dev.fb_w;
+    uint8_t dirty[(FB_MAX + BAND - 1) / BAND];
     memset(dirty, !r->cached, (size_t)nb);
     char t[48];
     for (int i = 0; i < b->nwid; i++) {
@@ -909,8 +978,11 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
         widget_key(w, m, t, sizeof t);
         if (r->cached && !strcmp(t, w->drawn)) continue;
         int lo[2] = {w->dlo, placed[i].lo}, hi[2] = {w->dhi, placed[i].hi};
-        for (int k = 0; k < 2; k++)
-            for (int y = lo[k] < 0 ? 0 : lo[k] / BAND; y < nb && y * BAND < hi[k]; y++) dirty[y] = 1;
+        for (int k = 0; k < 2; k++) {
+            int k0, k1;
+            bands_of(b, r, lo[k], hi[k], &k0, &k1);
+            memset(dirty + k0, 1, (size_t)(k1 - k0));
+        }
         memcpy(w->drawn, t, sizeof w->drawn);
         w->dlo = placed[i].lo; w->dhi = placed[i].hi;
     }
@@ -923,28 +995,29 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     size_t delta = SCAN_CAP - old_len < splice_gap ? SCAN_CAP - old_len : splice_gap;
     if (r->cached) memmove(r->scan + start + delta, r->scan + start, old_len - start);
     r->cached = 0; /* until every band is back in place */
-    int nextc[LAND_W_MAX / BAND], next = nb;
+    int nextc[(FB_MAX + BAND - 1) / BAND], next = nb;
     for (int k = nb - 1; k >= k0; k--) { nextc[k] = next; if (!dirty[k]) next = k; }
     size_t w = start;
     for (int k = k0; k < nb; k++) {
-        int y0 = k * BAND;
         if (!dirty[k]) {
             memmove(r->scan + w, r->scan + r->bands[k].off + delta, r->bands[k].len);
         } else {
-            if (pread(r->fd, band, sizeof band, (off_t)y0 * FB_W * 3) != (ssize_t)sizeof band) return fail("background read", NULL);
+            int xa, xb, rows = band_cols(b, r, k, &xa, &xb);
+            size_t bytes = (size_t)rows * fbw * 3;
+            if (pread(r->fd, band, bytes, (off_t)k * BAND * fbw * 3) != (ssize_t)bytes) return fail("background read", NULL);
             for (int i = 0; i < b->nwid; i++) {
                 const struct widget *wd = &b->wid[i];
                 const struct placed *p = &placed[i];
-                if (wd->region != ri || p->hi <= y0 || p->lo >= y0 + BAND) continue;
-                if (wd->type == W_TEXT) draw_text(b, cw, y0, wd, p);
-                else if (wd->type == W_RING) draw_ring(b, y0, wd, p);
-                else draw_bar(y0, wd, p);
+                if (wd->region != ri || p->hi <= xa || p->lo >= xb) continue;
+                if (wd->type == W_TEXT) draw_text(b, xa, xb, wd, p);
+                else if (wd->type == W_RING) draw_ring(b, xa, xb, wd, p);
+                else draw_bar(xa, xb, wd, p);
             }
             size_t n = 0;
             for (;;) {
                 int c = nextc[k];
                 size_t room_end = c < nb ? r->bands[c].off + delta : SCAN_CAP;
-                if (room_end >= w + JE_SLACK + 2) n = je_band(&enc, band, FB_W, BAND, r->scan + w, room_end - w - JE_SLACK - 2);
+                if (room_end >= w + JE_SLACK + 2) n = je_band(&enc, band, (unsigned)fbw, rows, r->scan + w, room_end - w - JE_SLACK - 2);
                 if (n || c == nb || delta == SCAN_CAP - old_len) break;
                 /* no room before the next band to keep: move the rest to the end and retry */
                 size_t from = r->bands[c].off, nd = SCAN_CAP - old_len;
@@ -984,7 +1057,7 @@ static int prime(struct bundle *b, const struct metrics *m) {
     if (stats) {
         unsigned char h[HDR_CAP];
         je_setup(&enc, b->quality);
-        size_t hl = je_header(&enc, h, FB_W, 16);
+        size_t hl = je_header(&enc, h, b->dev.fb_w, 16);
         if (!b->hdr_len) { memcpy(b->hdr, h, hl); b->hdr_len = hl; }
         else if (hl != b->hdr_len || !same_tables(b->hdr, h, hl)) return fail("stats tables differ from strips", NULL);
     }
@@ -1016,7 +1089,7 @@ static size_t assemble(struct bundle *b, struct piece *pc, int *cnt, uint32_t *s
     int k = 0;
     pc[k++] = (struct piece){b->hdr, b->hdr_len, -1, 0};
     for (int i = 0; i < b->nreg; i++) {
-        struct region *r = &b->reg[i];
+        struct region *r = &b->reg[b->order[i]];
         if (r->kind == R_ANIM) {
             uint32_t n = r->offs[r->cur + 1] - r->offs[r->cur];
             pc[k++] = (struct piece){NULL, n, r->fd, r->offs[r->cur]};
@@ -1082,7 +1155,7 @@ static void send_range(int out, int fd, off_t off, size_t len) {
     }
     unsigned char *chunk = band; /* between renders the band buffer is free */
     while (len) {
-        ssize_t n = pread(fd, chunk, len < sizeof band ? len : sizeof band, off);
+        ssize_t n = pread(fd, chunk, len < CHUNK ? len : CHUNK, off);
         if (n <= 0) die("strips read");
         struct iovec v = {chunk, (size_t)n};
         writev_all(out, &v, 1);
@@ -1202,14 +1275,22 @@ static struct panel_info query(const char *port) {
     return in;
 }
 
-/* Every CDC-ACM port of a HONGTAI screen (USB 33c3:7792). */
-static int hongtai_ports(char ports[][32], int max) {
-    char tty[MAX_NAMES][32], p[PATH_MAX], id[2][8];
+/* A USB id as sysfs writes it: four lowercase hex digits. */
+static char *hex4(char out[5], unsigned v) {
+    for (int i = 3; i >= 0; i--, v >>= 4) out[i] = "0123456789abcdef"[v & 15];
+    out[4] = 0;
+    return out;
+}
+
+/* Every CDC-ACM port of a USB device vid:pid (HONGTAI screens are 33c3:7792). */
+static int usb_ports(const struct device *d, char ports[][32], int max) {
+    char tty[MAX_NAMES][32], p[PATH_MAX], id[2][8], want[2][5];
+    hex4(want[0], d->vid); hex4(want[1], d->pid);
     int n = 0, nt = list_names("/dev", "ttyACM", tty);
     for (int i = 0; i < nt && n < max; i++) {
         read_small(join(p, sizeof p, "/sys/class/tty/", tty[i], "/device/../idVendor", NULL), id[0], sizeof id[0]);
         read_small(join(p, sizeof p, "/sys/class/tty/", tty[i], "/device/../idProduct", NULL), id[1], sizeof id[1]);
-        if (!strncmp(id[0], "33c3", 4) && !strncmp(id[1], "7792", 4)) join(ports[n++], 32, "/dev/", tty[i], NULL);
+        if (!strncmp(id[0], want[0], 4) && !strncmp(id[1], want[1], 4)) join(ports[n++], 32, "/dev/", tty[i], NULL);
     }
     return n;
 }
@@ -1222,9 +1303,11 @@ static void restart_open_screen(void) {
     for (int i = 0; i < 20 && !stopping; i++) usleep(500000); /* 10 s: gone, then back */
 }
 
-/* Find and open the screen of size w x h, turning it on if it is off.
+/* Find and open the screen the bundle names: its USB id and the size it
+ * reports (device info), turning it on if it is off.
  * port: an explicit device or a regular file (tests); NULL to search. */
-static void open_panel(const char *port, int w, int h) {
+static void hongtai_open(const struct device *d, const char *port) {
+    int w = d->rep_w, h = d->rep_h;
     struct stat st;
     if (port && stat(port, &st) == 0 && S_ISREG(st.st_mode)) {
         fake_port = 1;
@@ -1235,7 +1318,7 @@ static void open_panel(const char *port, int w, int h) {
     }
     for (int attempt = 0; attempt < 2 && !stopping; attempt++) {
         char ports[8][32];
-        int n = port ? 1 : hongtai_ports(ports, 8), restarted = 0;
+        int n = port ? 1 : usb_ports(d, ports, 8), restarted = 0;
         if (port) join(ports[0], sizeof ports[0], port, NULL);
         for (int i = 0; i < n; i++) {
             struct panel_info in = query(ports[i]);
@@ -1255,15 +1338,60 @@ static void open_panel(const char *port, int w, int h) {
         }
         if (!restarted) break;
     }
-    char a[24], c[24];
-    tf_say(2, "no ", tf_u64(a, w), "x", tf_u64(c, h), " HONGTAI panel found\n", NULL);
+    char a[24], c[24], v[5], pi[5];
+    tf_say(2, "no ", tf_u64(a, w), "x", tf_u64(c, h), " HONGTAI screen (USB ", hex4(v, d->vid), ":", hex4(pi, d->pid), ") found\n", NULL);
     exit(1);
 }
 
-static void set_brightness(int v) {
+static void hongtai_brightness(int v) {
     unsigned char c = v < 0 ? 0 : v > 100 ? 100 : v;
     control(0x03, &c, 1);
 }
+
+/* Live mode (0x11, also the keepalive), then brightness. */
+static void hongtai_start(int brightness) {
+    control(0x11, NULL, 0);
+    hongtai_brightness(brightness);
+}
+
+/* A frame: 4-byte little-endian JPEG length, the JPEG, a 16-bit sum of every byte before it. */
+static void hongtai_frame(struct piece *pc, int cnt, size_t jlen, uint32_t sum) {
+    static unsigned char lenb[4], ck[2];
+    uint32_t jl = (uint32_t)jlen;
+    memcpy(lenb, &jl, 4);
+    sum += lenb[0] + lenb[1] + lenb[2] + lenb[3];
+    ck[0] = sum & 0xFF; ck[1] = (sum >> 8) & 0xFF;
+    pc[0] = (struct piece){lenb, 4, -1, 0};
+    pc[cnt + 1] = (struct piece){ck, 2, -1, 0};
+    emit(tty, pc, cnt + 2);
+}
+
+static void hongtai_keepalive(void) {
+    control(0x11, NULL, 0);
+    drain_input(0);
+}
+
+static void hongtai_off(int keep_image) {
+    if (keep_image) write_all(CLEAR, sizeof CLEAR);
+    else screen_off();
+}
+
+/* A display port drives one kind of screen; the bundle names the port and the
+ * device (identity, framebuffer, rotation), so the player keeps no device
+ * constants. Ports are compiled in: the player stays one static binary. */
+struct display_port {
+    const char *name;
+    void (*open)(const struct device *d, const char *port); /* find the screen by identity, or exit; port: explicit path, a regular file for tests */
+    void (*start)(int brightness);
+    void (*brightness)(int v);
+    void (*frame)(struct piece *pc, int cnt, size_t jlen, uint32_t sum); /* the JPEG is pc[1..cnt] (byte sum `sum`); pc[0] and pc[cnt+1] are the port's */
+    void (*keepalive)(void); /* at least once a second */
+    void (*off)(int keep_image);
+};
+
+static const struct display_port display_ports[N_DISPLAY_PORTS] = {
+    {"hongtai-cdc", hongtai_open, hongtai_start, hongtai_brightness, hongtai_frame, hongtai_keepalive, hongtai_off},
+};
 
 /* ----------------------------------- run ----------------------------------- */
 
@@ -1287,36 +1415,94 @@ static int write_once(struct bundle *b, const char *out) {
 
 
 /* The metric vectors check sizes the stats strips with: each of sample_worst's,
- * with every source at each candidate class in turn (a source with fewer classes
- * keeps its last). Without sources, sample_worst's alone. tests/inv (panel_props
- * size) compares the largest with an adversarial sweep. */
-#define MAX_WORST (N_WORST * SOURCE_CANDS)
+ * first with every source at each candidate class in turn (a metric with fewer
+ * classes keeps its last), then with the built-in metrics also at that class.
+ * tests/inv (panel_props size) compares the largest with an adversarial sweep. */
+#define MAX_WORST (2 * N_WORST * METRIC_CANDS)
 static int worst_vectors(const struct bundle *b, struct metrics *c) {
-    double cand[MAX_SOURCES][SOURCE_CANDS];
-    int ncand[MAX_SOURCES], classes = 1, n = 0;
-    for (int i = 0; i < b->nsrc; i++) if ((ncand[i] = source_candidates(b, i, cand[i])) > classes) classes = ncand[i];
-    for (int k = 0; k < N_WORST; k++)
-        for (int j = 0; j < classes; j++, n++) {
-            memset(&c[n], 0, sizeof c[n]);
-            sample_worst(&c[n], k);
-            for (int i = 0; i < b->nsrc; i++) c[n].v[M_COUNT + i] = cand[i][j < ncand[i] ? j : ncand[i] - 1];
-        }
+    static double cand[M_ALL][METRIC_CANDS];
+    int ncand[M_ALL] = {0}, classes = 1, n = 0;
+    for (int i = 0; i < M_COUNT + b->nsrc; i++) {
+        if (i == M_CLOCK || i == M_DATE) continue;
+        if ((ncand[i] = metric_candidates(b, i, cand[i])) > classes) classes = ncand[i];
+    }
+    for (int all = 0; all < 2; all++)
+        for (int k = 0; k < N_WORST; k++)
+            for (int j = 0; j < classes; j++, n++) {
+                memset(&c[n], 0, sizeof c[n]);
+                sample_worst(&c[n], k);
+                for (int i = all ? 0 : M_COUNT; i < M_COUNT + b->nsrc; i++)
+                    if (ncand[i]) c[n].v[i] = cand[i][j < ncand[i] ? j : ncand[i] - 1];
+            }
     return n;
+}
+
+static size_t stats_bytes(const struct bundle *b) {
+    size_t s = 0;
+    for (int i = 0; i < b->nreg; i++) if (b->reg[i].kind == R_STATS) s += b->reg[i].scan_len;
+    return s;
+}
+
+/* The time whose clock and date texts encode largest with metrics m (already
+ * rendered in b), by bytes, not ink: every minute of m's day, then every day of
+ * the year from there, then the same day in each of the next 100 years, each
+ * keeping the best so far. Only the bands those widgets touch are re-encoded.
+ * Sets m->now; returns the stats bytes there, or 0 on a render error. */
+static size_t sweep_time(struct bundle *b, struct metrics *m) {
+    int timed = 0;
+    for (int i = 0; i < b->nwid; i++) timed |= b->wid[i].type == W_TEXT && (b->wid[i].metric == M_CLOCK || b->wid[i].metric == M_DATE);
+    size_t best = stats_bytes(b);
+    if (!timed) return best;
+    struct tm tm; localtime_r(&m->now, &tm);
+    time_t t0 = m->now - (tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec), best_t = m->now;
+    for (int pass = 0; pass < 3; pass++) {
+        int n = pass == 0 ? 1440 : pass == 1 ? 366 : 100;
+        time_t base = pass == 0 ? t0 : best_t;
+        for (int k = 0; k < n; k++) {
+            m->now = base + (pass == 0 ? (time_t)k * 60 : pass == 1 ? (time_t)k * 86400 : (time_t)k * 31556952); /* 31556952 s: a mean Gregorian year */
+            detect_changes(b, m);
+            if (render_dirty(b, m)) return 0;
+            size_t s = stats_bytes(b);
+            if (s > best) { best = s; best_t = m->now; }
+        }
+    }
+    m->now = best_t;
+    detect_changes(b, m);
+    return render_dirty(b, m) ? 0 : best;
+}
+
+/* What check sizes the stats strips at: the largest over worst_vectors(), then
+ * the time swept (sweep_time) for the largest, then every vector again at that
+ * time. Build time only: run and reload never call it. Returns 0 on an error. */
+static size_t check_stats(struct bundle *b) {
+    static struct metrics c[MAX_WORST];
+    int nc = worst_vectors(b, c), top = 0;
+    size_t stats = 0;
+    for (int k = 0; k < nc; k++) {
+        struct metrics m = c[k];
+        if (prime(b, &m)) return 0;
+        size_t s = stats_bytes(b);
+        if (s > stats) { stats = s; top = k; }
+    }
+    struct metrics m = c[top];
+    if (prime(b, &m)) return 0;
+    size_t s = sweep_time(b, &m);
+    if (!s) return 0;
+    if (s > stats) stats = s;
+    for (int k = 0; k < nc; k++) {
+        struct metrics v = c[k];
+        v.now = m.now;
+        if (prime(b, &v)) return 0;
+        if ((s = stats_bytes(b)) > stats) stats = s;
+    }
+    return stats;
 }
 
 static int check(const char *dir) {
     static struct bundle b;
     if (load_bundle(dir, &b)) return 1;
-    size_t stats = 0; /* the largest stats strip over the worst-case candidates */
-    struct metrics c[MAX_WORST];
-    int nc = worst_vectors(&b, c);
-    for (int k = 0; k < nc; k++) {
-        struct metrics m = c[k];
-        if (prime(&b, &m)) return 1;
-        size_t s = 0;
-        for (int i = 0; i < b.nreg; i++) if (b.reg[i].kind == R_STATS) s += b.reg[i].scan_len;
-        if (s > stats) stats = s;
-    }
+    size_t stats = check_stats(&b); /* the largest stats strip over the worst-case candidates */
+    if (!stats) return 1;
     size_t worst = 0, fixed = b.hdr_len + 2 + stats;
     for (int i = 0; i < b.nreg; i++) {
         struct region *r = &b.reg[i];
@@ -1374,26 +1560,27 @@ static int run(int argc, char **argv) {
     if (prime(b, &m)) return 1;
     if (once) return write_once(b, once);
 
-    unsigned width = 0;
-    for (int i = 0; i < b->nreg; i++) width += b->reg[i].w;
-    open_panel(port, (int)width, LAND_H);
-    control(0x11, NULL, 0);
-    set_brightness(b->brightness);
+    const struct display_port *dp = &display_ports[b->dev.port];
+    dp->open(&b->dev, port);
+    dp->start(b->brightness);
 
     struct timespec next, last_ka, last_sample, now;
     clock_gettime(CLOCK_MONOTONIC, &next);
     last_ka = last_sample = next;
     unsigned long long frames = 0;
     struct piece pc[MAX_PIECES + 2];
-    unsigned char lenb[4], ck[2];
 
     while (!stopping) {
         if (reload) {
             reload = 0;
-            if (load_bundle(dir, spare) == 0 && (sample_sources(spare, &m), prime(spare, &m) == 0)) {
+            int loaded = load_bundle(dir, spare) == 0;
+            if (loaded && memcmp(&spare->dev, &b->dev, sizeof b->dev)) {
+                bundle_free(spare);
+                tf_say(2, "reload refused: the bundle is for another device (restart the player); keeping ", b->dir, "\n", NULL);
+            } else if (loaded && (sample_sources(spare, &m), prime(spare, &m) == 0)) {
                 struct bundle *old = b; b = spare; spare = old;
                 bundle_free(spare);
-                set_brightness(b->brightness);
+                dp->brightness(b->brightness);
                 tf_say(2, "reloaded ", b->dir, "\n", NULL);
             } else {
                 bundle_free(spare);
@@ -1403,19 +1590,13 @@ static int run(int argc, char **argv) {
         int cnt; uint32_t s;
         size_t jlen = assemble(b, pc + 1, &cnt, &s);
         if (!jlen || jlen > MAX_FRAME) { char d[24]; tf_say(2, "frame error (", tf_u64(d, jlen), " bytes)\n", NULL); return 1; }
-        uint32_t jl = (uint32_t)jlen;
-        memcpy(lenb, &jl, 4);
-        s += lenb[0] + lenb[1] + lenb[2] + lenb[3];
-        ck[0] = s & 0xFF; ck[1] = (s >> 8) & 0xFF;
-        pc[0] = (struct piece){lenb, 4, -1, 0};
-        pc[cnt + 1] = (struct piece){ck, 2, -1, 0};
-        emit(tty, pc, cnt + 2);
+        dp->frame(pc, cnt, jlen, s);
         frames++;
         advance(b);
 
         clock_gettime(CLOCK_MONOTONIC, &now);
         /* keepalive: send now if waiting one more frame could pass 1 s; gaps stay under 1 s + one iteration's overrun */
-        if (since(&last_ka, &now) + 1.0 / b->fps >= 1.0) { control(0x11, NULL, 0); drain_input(0); last_ka = now; }
+        if (since(&last_ka, &now) + 1.0 / b->fps >= 1.0) { dp->keepalive(); last_ka = now; }
         if (since(&last_sample, &now) >= 1.0) {
             last_sample = now;
             sample(&m);
@@ -1429,8 +1610,7 @@ static int run(int argc, char **argv) {
         if (now.tv_sec > next.tv_sec + 1) next = now;
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
     }
-    if (keep_on_exit) write_all(CLEAR, sizeof CLEAR);
-    else screen_off();
+    dp->off(keep_on_exit);
     char d[24];
     tf_say(2, "stopping after ", tf_u64(d, frames), " frames", keep_on_exit ? "" : "; screen off", "\n", NULL);
     return 0;

@@ -3,7 +3,7 @@
 #   tests/run.sh           check against tests/pin.sha256
 #   tests/run.sh --repin   record the current outputs as the pin
 # 1. players for linux/amd64; 2. the fixture themes (tests/fixtures/themes: full,
-# dim, aurora, sources), staged into build/test/fixtures with a test clip made by ffmpeg
+# dim, aurora, sources, strip90, strip270), staged into build/test/fixtures with a test clip made by ffmpeg
 # (no network, no real theme); 3. every invariant in Docker
 # (tests/invariants.sh: packet replay, panel stream, reloads and refusals, ...);
 # 4. byte-for-byte pin of the built bundles and of a frame written by the
@@ -14,11 +14,11 @@ cd "$here"
 step() { printf '== %s\n' "$*"; }
 step "players";  ./arctl bin >/dev/null
 step "profiles"; tests/fixtures/stage.sh >/dev/null
-for t in full dim aurora sources; do ./arctl build build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done
+for t in full dim aurora sources strip90 strip270; do ./arctl build build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done
 now=$(mktemp); log=$(mktemp); trap 'rm -f "$now" "$log"' EXIT
 step "invariants"; tests/invariants.sh > "$log" 2>&1 || { cat "$log"; exit 1; }; tail -1 "$log"
 step "pin"
-(cd build/test/profiles && find full dim aurora sources -type f ! -name manifest.json | sort | xargs shasum -a 256) > "$now"
+(cd build/test/profiles && find full dim aurora sources strip90 strip270 -type f ! -name manifest.json | sort | xargs shasum -a 256) > "$now"
 # The frame comes from the sources (glibc, the test image); the shipped static
 # player (musl) must produce the same bytes for the same fixed metrics.
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - panel tests/inv/panel_props.c build/test/profiles/full/panel out/bin/arc-panel |

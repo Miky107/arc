@@ -4,6 +4,8 @@
 
 SHARE_DIR holds profiles/{PROFILE_A,PROFILE_B} (default: the fixtures full and dim, which
 differ in brightness) and a `current` link. Prints one PASS/FAIL line per property.
+With PP set (tests/inv/panel_props.c built) and profiles/strip90 and strip270 present, the
+428x142 strip fixtures also run against a fake 428x142 screen, their frames decoded by libjpeg.
 """
 import os, pty, signal, struct, subprocess, sys, termios, threading, time, tty
 
@@ -28,6 +30,7 @@ class Panel:
         self.answer, self.answer_delay, self.on_info = answer, answer_delay, on_info
         self.size, self.on, self.answer_after_restart = size, on, answer_after_restart
         self.events = []  # (time, kind, detail)
+        self.jpegs, self.last_jpeg = [], b""  # the first few images and the latest, for decoding
         self.buf = b""
         self.done = False
         threading.Thread(target=self.reader, daemon=True).start()
@@ -90,6 +93,9 @@ class Panel:
                     break
                 ok = sum(b[:4 + n]) & 0xFFFF == (b[4 + n] | b[5 + n] << 8)
                 self.events.append((now, "img", (n, ok)))
+                self.last_jpeg = bytes(b[4:4 + n])
+                if len(self.jpegs) < 3:
+                    self.jpegs.append(self.last_jpeg)
                 b = b[6 + n:]
         self.buf = b
 
@@ -282,6 +288,61 @@ if len(sys.argv) > 3:
     prop("reload-sets-brightness", got == want and len(want) > 0 and level[A] != level[B],
          f"brightness after each applied reload {got[:8]}{'...' if len(got) > 8 else ''} matches the profiles loaded: {got == want}; "
          f"{A} {level[A]}, {B} {level[B]} (must differ: {level[A] != level[B]})")
+    use(A)
+
+# ---------------------------------------------------------------- another device: the 428x142 strip
+# The bundle names the device (USB id, reported size, framebuffer, rotation); the player has
+# no device constants. Proven here on a fake port only: the real strip is unchecked.
+PP = os.environ.get("PP")
+if PP and all(os.path.isdir(f"{SHARE}/profiles/{n}") for n in ("strip90", "strip270")):
+    def decoded(jpegs):
+        out = []
+        for j in jpegs:
+            path = f"{SHARE}/.frame.jpg"
+            open(path, "wb").write(j)
+            out.append(subprocess.run([PP, "decode", path], capture_output=True, text=True).stdout.strip())
+        return out
+
+    for n in ("strip90", "strip270"):
+        use(n)
+        p = Panel(size=(428, 142))
+        proc = start(p.path)
+        came = p.wait_for(lambda p: images(p) >= 3, 15)
+        alive = proc.poll() is None
+        rc = stop(proc)
+        p.finish()
+        sizes = decoded(p.jpegs)
+        bad = sum(1 for _, k_, d in p.events if k_ == "img" and not d[1])
+        prop(f"strip-plays-{n}", came and alive and rc == 0 and bad == 0 and sizes and all(x == "142 428 0" for x in sizes),
+             f"fake 428x142 screen: {images(p)} frames, {bad} bad checksums, decoded (width height warnings) {sizes}, exit {rc}")
+
+    use("strip90")
+    p = Panel()  # the 6.67-inch panel answers 2400x1080: not the strip the bundle names
+    proc = start(p.path)
+    try:
+        rc = proc.wait(20)
+    except subprocess.TimeoutExpired:
+        rc = "hung"; proc.kill()
+    p.finish()
+    prop("strip-wrong-size-screen-refused", rc == 1 and images(p) == 0,
+         f"strip bundle on a 2400x1080 screen: exit {rc}, frames {images(p)}")
+
+    p = Panel(size=(428, 142))
+    proc = start(p.path)
+    p.wait_for(lambda p: images(p) >= 3, 15)
+    use(A)  # a bundle for the 6.67-inch panel
+    proc.send_signal(signal.SIGHUP)
+    n_before = images(p)
+    time.sleep(1.5)
+    alive = proc.poll() is None
+    rc = stop(proc)
+    p.finish()
+    err = proc.stderr.read()
+    sizes = decoded([p.last_jpeg])
+    prop("reload-other-device-refused", alive and rc == 0 and "reload refused: the bundle is for another device" in err
+         and images(p) > n_before and sizes == ["142 428 0"],
+         f"SIGHUP onto {A} while playing strip90: refused {'reload refused: the bundle is for another device' in err}, "
+         f"frames kept flowing {images(p) > n_before}, the last decoded {sizes}, exit {rc}")
     use(A)
 
 sys.exit(1 if failures else 0)

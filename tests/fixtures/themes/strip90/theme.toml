@@ -1,0 +1,107 @@
+# Test fixture: a 428x142 HONGTAI strip (USB 33c3:7792), its 142x428 framebuffer
+# turned 90 degrees, so the device geometry comes from the bundle, not the player.
+# 428 rows are 26 MCU rows and a partial one of 12: here the stats region holds it.
+# Landmarks for the rotation invariant (tests/invariants.sh), placed off-centre so
+# a flip on either axis shows: a red static rect at stats (8..48, 8..38) and a
+# blue bar at stats (8.., 120..132), drawn by the player (disk 48.3% -> 28 px).
+# strip270/ extends this file with the other rotation.
+extends = "../full/theme.toml"
+
+[panel]
+size = [428, 142]
+quality = 85
+
+[panel.device]
+port = "hongtai-cdc"
+usb = "33c3:7792"
+reports = [428, 142]
+framebuffer = [142, 428]
+rotation = 90
+
+[panel.fonts]
+small = { file = "Fredoka.ttf", size = 26, weight = 500, tabular = true }
+tiny = { file = "DejaVuSans.ttf", size = 14 }
+
+[[panel.regions]]
+kind = "video"
+x = 0
+width = 160
+source = "clip.mkv"
+start = 0
+duration = 1
+filter = "scale=160:142:flags=lanczos,format=rgb24"
+intermediate_q = 4
+
+[[panel.regions]]
+kind = "stats"
+x = 160
+width = 268
+gradient = ["#101a30", "#301020"]
+
+[[panel.static]]
+region = 1
+kind = "rect"
+at = [8, 8]
+size = [40, 30]
+color = "#ff2020"
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "STRIP"
+font = "tiny"
+at = [60, 10]
+anchor = "la"
+color = "#80b0e8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "clock"
+format = "%H:%M"
+font = "small"
+at = [130, 40]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "cpu"
+center = [205, 71]
+radius = 44
+width = 8
+track = "#1a243c"
+colors = ["#80b0e8", "#ff5a78"]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "cpu"
+format = "%d%%"
+font = "small"
+at = [205, 71]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "temp"
+format = "%+.1f C"
+missing = "n/a"
+font = "tiny"
+at = [10, 100]
+anchor = "ls"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+metric = "disk"
+at = [8, 120]
+size = [60, 12]
+colors = ["#2020ff", "#2020ff"]
+
+[lights]
+kind = "off"

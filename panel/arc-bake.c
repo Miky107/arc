@@ -2,12 +2,16 @@
  * arc-bake: build-machine tool that turns decoded video frames into an
  * animation strips file (ARCS) for one arc-panel region.
  *
- *   arc-bake OUT --start-row N [--quality Q] FRAME.jpg...
+ *   arc-bake OUT --start-row N [--rotation 90|270] [--quality Q] FRAME.jpg...
  *
- * Each landscape frame (width x 1080, width a multiple of 16) is encoded as a
- * framebuffer strip with libjpeg (ISLOW, Q, 4:2:0, one restart interval per
- * MCU row), its restart markers renumbered for the region's position, and the
- * scans concatenated behind a table of offsets and one shared JPEG header.
+ * Each landscape frame (region width x screen height, both at most 2400) is
+ * encoded as a framebuffer strip with libjpeg (ISLOW, Q, 4:2:0, one restart
+ * interval per MCU row), turned as the screen shows it: 90 degrees (landscape
+ * x = framebuffer row, y = column H-1-y) or 270 (x = row W-1-x, y = column y).
+ * Its restart markers are renumbered for the region's position, and the scans
+ * concatenated behind a table of offsets and one shared JPEG header. A width
+ * that is not a multiple of 16 is only right for the region at the
+ * framebuffer's end (its last MCU row is partial); the builder checks that.
  * It shares the strip helpers with the player (the file is included); only
  * this tool links the JPEG decoder.
  */
@@ -66,7 +70,7 @@ static void d_term(j_compress_ptr c) {
 static struct jpeg_compress_struct lenc;
 static struct jpeg_error_mgr enc_err;
 static struct fixed_dest enc_dest;
-static unsigned char row[FB_W * 3];
+static unsigned char row[FB_MAX * 3];
 static int enc_quality = -1;
 
 static void encoder_setup(int quality) {
@@ -77,7 +81,7 @@ static void encoder_setup(int quality) {
         enc_dest.pub.empty_output_buffer = d_empty;
         enc_dest.pub.term_destination = d_term;
         lenc.dest = &enc_dest.pub;
-        lenc.image_width = FB_W;
+        lenc.image_width = 1080; /* set again by each encode */
         lenc.image_height = 16;
         lenc.input_components = 3;
         lenc.in_color_space = JCS_RGB;
@@ -92,16 +96,19 @@ static void encoder_setup(int quality) {
     }
 }
 
-/* Encode a landscape (lw x LAND_H) RGB image as a strip of lw framebuffer rows:
- * framebuffer (x', y') = landscape (y', LAND_H-1-x'). Returns bytes or 0 on overflow. */
-static size_t encode_strip(const unsigned char *land, int lw, unsigned char *out, size_t cap) {
+/* Encode a landscape (lw x lh) RGB image as a strip of lw framebuffer rows of
+ * lh pixels: framebuffer row y, column x = landscape (y, lh-1-x) at 90 degrees,
+ * (lw-1-y, x) at 270. Returns bytes or 0 on overflow. */
+static size_t encode_strip(const unsigned char *land, int lw, int lh, int rot270, unsigned char *out, size_t cap) {
     enc_dest.buf = out; enc_dest.cap = cap;
+    lenc.image_width = lh;
     lenc.image_height = lw;
     jpeg_start_compress(&lenc, TRUE);
     while (lenc.next_scanline < (unsigned)lw) {
         unsigned y = lenc.next_scanline;
-        for (unsigned x = 0; x < FB_W; x++) {
-            const unsigned char *p = land + ((size_t)(LAND_H - 1 - x) * lw + y) * 3;
+        for (unsigned x = 0; x < (unsigned)lh; x++) {
+            const unsigned char *p = rot270 ? land + ((size_t)x * lw + (lw - 1 - y)) * 3
+                                            : land + ((size_t)(lh - 1 - x) * lw + y) * 3;
             row[x * 3] = p[0]; row[x * 3 + 1] = p[1]; row[x * 3 + 2] = p[2];
         }
         JSAMPROW r = row;
@@ -113,12 +120,17 @@ static size_t encode_strip(const unsigned char *land, int lw, unsigned char *out
 
 #ifndef ARC_BAKE_NO_MAIN
 static int bake(int argc, char **argv) {
-    if (argc < 5 || strcmp(argv[2], "--start-row")) { fprintf(stderr, "usage: arc-bake OUT --start-row N [--quality Q] FRAME...\n"); return 2; }
+    if (argc < 5 || strcmp(argv[2], "--start-row")) { fprintf(stderr, "usage: arc-bake OUT --start-row N [--rotation 90|270] [--quality Q] FRAME...\n"); return 2; }
     const char *out = argv[1];
     unsigned start_row = (unsigned)atoi(argv[3]);
-    int quality = 85;
+    int quality = 85, rot270 = 0;
     int first = 4;
-    if (argc > 6 && !strcmp(argv[4], "--quality")) { quality = atoi(argv[5]); first = 6; }
+    if (argc > first + 2 && !strcmp(argv[first], "--rotation")) {
+        int rot = atoi(argv[first + 1]);
+        if (rot != 90 && rot != 270) { fprintf(stderr, "rotation must be 90 or 270\n"); return 2; }
+        rot270 = rot == 270; first += 2;
+    }
+    if (argc > first + 2 && !strcmp(argv[first], "--quality")) { quality = atoi(argv[first + 1]); first += 2; }
     int nframes = argc - first;
     char **paths = argv + first;
     encoder_setup(quality);
@@ -129,7 +141,7 @@ static int bake(int argc, char **argv) {
     jpeg_create_decompress(&dec);
 
     unsigned char *land = NULL, *jbuf = malloc(MAX_FRAME);
-    int lw = 0;
+    int lw = 0, lh = 0;
     uint32_t *offs = calloc(nframes + 1, 4);
     unsigned char hdr0[HDR_CAP];
     size_t hdr0_len = 0, max_scan = 0;
@@ -150,18 +162,18 @@ static int bake(int argc, char **argv) {
         dec.out_color_space = JCS_RGB;
         jpeg_start_decompress(&dec);
         if (!land) {
-            lw = dec.output_width;
-            if (dec.output_height != LAND_H || lw % 16) { fprintf(stderr, "%s: need width%%16==0, height %d\n", paths[k], LAND_H); return 1; }
-            land = malloc((size_t)lw * LAND_H * 3);
-            rows = lw / 16;
-        } else if ((int)dec.output_width != lw || dec.output_height != LAND_H) { fprintf(stderr, "%s: size differs\n", paths[k]); return 1; }
-        while (dec.output_scanline < LAND_H) {
+            lw = dec.output_width; lh = dec.output_height;
+            if (lw > FB_MAX || lh > FB_MAX) { fprintf(stderr, "%s: %dx%d is over %dx%d\n", paths[k], lw, lh, FB_MAX, FB_MAX); return 1; }
+            land = malloc((size_t)lw * lh * 3);
+            rows = (lw + 15) / 16;
+        } else if ((int)dec.output_width != lw || (int)dec.output_height != lh) { fprintf(stderr, "%s: size differs\n", paths[k]); return 1; }
+        while (dec.output_scanline < (unsigned)lh) {
             JSAMPROW r = land + (size_t)dec.output_scanline * lw * 3;
             jpeg_read_scanlines(&dec, &r, 1);
         }
         jpeg_finish_decompress(&dec);
         fclose(in);
-        size_t n = encode_strip(land, lw, jbuf, MAX_FRAME), hl, sl;
+        size_t n = encode_strip(land, lw, lh, rot270, jbuf, MAX_FRAME), hl, sl;
         if (!n || split_jpeg(jbuf, n, &hl, &sl) || hl > HDR_CAP) { fprintf(stderr, "bad strip %d\n", k); return 1; }
         if (!hdr0_len) { memcpy(hdr0, jbuf, hl); hdr0_len = hl; }
         else if (hl != hdr0_len || memcmp(hdr0, jbuf, hl)) { fprintf(stderr, "header differs at frame %d\n", k); return 1; }

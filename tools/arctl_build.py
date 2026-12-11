@@ -40,11 +40,12 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "out" / "bin"
 IMAGE = "arc-build:24.04"
-LAND_H = 1080
 MAX_FRAME = 260 * 1024
+FB_MAX = 2400  # largest framebuffer side the player encodes
 METRICS = ["cpu", "temp", "ram", "disk", "net_down", "net_up", "uptime_h", "clock", "date"]
 MAX_SOURCES = 8
-PANEL_VERSION = 4
+PANEL_VERSION = 5
+DISPLAY_PORTS = ["hongtai-cdc"]  # arc-panel's display_ports[], in order
 HALIGN = {"l": 0, "m": 1, "r": 2}
 VALIGN = {"a": 0, "m": 1, "s": 2}
 
@@ -109,12 +110,42 @@ def docker(cmd: str, inputs: dict[str, Path], outputs: list[str], dest: Path) ->
 
 # -------------------------------------------------------------------- panel
 
-def gradient(w: int, top, bottom) -> Image.Image:
-    col = Image.new("RGB", (1, LAND_H))
-    for y in range(LAND_H):
-        t = y / (LAND_H - 1)
+def gradient(w: int, h: int, top, bottom) -> Image.Image:
+    col = Image.new("RGB", (1, h))
+    for y in range(h):
+        t = y / (h - 1) if h > 1 else 0
         col.putpixel((0, y), tuple(int(a + (b - a) * t) for a, b in zip(top, bottom)))
-    return col.resize((w, LAND_H))
+    return col.resize((w, h))
+
+
+# The screen a theme is built for ([panel.device]); the defaults are arc's
+# HONGTAI 6.67" panel. The player finds the screen by its USB id and the size
+# it reports, and shows the landscape (framebuffer height x width) rotated.
+DEVICE_DEFAULTS = {"port": "hongtai-cdc", "usb": "33c3:7792", "reports": [2400, 1080],
+                   "framebuffer": [1080, 2400], "rotation": 90}
+
+
+def panel_device(panel: dict) -> dict:
+    d = {**DEVICE_DEFAULTS, **panel.get("device", {})}
+    unknown = set(d) - set(DEVICE_DEFAULTS)
+    if unknown:
+        raise ThemeError(f"[panel.device]: unknown keys {sorted(unknown)}")
+    if d["port"] not in DISPLAY_PORTS:
+        raise ThemeError(f"[panel.device] port {d['port']!r}: the player has {DISPLAY_PORTS}")
+    if not (isinstance(d["usb"], str) and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", d["usb"])):
+        raise ThemeError(f"[panel.device] usb {d['usb']!r}: want vendor:product, four lowercase hex digits each")
+    rw, rh = d["reports"]
+    if not all(isinstance(v, int) and 0 < v < 65536 for v in (rw, rh)):
+        raise ThemeError(f"[panel.device] reports {d['reports']}: two sizes 1..65535")
+    fw, fh = d["framebuffer"]
+    if not all(isinstance(v, int) and 0 < v <= FB_MAX for v in (fw, fh)):
+        raise ThemeError(f"[panel.device] framebuffer {d['framebuffer']}: width and height 1..{FB_MAX}")
+    if d["rotation"] not in (90, 270):
+        raise ThemeError(f"[panel.device] rotation {d['rotation']!r}: 90 or 270")
+    vid, pid = (int(x, 16) for x in d["usb"].split(":"))
+    d["record"] = struct.pack("<BBHHHHHHH", DISPLAY_PORTS.index(d["port"]), 0, d["rotation"], vid, pid, rw, rh, fw, fh)
+    d["landscape"] = (fh, fw)
+    return d
 
 
 def fonts_of(panel: dict, base: Path) -> dict[str, ImageFont.FreeTypeFont]:
@@ -368,14 +399,14 @@ def fetch(spec: dict, cache: Path) -> Path:
     return dest
 
 
-def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache: Path) -> Path:
+def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache: Path, dev: dict, fb_row: int) -> Path:
     spec = region["source"]
     src = fetch(spec, cache) if isinstance(spec, dict) else used(base / spec).resolve()
     if not src.exists():
         raise ThemeError(f"video {src} not found")
     w, x = region["width"], region["x"]
     key = json.dumps([src.name, src.stat().st_size, region["start"], region["duration"], region["filter"],
-                      region.get("intermediate_q", 4), fps, quality, x, w,
+                      region.get("intermediate_q", 4), fps, quality, x, w, dev["landscape"], dev["rotation"],
                       hashlib.sha256((BIN / "arc-bake").read_bytes()).hexdigest()]).encode()
     h = hashlib.sha256(key).hexdigest()[:16]
     out = cache / f"strips-{h}.bin"
@@ -388,10 +419,11 @@ def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache
                "-vf", f"fps={fps},{region['filter']}", "-q:v", str(region.get("intermediate_q", 4)), str(frames / "%05d.jpg")]
         subprocess.run(cmd, check=True)
         names = sorted(p.name for p in frames.iterdir())
+        lh = dev["landscape"][1]
         with Image.open(frames / names[0]) as im:
-            if im.size != (w, LAND_H):
-                raise ThemeError(f"region {idx}: filter gives {im.size}, need {(w, LAND_H)}")
-        info = docker(f"./arc-bake strips.bin --start-row {x // 16} --quality {quality} frames/*.jpg",
+            if im.size != (w, lh):
+                raise ThemeError(f"region {idx}: filter gives {im.size}, need {(w, lh)}")
+        info = docker(f"./arc-bake strips.bin --start-row {fb_row // 16} --rotation {dev['rotation']} --quality {quality} frames/*.jpg",
                       {"arc-bake": BIN / "arc-bake", "frames": frames}, ["strips.bin"], Path(tmp) / "o")
         shutil.move(Path(tmp) / "o" / "strips.bin", out)
         (cache / f"strips-{h}.json").write_text(info)
@@ -400,17 +432,24 @@ def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache
 
 def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     panel = theme["panel"]
-    lw, lh = panel.get("size", [2400, 1080])
-    if lh != LAND_H:
-        raise ThemeError("panel height must be 1080")
+    dev = panel_device(panel)
+    lw, lh = dev["landscape"]
+    if list(panel.get("size", [lw, lh])) != [lw, lh]:
+        raise ThemeError(f"panel size {panel['size']} is not the device's landscape {[lw, lh]} (framebuffer height x width)")
     fps, quality, brightness = panel.get("fps", 12), panel.get("quality", 85), panel.get("brightness", 70)
     F = fonts_of(panel, base)
     regions = panel["regions"]
     x = 0
+    fb_rows = []
     for i, r in enumerate(regions):
-        if r["x"] != x or r["width"] % 16 or r["width"] <= 0:
-            raise ThemeError(f"region {i}: regions must tile the width left to right on 16-px steps")
-        x += r["width"]
+        w = r["width"]
+        # at 270 degrees the framebuffer runs the landscape backwards
+        fb_row = lw - r["x"] - w if dev["rotation"] == 270 else r["x"]
+        if r["x"] != x or w <= 0 or fb_row % 16 or (w % 16 and fb_row + w != lw):
+            raise ThemeError(f"region {i}: regions must tile the width left to right, each starting on a 16-row "
+                             f"framebuffer boundary; only the one at the framebuffer's end may have a width off 16")
+        fb_rows.append(fb_row)
+        x += w
     if x != lw:
         raise ThemeError(f"regions cover {x}px of {lw}")
 
@@ -476,12 +515,12 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     region_recs = []
     for i, r in enumerate(regions):
         if r["kind"] == "video":
-            strips = bake_video(r, i, fps, quality, base, cache)
+            strips = bake_video(r, i, fps, quality, base, cache, dev, fb_rows[i])
             name = f"strips{i}.bin"
             shutil.copyfile(strips, dest / name)
             kind = 0
         elif r["kind"] == "stats":
-            img = gradient(r["width"], *(colour(c) for c in r["gradient"]))
+            img = gradient(r["width"], lh, *(colour(c) for c in r["gradient"]))
             d = ImageDraw.Draw(img)
             for s in panel.get("static", []):
                 if s["region"] != i:
@@ -510,8 +549,10 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                     X, Y = w["at"]; W, H = w["size"]
                     d.rectangle((X, Y, X + W - 1, Y + H - 1), fill=colour(w["track"]))
             name = f"bg{i}.rgb"
-            # framebuffer orientation (90 degrees cw), so the player reads one 16-row band per pread
-            (dest / name).write_bytes(img.transpose(Image.Transpose.ROTATE_270).tobytes())
+            # framebuffer orientation, so the player reads one 16-row band per pread: turned
+            # 90 degrees cw (landscape x = framebuffer row), or 90 ccw at rotation 270
+            turn = Image.Transpose.ROTATE_90 if dev["rotation"] == 270 else Image.Transpose.ROTATE_270
+            (dest / name).write_bytes(img.transpose(turn).tobytes())
             kind = 1
         else:
             raise ThemeError(f"region {i}: unknown kind {r['kind']!r}")
@@ -526,12 +567,14 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             raise ThemeError(f"ring {rad}/{wid}: span round trip differs")
         ring_blob += struct.pack("<H", rad) + spans
     (dest / "rings.bin").write_bytes(bytes(ring_blob))
-    head = b"ARCP" + struct.pack("<HHBBBBHH", PANEL_VERSION, fps, brightness, quality, len(regions), len(records), lw, lh)
+    head = (b"ARCP" + struct.pack("<HHBBBBHH", PANEL_VERSION, fps, brightness, quality, len(regions), len(records), lw, lh)
+            + dev["record"])
     tail = struct.pack("<B", len(sources)) + b"".join(rec for _, rec in sources)
     (dest / "panel.bin").write_bytes(head + b"".join(region_recs) + b"".join(records) + tail)
     return {"fps": fps, "brightness": brightness, "quality": quality, "regions": len(regions), "widgets": len(records),
             "fonts": {n: i for n, i in font_ids.items()}, "rings": rings,
-            "sources": [n for n, _ in sources]}
+            "sources": [n for n, _ in sources],
+            "device": {k: dev[k] for k in DEVICE_DEFAULTS}}
 
 
 def check_panel(dest: Path, preview: Path) -> dict:
