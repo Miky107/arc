@@ -179,6 +179,77 @@ def ring_map(radius: int, width: int) -> bytes:
     return best.tobytes()
 
 
+def alpha_rle(a: bytes, w: int, h: int) -> bytes:
+    """Run-length alpha, one row at a time (runs never cross a row):
+    0x00-0x3F: t+1 zeros, 0x40-0x7F: t-0x3F times 255, 0x80-0xFF: t-0x7F literal bytes follow."""
+    out = bytearray()
+    for y in range(h):
+        row = a[y * w:(y + 1) * w]
+        x = 0
+        while x < w:
+            v = row[x]
+            if v in (0, 255):
+                n = 1
+                while x + n < w and row[x + n] == v and n < 64:
+                    n += 1
+                out.append((0x00 if v == 0 else 0x40) + n - 1)
+                x += n
+            else:
+                n = 1
+                while x + n < w and row[x + n] not in (0, 255) and n < 128:
+                    n += 1
+                out.append(0x80 + n - 1)
+                out += row[x:x + n]
+                x += n
+    return bytes(out)
+
+
+def alpha_unrle(r: bytes, w: int, h: int) -> bytes:
+    out, i = bytearray(), 0
+    while i < len(r):
+        t = r[i]
+        i += 1
+        if t < 0x80:
+            out += bytes([0 if t < 0x40 else 255]) * ((t & 0x3F) + 1)
+        else:
+            out += r[i:i + t - 0x7F]
+            i += t - 0x7F
+    return bytes(out)
+
+
+def ring_unspans(r: bytes, side: int) -> bytes:
+    out, i = bytearray(b"\xff" * side * side), 0
+    for y in range(side):
+        ns, i = r[i], i + 1
+        for _ in range(ns):
+            x, n = struct.unpack_from("<HH", r, i)
+            out[y * side + x:y * side + x + n] = r[i + 4:i + 4 + n]
+            i += 4 + n
+    return bytes(out)
+
+
+def ring_spans(m: bytes, side: int) -> bytes:
+    """Per row: a span count, then each span of drawable pixels (threshold 1..100) as x, n, n thresholds."""
+    out = bytearray()
+    for y in range(side):
+        row = m[y * side:(y + 1) * side]
+        spans, x = [], 0
+        while x < side:
+            if row[x] == 255:
+                x += 1
+                continue
+            s = x
+            while x < side and row[x] != 255:
+                x += 1
+            spans.append((s, row[s:x]))
+        if len(spans) > 255:
+            raise ThemeError("ring row has too many spans")
+        out.append(len(spans))
+        for s, t in spans:
+            out += struct.pack("<HH", s, len(t)) + t
+    return bytes(out)
+
+
 def glyph_blob(used: dict[int, tuple[ImageFont.FreeTypeFont, str]]) -> bytes:
     out = bytearray(b"WGLY")
     out += struct.pack("<B", len(used))
@@ -195,8 +266,11 @@ def glyph_blob(used: dict[int, tuple[ImageFont.FreeTypeFont, str]]) -> bytes:
                 ImageDraw.Draw(mask).text((-x0, -y0), ch, font=font, fill=255, anchor="ls")
             if tab and ch.isdigit():  # centre the digit in the tabular cell
                 adv, x0 = tab, x0 + (tab - adv) // 2
-            out += struct.pack("<IhhhHH", ord(ch), adv, x0, y0, w, h)
-            out += mask.tobytes()[: w * h]
+            alpha = mask.tobytes()[: w * h]
+            rle = alpha_rle(alpha, w, h)
+            if alpha_unrle(rle, w, h) != alpha:
+                raise ThemeError(f"glyph {ch!r}: run-length round trip differs")
+            out += struct.pack("<IhhhHHI", ord(ch), adv, x0, y0, w, h, len(rle)) + rle
     return bytes(out)
 
 
@@ -379,9 +453,13 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     (dest / "glyphs.bin").write_bytes(glyph_blob(glyph_sets))
     ring_blob = bytearray(b"ARCR") + struct.pack("<B", len(rings))
     for rad, wid in rings:
-        ring_blob += struct.pack("<H", rad) + ring_map(rad, wid)
+        m = ring_map(rad, wid)
+        spans = ring_spans(m, 2 * rad + 1)
+        if ring_unspans(spans, 2 * rad + 1) != m:
+            raise ThemeError(f"ring {rad}/{wid}: span round trip differs")
+        ring_blob += struct.pack("<H", rad) + spans
     (dest / "rings.bin").write_bytes(bytes(ring_blob))
-    head = b"ARCP" + struct.pack("<HHBBBBHH", 2, fps, brightness, quality, len(regions), len(records), lw, lh)
+    head = b"ARCP" + struct.pack("<HHBBBBHH", 3, fps, brightness, quality, len(regions), len(records), lw, lh)
     (dest / "panel.bin").write_bytes(head + b"".join(region_recs) + b"".join(records))
     return {"fps": fps, "brightness": brightness, "quality": quality, "regions": len(regions), "widgets": len(records),
             "fonts": {n: i for n, i in font_ids.items()}, "rings": rings}

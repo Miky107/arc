@@ -103,9 +103,13 @@ enum { M_CPU, M_TEMP, M_RAM, M_DISK, M_NET_DOWN, M_NET_UP, M_UPTIME_H, M_CLOCK, 
 enum { A_LEFT, A_MID, A_RIGHT };
 enum { V_ASC, V_MID, V_BASE };
 
-struct glyph { uint32_t cp; int16_t adv, x0, y0; uint16_t w, h; const unsigned char *a; };
+/* Glyph alpha and ring thresholds stay in the compact forms the builder writes
+ * (run-length rows, per-row spans): checked whole at load, decoded per band. */
+#define GLYPH_W_MAX 1024
+#define BUNDLE_VERSION 3
+struct glyph { uint32_t cp; int16_t adv, x0, y0; uint16_t w, h; const unsigned char *rle; uint32_t rle_len; };
 struct font { int present; int16_t ascent, descent; int n; struct glyph *g; };
-struct ringmap { int r; const unsigned char *map; };
+struct ringmap { int r; const unsigned char *spans; };
 
 struct widget {
     uint8_t type, region, metric, ref, halign, valign;
@@ -169,6 +173,28 @@ static unsigned char *slurp_at(const char *dir, const char *name, size_t *len) {
 
 #define RD(dst, p, n) do { memcpy(&(dst), (p), (n)); (p) += (n); } while (0)
 
+/* One row of run-length alpha into row[0..w), or skipped when row is NULL.
+ * 0x00-0x3F: t+1 zeros; 0x40-0x7F: t-0x3F times 255; 0x80-0xFF: t-0x7F literals follow.
+ * NULL when the data ends early or a run crosses the end of the row. */
+static const unsigned char *rle_row(const unsigned char *q, const unsigned char *end, unsigned w, unsigned char *row) {
+    for (unsigned x = 0; x < w;) {
+        if (q >= end) return NULL;
+        unsigned t = *q++, n;
+        if (t < 0x80) {
+            n = (t & 0x3F) + 1;
+            if (n > w - x) return NULL;
+            if (row) memset(row + x, t < 0x40 ? 0 : 255, n);
+        } else {
+            n = t - 0x7F;
+            if (n > w - x || n > (size_t)(end - q)) return NULL;
+            if (row) memcpy(row + x, q, n);
+            q += n;
+        }
+        x += n;
+    }
+    return q;
+}
+
 static int load_glyphs(struct bundle *b) {
     size_t n;
     if (!(b->glyph_blob = slurp_at(b->dir, "glyphs.bin", &n))) return -1;
@@ -186,10 +212,16 @@ static int load_glyphs(struct bundle *b) {
         f->g = calloc(cnt ? cnt : 1, sizeof *f->g);
         for (int k = 0; k < cnt; k++) {
             struct glyph *g = &f->g[k];
-            if (q + 14 > end) return fail("truncated", "glyphs.bin");
-            RD(g->cp, q, 4); RD(g->adv, q, 2); RD(g->x0, q, 2); RD(g->y0, q, 2); RD(g->w, q, 2); RD(g->h, q, 2);
-            g->a = q; q += (size_t)g->w * g->h;
-            if (q > end) return fail("truncated", "glyphs.bin");
+            if (q + 18 > end) return fail("truncated", "glyphs.bin");
+            uint32_t len;
+            RD(g->cp, q, 4); RD(g->adv, q, 2); RD(g->x0, q, 2); RD(g->y0, q, 2); RD(g->w, q, 2); RD(g->h, q, 2); RD(len, q, 4);
+            if (g->w > GLYPH_W_MAX) return fail("glyph too wide", "glyphs.bin");
+            if (len > (size_t)(end - q)) return fail("truncated", "glyphs.bin");
+            const unsigned char *r = g->rle = q, *gend = q + len;
+            g->rle_len = len;
+            for (int y = 0; y < g->h && r; y++) r = rle_row(r, gend, g->w, NULL);
+            if (r != gend) return fail("bad glyph runs", "glyphs.bin");
+            q = gend;
         }
     }
     return 0;
@@ -206,9 +238,19 @@ static int load_rings(struct bundle *b) {
         if (q + 2 > end) return fail("truncated", "rings.bin");
         uint16_t r; RD(r, q, 2);
         size_t side = 2 * (size_t)r + 1;
-        b->rings[i].r = r; b->rings[i].map = q;
-        q += side * side;
-        if (q > end) return fail("truncated", "rings.bin");
+        b->rings[i].r = r; b->rings[i].spans = q;
+        for (size_t y = 0; y < side; y++) { /* spans in order, inside the row */
+            if (q >= end) return fail("truncated", "rings.bin");
+            size_t ns = *q++, next = 0;
+            for (size_t k = 0; k < ns; k++) {
+                uint16_t sx, sn;
+                if (end - q < 4) return fail("truncated", "rings.bin");
+                RD(sx, q, 2); RD(sn, q, 2);
+                if (!sn || sx < next || sx + (size_t)sn > side) return fail("bad ring span", "rings.bin");
+                if (sn > (size_t)(end - q)) return fail("truncated", "rings.bin");
+                q += sn; next = sx + (size_t)sn;
+            }
+        }
     }
     return 0;
 }
@@ -299,7 +341,11 @@ static int load_bundle(const char *path, struct bundle *b) {
     if (n < 16 || memcmp(q, "ARCP", 4)) { fail("bad", "panel.bin"); goto out; }
     q += 4;
     uint16_t ver, lw, lh; RD(ver, q, 2);
-    if (ver != 2) { fail("unsupported version", NULL); goto out; }
+    if (ver != BUNDLE_VERSION) {
+        char v[64];
+        snprintf(v, sizeof v, "%u (this player reads %u; rebuild the theme)", ver, BUNDLE_VERSION);
+        fail("panel.bin has version", v); goto out;
+    }
     RD(b->fps, q, 2); RD(b->brightness, q, 1); RD(b->quality, q, 1);
     uint8_t nr, nw; RD(nr, q, 1); RD(nw, q, 1); RD(lw, q, 2); RD(lh, q, 2);
     if (lh != LAND_H || lw > LAND_W_MAX || nr < 1 || nr > MAX_REGIONS || nw > MAX_WIDGETS || !b->fps || b->fps > 60) { fail("bad geometry", NULL); goto out; }
@@ -343,7 +389,7 @@ static int load_bundle(const char *path, struct bundle *b) {
             else if ((w->conv = conv_of(w->fmt)) < 0) { fail("widget format needs one %d or %f", w->fmt); goto out; }
             if (!covered(&b->fonts[w->ref], w->missing)) { fail("missing text not covered", w->missing); goto out; }
         } else if (w->type == W_RING) {
-            if (w->ref >= MAX_RINGS || !b->rings[w->ref].map) { fail("widget ring missing", NULL); goto out; }
+            if (w->ref >= MAX_RINGS || !b->rings[w->ref].spans) { fail("widget ring missing", NULL); goto out; }
             int r = b->rings[w->ref].r, rw = b->reg[w->region].w;
             if (w->x - r < 0 || w->x + r >= rw || w->y - r < 0 || w->y + r >= LAND_H) { fail("ring outside region", NULL); goto out; }
         } else if (w->type == W_BAR) {
@@ -554,10 +600,12 @@ static void draw_text(struct bundle *b, int cw, int y0, const struct widget *w, 
         int gx0 = p->pen[k] + g->x0;
         int lo = gx0 > xa ? gx0 : xa, hi = gx0 + g->w < xb ? gx0 + g->w : xb;
         if (lo >= hi) continue;
+        unsigned char a[GLYPH_W_MAX];
+        const unsigned char *q = g->rle, *qend = q + g->rle_len;
         for (int gy = 0; gy < g->h; gy++) {
-            int py = p->base + g->y0 + gy;
-            if (py < 0 || py >= LAND_H) continue;
-            const unsigned char *a = g->a + (size_t)gy * g->w;
+            int py = p->base + g->y0 + gy, in = py >= 0 && py < LAND_H;
+            q = rle_row(q, qend, g->w, in ? a : NULL); /* checked at load: never NULL */
+            if (!in) continue;
             for (int px = lo; px < hi; px++) {
                 unsigned v = a[px - gx0];
                 if (!v) continue;
@@ -572,11 +620,18 @@ static void draw_ring(struct bundle *b, int y0, const struct widget *w, const st
     const struct ringmap *rm = &b->rings[w->ref];
     int side = 2 * rm->r + 1, x0 = w->x - rm->r;
     int lo = y0 > x0 ? y0 : x0, hi = y0 + BAND < x0 + side ? y0 + BAND : x0 + side;
+    if (lo >= hi) return;
+    const unsigned char *q = rm->spans;
     for (int y = 0; y < side; y++) {
-        int py = w->y - rm->r + y;
-        const unsigned char *mp = rm->map + (size_t)y * side;
-        for (int px = lo; px < hi; px++)
-            if (mp[px - x0] <= p->pct) { unsigned char *d = at(y0, px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
+        int py = w->y - rm->r + y, ns = *q++;
+        for (int k = 0; k < ns; k++) {
+            uint16_t sx, sn;
+            RD(sx, q, 2); RD(sn, q, 2);
+            int s0 = x0 + sx, a = lo > s0 ? lo : s0, z = hi < s0 + sn ? hi : s0 + sn;
+            for (int px = a; px < z; px++)
+                if (q[px - s0] <= p->pct) { unsigned char *d = at(y0, px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
+            q += sn;
+        }
     }
 }
 

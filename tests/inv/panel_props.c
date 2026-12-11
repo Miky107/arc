@@ -408,7 +408,12 @@ static struct box text_box(const struct bundle *b, const struct widget *w, const
             if (gx0 + g->w > bx.x1) bx.x1 = gx0 + g->w;
             if (gy0 < bx.y0) bx.y0 = gy0;
             if (gy0 + g->h > bx.y1) bx.y1 = gy0 + g->h;
-            for (size_t i = 0; i < (size_t)g->w * g->h; i++) bx.ink += g->a[i];
+            unsigned char a[GLYPH_W_MAX];
+            const unsigned char *q = g->rle;
+            for (int y = 0; y < g->h; y++) {
+                q = rle_row(q, g->rle + g->rle_len, g->w, a);
+                for (int x = 0; x < g->w; x++) bx.ink += a[x];
+            }
         }
         pen += g->adv;
     }
@@ -583,10 +588,19 @@ static int cmd_size(const char *dir) {
                 int rr = w->type == W_RING ? b.rings[w->ref].r : 0;
                 int X0 = w->type == W_RING ? w->x - rr : w->x, Y0 = w->type == W_RING ? w->y - rr : w->y;
                 int W = w->type == W_RING ? 2 * rr + 1 : w->w, H = w->type == W_RING ? 2 * rr + 1 : w->h;
-                for (int y = 0; y < H; y++)
-                    for (int x = 0; x < W; x++)
-                        if (w->type == W_BAR || b.rings[w->ref].map[(size_t)y * W + x] <= 100)
-                            memcpy(canvas + ((size_t)(Y0 + y) * cw + X0 + x) * 3, col, 3);
+                const unsigned char *q = w->type == W_RING ? b.rings[w->ref].spans : NULL;
+                for (int y = 0; y < H; y++) {
+                    if (w->type == W_BAR) {
+                        for (int x = 0; x < W; x++) memcpy(canvas + ((size_t)(Y0 + y) * cw + X0 + x) * 3, col, 3);
+                        continue;
+                    }
+                    for (int k = 0, ns = *q++; k < ns; k++) {
+                        uint16_t sx, sn; memcpy(&sx, q, 2); memcpy(&sn, q + 2, 2); q += 4;
+                        for (int x = sx; x < sx + sn; x++)
+                            if (q[x - sx] <= 100) memcpy(canvas + ((size_t)(Y0 + y) * cw + X0 + x) * 3, col, 3);
+                        q += sn;
+                    }
+                }
                 continue;
             }
             /* box = union over the candidates */
