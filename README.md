@@ -4,7 +4,8 @@ Drives the cooler LCD (HONGTAI 6.67", 2400x1080) and the ARGB fans (ASUS Aura
 USB, Direct mode) of a headless Linux server, with two small static C players
 and a theme builder that runs on another machine.
 
-- `panel/arc-panel.c`: plays a bundle on the LCD. Animation strips are
+- `panel/arc-panel.c`: plays a bundle on the LCD (and, as a second instance,
+  the profile's strip design on the 428x142 strip). Animation strips are
   pre-encoded and sent by sendfile; the stats strip's bands are re-encoded only
   when a value they show changes (or a history graph scrolls). A static musl
   binary, about 0.4 MB RSS (docs/players-small.md).
@@ -57,7 +58,7 @@ region, static, widget and layer kind, a graph with two series among them
 (`dim` and `aurora` show `extends`, lights off and the aurora preset; `sources`
 declares metric sources and graphs one; `strip90` and `strip270` are a 428x142
 screen at both rotations, `left` the same with the stats region first and its
-split a var).
+split a var; `duo` is `full` plus a design for a second screen, `[strip]`).
 
 ```toml
 [vars]                 # name = number or "${expression}", used elsewhere as "${...}"
@@ -71,6 +72,7 @@ split a var).
 [[panel.static]]       # baked into a stats region: text, line, rect, image
 [[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar, graph;
                        # metric: cpu temp ram disk net_down net_up uptime_h clock date, or a source
+[strip]                # optional: a second screen, the same keys as [panel] (strip.device required)
 [lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
 [[lights.layers]]      # docs/lights.md
 ```
@@ -99,6 +101,48 @@ starts on a 16-row framebuffer boundary (at 270 the framebuffer runs from the
 right); only the region at the framebuffer's end may have a width that is not a
 multiple of 16. A strip like the 428x142 one is
 `reports = [428, 142]`, `framebuffer = [142, 428]`, `size = [428, 142]`.
+
+### A second screen: `[strip]`
+
+A theme may design a second screen, such as arc's 428x142 strip, in a
+`[strip]` table with exactly the keys of `[panel]` (`fps`, `brightness`,
+`quality`, `size`, `font_dir`, `fonts`, `regions`, `static`, `widgets`,
+`sources`) and its own `[strip.device]`. The builder hands the table to the
+same panel builder, unchanged, and writes an ordinary panel bundle to
+`<profile>/strip` (its preview is `.previews/<name>.strip.jpg`); `arc-panel
+check` sizes its worst frame like the panel's. A theme without `[strip]`
+builds exactly as before: no `strip/`, the same bytes. Chosen over a list of
+screens or a `[panel.strip]` sub-table because it needs no new code path in
+the builder or the player: a strip bundle is a panel bundle for another
+device. Rules: `[strip.device]` is required (the default device is the 6.67"
+panel), and it must not report the panel's size on the panel's USB id, since
+each player finds its screen by that size. A child theme inherits its parent's
+strip; `strip = false` drops it. A clock at a low frame rate is enough:
+
+```toml
+[strip]
+fps = 2
+size = [428, 142]
+font_dir = "fonts"
+fonts = { clock = { file = "Fredoka.ttf", size = 72, weight = 500, tabular = true } }
+regions = [{ kind = "stats", x = 0, width = 428, gradient = ["#0a1020", "#1a0c18"] }]
+widgets = [{ region = 0, kind = "text", metric = "clock", format = "%H:%M", font = "clock",
+             at = [214, 71], anchor = "mm", color = "#d6e4f8" }]
+
+[strip.device]
+port = "hongtai-cdc"
+usb = "33c3:7792"
+reports = [428, 142]
+framebuffer = [142, 428]
+rotation = 90
+```
+
+On arc, `arc-strip.service` (a user unit, a second `arc-panel` with `--bundle
+~/.local/share/arc/current/strip --optional --keep-others`) plays it: it finds
+the screen by the size the bundle names, reloads on `arctl use` like the
+panel, and when a profile has no strip design it drives nothing and leaves the
+strip alone. Enable it once: `systemctl --user enable --now arc-strip.service`
+(`make deploy` says so while it is not).
 
 A metric source reads a number from a file once a second: after the first
 `key` (or from the start), skip `field` numbers, then `value * scale + offset`,
@@ -163,8 +207,12 @@ A theme may instead ship `effect.py`, which runs on the build machine only with
 
 The players run as user services; a short system step keeps the HONGTAI
 screens from showing their factory animation (docs/screens-off.md). When
-`arc-panel` starts it turns off every other screen of its USB id that no player
-drives (`--keep-others` in the unit leaves them). A system unit turns every
+`arc-panel` starts it sends 0x14 to every other screen of its USB id that no
+player drives, drawing nothing (`--keep-others` in the unit leaves them). The
+off step draws black frames only on a screen that reports a `--frames` size
+(the units name the 6.67" panel's, 2400x1080, the one screen they are proven to
+turn off); the strip ignores 0x14 when idle and is never drawn black as a fake
+off. A system unit turns every
 screen off at poweroff, reboot and halt, and a udev rule turns each screen off
 as soon as it appears (boot, hard reset), unless a player drives it. Both need
 root once: `make deploy` prints the command when they are missing or changed,

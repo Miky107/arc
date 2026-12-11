@@ -103,11 +103,29 @@ calls=$(tr '\n' ';' < "$HOME/systemctl.log")
 grep -q 'ENV{SYSTEMD_WANTS}+="arc-screen-off@%k.service"' "$R/etc/udev/rules.d/71-arc-screens.rules" \
   && grep -q '^ATTRS{idVendor}=="33c3", ATTRS{idProduct}=="7792", ENV{ID_MM_DEVICE_IGNORE}="1"$' "$R/etc/udev/rules.d/71-arc-screens.rules"; rule=$?
 [ -z "$refused" ] && [ "$before" = 1 ] && [ $irc = 0 ] && [ $after = 0 ] && [ "$left" = 0 ] && [ $vrc = 0 ] && [ $rule = 0 ] \
-  && [ "$stop_cmd" = "$O/.local/bin/arc-panel off --usb 33c3:7792" ] && [ "$order" = "user@$ouid.service" ] && [ "$users" = "User=arcowner " ] \
+  && [ "$stop_cmd" = "$O/.local/bin/arc-panel off --usb 33c3:7792 --frames 2400x1080" ] \
+  && grep -q "^ExecStart=$O/.local/bin/arc-panel off --screen /dev/%I --frames 2400x1080\$" "$U/arc-screen-off@.service" && [ "$order" = "user@$ouid.service" ] && [ "$users" = "User=arcowner " ] \
   && echo "$calls" | grep -q 'daemon-reload;enable arc-screens-off.service;start arc-screens-off.service' && grep -q 'control --reload' "$T/udevadm.log"
 prop system-install $? "refused:${refused:- none} (want none accepted); check before/after install $before/$after (want 1/0); install exit $irc; \
 placeholders left in $left files; ExecStop '$stop_cmd'; Before=$order (stops after the owner's user manager, uid $ouid); $users; \
 udev rule wants arc-screen-off@%k and tells ModemManager to ignore the screens: $([ $rule = 0 ] && echo yes || echo no); systemd-analyze verify exit $vrc $(tr '\n' ' ' < "$T/verify.out"); systemctl: $calls"
+
+# ------------------------------------------------ the strip player: signalled by use, shown by status
+cat > "$T/bin/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$HOME/systemctl.log"
+exit 0
+EOF
+: > "$HOME/systemctl.log"
+"$ARCTL" use "$A" >/dev/null
+hups=$(grep -o 'kill -s HUP arc-[a-z]*' "$HOME/systemctl.log" | tr '\n' ' ')
+st1=$("$ARCTL" status 2>&1 | grep '^arc-strip')
+mkdir -p "$ARC_HOME/profiles/$A/strip"; : > "$ARC_HOME/profiles/$A/strip/panel.bin"
+st2=$("$ARCTL" status 2>&1 | grep '^arc-strip')
+rm -r "$ARC_HOME/profiles/$A/strip"
+[ "$hups" = "kill -s HUP arc-panel kill -s HUP arc-strip kill -s HUP arc-lights " ] \
+  && echo "$st1" | grep -q 'no strip design in this profile' && [ -n "$st2" ] && ! echo "$st2" | grep -q 'no strip design'
+prop arctl-strip-player $? "use signals '$hups' (want arc-panel, arc-strip, arc-lights); status without a strip design '$st1', with one '$st2'"
 
 # ------------------------------------------------ restart-changed: deploy restarts a player only when its binary changed
 # The stub's MainPID comes from $HOME/pid.<unit> (0: not running). A deploy replaces a binary as
@@ -119,7 +137,8 @@ case "$*" in *"show -p MainPID --value "*) cat "$HOME/pid.${*##* }" 2>/dev/null 
 exit 0
 EOF
 export ARC_BIN=$T/players; mkdir -p "$ARC_BIN"
-for u in arc-panel arc-lights; do cp "$(command -v sleep)" "$ARC_BIN/$u"; echo 4242 > "$HOME/pid.$u"; done
+for u in arc-panel arc-lights; do cp "$(command -v sleep)" "$ARC_BIN/$u"; done
+for u in arc-panel arc-strip arc-lights; do echo 4242 > "$HOME/pid.$u"; done  # arc-strip runs the arc-panel binary
 replace() { printf '%s\n' "$1" > "$ARC_BIN/.$2.tmp" && mv -f "$ARC_BIN/.$2.tmp" "$ARC_BIN/$2"; }  # new content, renamed over
 restarts() { grep -o 'restart arc-[a-z]*' "$HOME/systemctl.log" | tr '\n' ' '; }
 rc_run() { : > "$HOME/systemctl.log"; "$ARCTL" restart-changed > "$T/rc$1.out" 2>&1; echo "$? $(restarts)"; }
@@ -128,10 +147,10 @@ r1=$(rc_run 1)                                   # same binaries
 replace "panel v2" arc-panel; r2=$(rc_run 2)
 echo 0 > "$HOME/pid.arc-lights"; replace "lights v2" arc-lights; r3=$(rc_run 3)
 echo 4242 > "$HOME/pid.arc-lights"; r4=$(rc_run 4)  # started since with the new binary: nothing to do
-[ "$r0" = "0 restart arc-panel restart arc-lights " ] && [ "$r1" = "0 " ] && [ "$r2" = "0 restart arc-panel " ] && [ "$r3" = "0 " ] && [ "$r4" = "0 " ] \
+[ "$r0" = "0 restart arc-panel restart arc-strip restart arc-lights " ] && [ "$r1" = "0 " ] && [ "$r2" = "0 restart arc-panel restart arc-strip " ] && [ "$r3" = "0 " ] && [ "$r4" = "0 " ] \
   && grep -q 'arc-lights: binary unchanged' "$T/rc2.out" && grep -q 'arc-lights: binary changed; not running' "$T/rc3.out"
-prop deploy-restarts-changed $? "exit and restarts: first run (nothing recorded) '$r0' (want both); same binaries '$r1' (want none); \
-arc-panel replaced '$r2' (want arc-panel only: $(tr '\n' ' ' < "$T/rc2.out")); arc-lights replaced while stopped '$r3' (want none), then running '$r4' (want none)"
+prop deploy-restarts-changed $? "exit and restarts: first run (nothing recorded) '$r0' (want all three); same binaries '$r1' (want none); \
+arc-panel replaced '$r2' (want arc-panel and arc-strip, which runs it: $(tr '\n' ' ' < "$T/rc2.out")); arc-lights replaced while stopped '$r3' (want none), then running '$r4' (want none)"
 unset ARC_BIN
 
 rm -rf "$T"

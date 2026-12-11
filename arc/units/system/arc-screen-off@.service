@@ -6,7 +6,9 @@
 # No default dependencies: it starts as soon as the port and the owner's home are
 # there, early in boot, not after basic.target. A player restarting its own screen
 # (0x01, it re-enumerates) holds ~/.local/share/arc/screens.lock until it has the
-# new port, so this waits and then leaves that screen alone.
+# new port, so this waits and then leaves that screen alone. --frames: black
+# frames only on a screen that reports 2400x1080 (the 6.67" panel just after it
+# enumerates goes off only after them); never on the strip.
 [Unit]
 Description=arc: HONGTAI screen %I off unless a player drives it
 DefaultDependencies=no
@@ -19,5 +21,5 @@ Before=shutdown.target
 [Service]
 Type=oneshot
 User=@USER@
-ExecStart=@HOME@/.local/bin/arc-panel off --screen /dev/%I
+ExecStart=@HOME@/.local/bin/arc-panel off --screen /dev/%I --frames 2400x1080
 TimeoutStartSec=90

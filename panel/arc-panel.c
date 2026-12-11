@@ -15,10 +15,10 @@
  * frame; animation strips go from their file to the panel by sendfile. Stats strips are
  * encoded by jpegenc.h, which gives libjpeg-turbo's bytes for this setting.
  *
- *   arc-panel run   [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..] [--graphs SEED]]
- *                   [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE]
+ *   arc-panel run   [--bundle DIR] [--port P]... [--once OUT.jpg [--metrics V,..] [--graphs SEED]]
+ *                   [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE] [--optional]
  *   arc-panel check  DIR            worst-case frame size against the 260 KB budget
- *   arc-panel off   [--usb VID:PID]... [--screen P]... [--lock FILE]
+ *   arc-panel off   [--usb VID:PID]... [--screen P]... [--lock FILE] [--frames WxH]...
  *                                   screens off, except those a player drives
  *   arc-panel info  [--usb VID:PID]... [--screen P]...
  *                                   what each screen is and answers (read only: device info)
@@ -35,6 +35,12 @@
  *
  * SIGHUP reloads the bundle from the same path (normally ~/.local/share/arc/current/panel);
  * an invalid bundle is refused and the old one keeps playing.
+ *
+ * --optional (a second screen, such as the strip: --bundle .../current/strip):
+ * without a bundle the player drives nothing and sleeps until a SIGHUP brings
+ * one; a SIGHUP onto a profile without one gives the screen back (its stop)
+ * and waits again. --port may be given several times: the ports to search
+ * instead of every port of the USB id.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -1701,23 +1707,25 @@ static void restart_open_screen(void) {
 
 /* Find and open the screen the bundle names: its USB id and the size it
  * reports (device info), turning it on if it is off. Sets driven to its port.
- * port: an explicit device or a regular file (tests); NULL to search. */
+ * cand: explicit ports to try instead of every port of the USB id (one regular
+ * file: a test port); ncand 0 to search. A port another process holds is skipped. */
+#define MAX_SCREENS 16
 static char driven[PATH_MAX];
-static void hongtai_open(const struct device *d, const char *port) {
+static void hongtai_open(const struct device *d, char cand[][32], int ncand) {
     int w = d->rep_w, h = d->rep_h;
     struct stat st;
-    if (port && stat(port, &st) == 0 && S_ISREG(st.st_mode)) {
+    if (ncand == 1 && stat(cand[0], &st) == 0 && S_ISREG(st.st_mode)) {
         fake_port = 1;
-        tty = open(port, O_WRONLY | O_TRUNC | O_CLOEXEC);
-        if (tty < 0) die(port);
-        join(driven, sizeof driven, port, NULL);
-        tf_say(2, "test port ", port, "\n", NULL);
+        tty = open(cand[0], O_WRONLY | O_TRUNC | O_CLOEXEC);
+        if (tty < 0) die(cand[0]);
+        join(driven, sizeof driven, cand[0], NULL);
+        tf_say(2, "test port ", cand[0], "\n", NULL);
         return;
     }
     for (int attempt = 0; attempt < 2 && !stopping; attempt++) {
-        char ports[8][32];
-        int n = port ? 1 : usb_ports(d, ports, 8), restarted = 0;
-        if (port) join(ports[0], sizeof ports[0], port, NULL);
+        char ports[MAX_SCREENS][32];
+        int n = ncand ? ncand : usb_ports(d, ports, MAX_SCREENS), restarted = 0;
+        if (ncand) memcpy(ports, cand, sizeof ports[0] * (size_t)ncand);
         for (int i = 0; i < n; i++) {
             struct panel_info in = query(ports[i]);
             if (tty < 0) { if (claim_err[0]) tf_say(2, ports[i], ": ", claim_err, "\n", NULL); continue; }
@@ -1803,15 +1811,26 @@ static size_t black_frame(unsigned char *out, size_t cap, unsigned w, unsigned h
     return k;
 }
 
-/* Turn off the screen on port unless a player holds it. 0x14 is proven at the
- * end of a live stream (the player's stop: frames, abort, 0x14); an idle screen
- * may ignore it alone (the 428x142 strip on arc, fw 3.4, still answered
- * display on). So the off step goes up to that path, asking device info after
- * each step and stopping at the first that answers display off (or nothing):
- * 0x14 alone; live mode (0x11), then 0x14; live mode and black frames of the
- * size the screen reports, then 0x14; the same with width and height swapped.
- * None of these writes a setting. A screen that has just enumerated (udev
- * starts this as soon as its port appears) gets the same four steps.
+/* Sizes (as device info reports them) of the screens that may get live mode and
+ * black frames before 0x14: `off --frames WxH`, for a screen proven to go off
+ * only after them (arc's 6.67" panel just after it enumerates: 2400x1080).
+ * Empty for the idle step at start. */
+#define MAX_FRAME_SIZES 4
+static int frame_sizes[MAX_FRAME_SIZES][2], nframe_sizes;
+static int frames_for(int w, int h) {
+    for (int i = 0; i < nframe_sizes; i++) if (frame_sizes[i][0] == w && frame_sizes[i][1] == h) return 1;
+    return 0;
+}
+
+/* Turn off the screen on port unless a player holds it: the clear sequence,
+ * then 0x14 alone (abort, pause, 0x14 [0,0]), then device info. 0x14 is
+ * proven at the end of a live stream (the player's stop: frames, abort, 0x14);
+ * a screen that has just enumerated may ignore it alone. Only a screen that
+ * reports a --frames size then gets live mode (0x11), three black frames of the
+ * size it reports, 0x14 and device info again: on any other screen nothing is
+ * drawn, so a screen that ignores 0x14 (the 428x142 strip on arc, fw 3.4,
+ * after every step tried) is never left showing black as a fake off. None of
+ * these writes a setting.
  * 0: off; 1: driven by another process, left alone; -1: cannot open, a write
  * failed, or it still answers display on (or an answer without the display state).
  * off_why says which, with the errno or the last answer as it came.
@@ -1822,44 +1841,44 @@ static int hongtai_off_port(const char *port) {
     if (fd == PORT_BUSY) { join(off_why, sizeof off_why, "driven by a player; left alone", NULL); return 1; }
     if (fd < 0) { join(off_why, sizeof off_why, "not turned off: cannot open it (", claim_err, ")", NULL); return -1; }
     tty = fd; fake_port = !isatty(fd); soft_io = 1; io_failed = 0;
-    static const char *steps[] = {"0x14 alone", "live mode, then 0x14", "live mode and black frames, then 0x14", "live mode and black frames (width and height swapped), then 0x14"};
-    int off = 0, step = 0, last = -1, tries = 0, fw = -1, fh = -1;
+    static const char *steps[] = {"0x14 alone", "live mode and black frames, then 0x14"};
+    int off = 0, step = 0, last = -1, tries = 0, framed = 0;
     char size[64] = "";
     struct panel_info in = {0, -1, -1, 0, 0};
-    for (; step < 4 && !off && !io_failed && !stopping; step++) {
-        if (step >= 2 && (fw <= 0 || fh <= 0)) continue; /* no size reported: no frame to send */
+    for (; step < 2 && !off && !io_failed && !stopping; step++) {
         if (step == 0) { write_all(CLEAR, sizeof CLEAR); usleep(300000); drain_input(0); }
         else {
+            if (in.w <= 0 || in.h <= 0 || !frames_for(in.w, in.h)) break; /* not a --frames screen: nothing drawn */
+            unsigned w = (unsigned)in.w, h = (unsigned)in.h;
+            size_t cap = 4 + HDR_CAP + 4 + JE_SLACK + (size_t)w * h / 8, n;
+            unsigned char *f = malloc(cap);
+            if (!f || !(n = black_frame(f, cap, w, h))) { free(f); break; }
             control(0x11, NULL, 0);
-            if (step >= 2) {
-                unsigned w = (unsigned)(step == 2 ? fw : fh), h = (unsigned)(step == 2 ? fh : fw);
-                char a[24], c[24];
-                join(size, sizeof size, " (", tf_u64(a, w), "x", tf_u64(c, h), ")", NULL);
-                size_t cap = 4 + HDR_CAP + 4 + JE_SLACK + (size_t)w * h / 8, n;
-                unsigned char *f = malloc(cap);
-                if (!f || !(n = black_frame(f, cap, w, h))) { free(f); continue; }
-                for (int k = 0; k < 3 && !io_failed; k++) { write_all(f, n); usleep(100000); control(0x11, NULL, 0); drain_input(0); }
-                free(f);
-            } else usleep(300000);
+            for (int k = 0; k < 3 && !io_failed; k++) { write_all(f, n); usleep(100000); control(0x11, NULL, 0); drain_input(0); }
+            free(f);
             drain_input(0);
+            framed = 1;
         }
         screen_off();
         usleep(300000);
         drain_input(0);
         in = ask_info();
         last = step; tries++;
-        if (in.w > 0 && in.h > 0) fw = in.w, fh = in.h;
         off = !in.answered || (in.known && !in.on);
     }
-    char ans[400], n[24], t[24];
+    char ans[400], n[24], t[24], a[24], c[24];
+    if (in.w > 0 && in.h > 0) join(size, sizeof size, tf_u64(a, (uint64_t)in.w), "x", tf_u64(c, (uint64_t)in.h), NULL);
     shown(ans, sizeof ans, info_rep, info_len);
     const char *nb = tf_u64(n, info_len), *nt = tf_u64(t, (uint64_t)tries);
-    const char *how = last >= 0 ? steps[last] : "", *sz = last >= 2 ? size : "";
+    const char *how = last >= 0 ? steps[last] : "", *sz = framed ? " (" : "", *sz2 = framed ? ")" : "";
+    /* why no frames were drawn, when they were not */
+    char nofr[128] = "";
+    if (!framed && size[0]) join(nofr, sizeof nofr, "; no frames drawn: it reports ", size, ", not a --frames size", NULL);
     if (io_failed) { join(off_why, sizeof off_why, "not turned off: write failed (", strerror(io_errno), ")", NULL); off = 0; }
-    else if (off) join(off_why, sizeof off_why, "screen off (", in.answered ? "answers display off" : "no answer to device info", " after ", how, sz, ")", NULL);
+    else if (off) join(off_why, sizeof off_why, "screen off (", in.answered ? "answers display off" : "no answer to device info", " after ", how, sz, framed ? size : "", sz2, ")", NULL);
     else if (stopping) join(off_why, sizeof off_why, "not turned off: stopped", NULL);
-    else if (!in.known) join(off_why, sizeof off_why, "not turned off: device info after 0x14 names no display state (", nt, " steps, the last ", how, sz, "); last answer, ", nb, " B: ", ans, NULL);
-    else join(off_why, sizeof off_why, "not turned off: still answers display on (", nt, " steps, the last ", how, sz, "); last answer, ", nb, " B: ", ans, NULL);
+    else if (!in.known) join(off_why, sizeof off_why, "not turned off: device info after 0x14 names no display state (", nt, tries == 1 ? " step, " : " steps, the last ", how, sz, framed ? size : "", sz2, nofr, "); last answer, ", nb, " B: ", ans, NULL);
+    else join(off_why, sizeof off_why, "not turned off: still answers display on (", nt, tries == 1 ? " step, " : " steps, the last ", how, sz, framed ? size : "", sz2, nofr, "); last answer, ", nb, " B: ", ans, NULL);
     close_tty();
     tty = keep; fake_port = keep_fake; soft_io = 0; io_failed = 0;
     return off ? 0 : -1;
@@ -1870,7 +1889,7 @@ static int hongtai_off_port(const char *port) {
  * constants. Ports are compiled in: the player stays one static binary. */
 struct display_port {
     const char *name;
-    void (*open)(const struct device *d, const char *port); /* find the screen by identity, or exit; port: explicit path, a regular file for tests */
+    void (*open)(const struct device *d, char cand[][32], int ncand); /* find the screen by identity, or exit; cand: explicit ports (a regular file for tests), ncand 0 to search */
     void (*start)(int brightness);
     void (*brightness)(int v);
     void (*frame)(struct piece *pc, int cnt, size_t jlen, uint32_t sum); /* the JPEG is pc[1..cnt] (byte sum `sum`); pc[0] and pc[cnt+1] are the port's */
@@ -2067,7 +2086,6 @@ static int screens_lock(const char *path) {
 
 static void screens_unlock(int fd) { if (fd >= 0) close(fd); }
 
-#define MAX_SCREENS 16
 /* Each port off unless a player drives it, saying what happened; skip: the
  * port this process drives. Returns how many failed. */
 static int screens_off(const struct display_port *dp, char ports[][32], int n, const char *skip) {
@@ -2178,7 +2196,8 @@ static int info_cmd(int argc, char **argv) {
 
 /* arc-panel off: the system step at boot (per port, from udev) and at shutdown
  * (every screen of a USB id). A screen a player drives is left to the player,
- * which turns it off itself when it stops. */
+ * which turns it off itself when it stops. --frames WxH: screens that report
+ * WxH may get live mode and black frames when 0x14 alone does not take. */
 static int off_cmd(int argc, char **argv) {
     struct device d[MAX_USB] = {{0}};
     char ports[MAX_SCREENS][32];
@@ -2190,6 +2209,12 @@ static int off_cmd(int argc, char **argv) {
             usb++;
         } else if (!strcmp(argv[i], "--screen") && i + 1 < argc) n = add_port(ports, n, argv[++i]);
         else if (!strcmp(argv[i], "--lock") && i + 1 < argc) lock = argv[++i];
+        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
+            const char *e = argv[++i];
+            long w = parse_int(e, &e), h = *e == 'x' ? parse_int(e + 1, &e) : 0;
+            if (nframe_sizes == MAX_FRAME_SIZES || *e || w < 1 || w > 65535 || h < 1 || h > 65535) { tf_say(2, "--frames wants WxH (the size the screen reports), at most 4 times\n", NULL); return 2; }
+            frame_sizes[nframe_sizes][0] = (int)w; frame_sizes[nframe_sizes][1] = (int)h; nframe_sizes++;
+        }
         else { tf_say(2, "off: unknown argument ", argv[i], "\n", NULL); return 2; }
     }
     if (!usb && !n) { tf_say(2, "off: name screens with --usb VID:PID or --screen PORT\n", NULL); return 2; }
@@ -2204,18 +2229,46 @@ static int off_cmd(int argc, char **argv) {
 
 static int keep_on_exit; /* default: screen off when the player stops (shutdown) */
 
+/* --optional: a bundle may be absent (a profile without a strip design). */
+static int bundle_present(const char *dir) {
+    char p[PATH_MAX];
+    return access(join(p, sizeof p, dir, "/panel.bin", NULL), F_OK) == 0;
+}
+
+/* No bundle at dir: drive no screen and wait, asleep, for a SIGHUP that brings
+ * one (0) or for a stop (1). Signals are blocked between the look and the
+ * sleep, so a switch made in between is not lost. */
+static int wait_for_bundle(const char *dir) {
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGHUP); sigaddset(&block, SIGTERM); sigaddset(&block, SIGINT);
+    for (int said = 0;;) {
+        sigprocmask(SIG_BLOCK, &block, &old);
+        reload = 0;
+        int have = bundle_present(dir);
+        if (!have && !stopping) {
+            if (!said++) tf_say(2, "no bundle at ", dir, ": no screen driven; waiting for a profile with one (SIGHUP)\n", NULL);
+            while (!reload && !stopping) sigsuspend(&old);
+        }
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        if (stopping) return 1;
+        if (have) return 0;
+    }
+}
+
 static int run(int argc, char **argv) {
-    const char *dir = NULL, *port = NULL, *once = NULL, *fixed = NULL; /* --metrics v,v,...,epoch: fixed values for --once */
+    const char *dir = NULL, *once = NULL, *fixed = NULL; /* --metrics v,v,...,epoch: fixed values for --once */
     long demo = -1; /* --graphs SEED: graphs start with a seeded history (previews, the pin) */
     const char *lock = NULL;
-    char def[PATH_MAX], others[MAX_SCREENS][32];
-    int nothers = 0, keep_others = 0;
+    char def[PATH_MAX], others[MAX_SCREENS][32], cand[MAX_SCREENS][32];
+    int nothers = 0, ncand = 0, keep_others = 0, optional = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--bundle") && i + 1 < argc) dir = argv[++i];
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) ncand = add_port(cand, ncand, argv[++i]);
         else if (!strcmp(argv[i], "--once") && i + 1 < argc) once = argv[++i];
         else if (!strcmp(argv[i], "--keep-on-exit")) keep_on_exit = 1;
         else if (!strcmp(argv[i], "--keep-others")) keep_others = 1;
+        else if (!strcmp(argv[i], "--optional")) optional = 1;
         else if (!strcmp(argv[i], "--other") && i + 1 < argc) nothers = add_port(others, nothers, argv[++i]);
         else if (!strcmp(argv[i], "--lock") && i + 1 < argc) lock = argv[++i];
         else if (!strcmp(argv[i], "--metrics") && i + 1 < argc) fixed = argv[++i];
@@ -2226,91 +2279,103 @@ static int run(int argc, char **argv) {
         join(def, sizeof def, home ? home : ".", "/.local/share/arc/current/panel", NULL);
         dir = def;
     }
+    if (once) optional = 0;
     if (!once) sd_ready(); /* handlers are in place (main): from here a SIGHUP reloads */
 
     static struct bundle bundles[2];
     struct bundle *b = &bundles[0], *spare = &bundles[1];
     open_sources();
     struct metrics m = {0};
-    reload = 0; /* a profile switched before this load is read by it */
-    if (load_bundle(dir, b)) return 1;
-    if (fixed) { /* V,..(9),EPOCH[,S1,..]: a source without a value is unavailable */
-        const char *e = fixed;
-        for (int k = 0; k < M_COUNT; k++) m.v[k] = parse_dec(e, &e), e += *e == ',';
-        m.now = (time_t)parse_int(e, &e);
-        for (int i = 0; i < b->nsrc; i++) {
-            if (*e == ',') m.v[M_COUNT + i] = clamp_to(parse_dec(e + 1, &e), b->src[i].lo, b->src[i].hi);
-            else m.v[M_COUNT + i] = NAN;
-        }
-    } else { sample(&m); sample_sources(b, &m); usleep(200000); sample(&m); sample_sources(b, &m); }
-    if (demo >= 0) graph_demo(b, (uint32_t)demo);
-    if (prime(b, &m)) return 1;
-    if (once) return write_once(b, once);
-
-    const struct display_port *dp = &display_ports[b->dev.port];
-    int lk = screens_lock(lock);
-    dp->open(&b->dev, port);
-    /* idle screens: every other screen of this USB id that no player drives (with
-     * --port: the --other ports) goes off, before live mode starts on this one */
-    if (!keep_others) {
-        if (!port) nothers = dp->ports(&b->dev, others, MAX_SCREENS);
-        screens_off(dp, others, nothers, driven);
-    }
-    screens_unlock(lk);
-    dp->start(b->brightness);
-
-    struct timespec next, last_ka, last_sample, now;
-    clock_gettime(CLOCK_MONOTONIC, &next);
-    last_ka = last_sample = next;
-    unsigned long long frames = 0;
-    struct piece pc[MAX_PIECES + 2];
-
-    while (!stopping) {
-        if (reload) {
-            reload = 0;
-            int loaded = load_bundle(dir, spare) == 0;
-            if (loaded && memcmp(&spare->dev, &b->dev, sizeof b->dev)) {
-                bundle_free(spare);
-                tf_say(2, "reload refused: the bundle is for another device (restart the player); keeping ", b->dir, "\n", NULL);
-            } else if (loaded && (sample_sources(spare, &m), graph_carry(spare, b), prime(spare, &m) == 0)) {
-                struct bundle *old = b; b = spare; spare = old;
-                bundle_free(spare);
-                dp->brightness(b->brightness);
-                tf_say(2, "reloaded ", b->dir, "\n", NULL);
-            } else {
-                bundle_free(spare);
-                tf_say(2, "reload refused; keeping ", b->dir, "\n", NULL);
+    /* With --optional, a reload onto a profile without a bundle gives the screen
+     * back (the player's stop) and goes back to waiting: once round per bundle. */
+    for (;;) {
+        if (optional && wait_for_bundle(dir)) return 0;
+        reload = 0; /* a profile switched before this load is read by it */
+        if (load_bundle(dir, b)) return 1;
+        if (fixed) { /* V,..(9),EPOCH[,S1,..]: a source without a value is unavailable */
+            const char *e = fixed;
+            for (int k = 0; k < M_COUNT; k++) m.v[k] = parse_dec(e, &e), e += *e == ',';
+            m.now = (time_t)parse_int(e, &e);
+            for (int i = 0; i < b->nsrc; i++) {
+                if (*e == ',') m.v[M_COUNT + i] = clamp_to(parse_dec(e + 1, &e), b->src[i].lo, b->src[i].hi);
+                else m.v[M_COUNT + i] = NAN;
             }
-        }
-        int cnt; uint32_t s;
-        size_t jlen = assemble(b, pc + 1, &cnt, &s);
-        if (!jlen || jlen > MAX_FRAME) { char d[24]; tf_say(2, "frame error (", tf_u64(d, jlen), " bytes)\n", NULL); return 1; }
-        dp->frame(pc, cnt, jlen, s);
-        frames++;
-        advance(b);
+        } else { sample(&m); sample_sources(b, &m); usleep(200000); sample(&m); sample_sources(b, &m); }
+        if (demo >= 0) graph_demo(b, (uint32_t)demo);
+        if (prime(b, &m)) return 1;
+        if (once) return write_once(b, once);
 
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        /* keepalive: send now if waiting one more frame could pass 1 s; gaps stay under 1 s + one iteration's overrun */
-        if (since(&last_ka, &now) + 1.0 / b->fps >= 1.0) { dp->keepalive(); last_ka = now; }
-        if (since(&last_sample, &now) >= 1.0) {
-            last_sample = now;
-            sample(&m);
-            sample_sources(b, &m);
-            graph_sample(b, &m);
-            detect_changes(b, &m);
-            if (render_dirty(b, &m)) return 1;
+        const struct display_port *dp = &display_ports[b->dev.port];
+        int lk = screens_lock(lock);
+        dp->open(&b->dev, cand, ncand);
+        /* idle screens: every other screen of this USB id that no player drives (with
+         * --port: the --other ports) goes off, before live mode starts on this one */
+        if (!keep_others) {
+            if (!ncand) nothers = dp->ports(&b->dev, others, MAX_SCREENS);
+            screens_off(dp, others, nothers, driven);
         }
-        long step = 1000000000L / b->fps;
-        next.tv_nsec += step;
-        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
-        if (now.tv_sec > next.tv_sec + 1) next = now;
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        screens_unlock(lk);
+        dp->start(b->brightness);
+
+        struct timespec next, last_ka, last_sample, now;
+        clock_gettime(CLOCK_MONOTONIC, &next);
+        last_ka = last_sample = next;
+        unsigned long long frames = 0;
+        struct piece pc[MAX_PIECES + 2];
+        int released = 0;
+
+        while (!stopping) {
+            if (reload) {
+                reload = 0;
+                if (optional && !bundle_present(dir)) { released = 1; break; }
+                int loaded = load_bundle(dir, spare) == 0;
+                if (loaded && memcmp(&spare->dev, &b->dev, sizeof b->dev)) {
+                    bundle_free(spare);
+                    tf_say(2, "reload refused: the bundle is for another device (restart the player); keeping ", b->dir, "\n", NULL);
+                } else if (loaded && (sample_sources(spare, &m), graph_carry(spare, b), prime(spare, &m) == 0)) {
+                    struct bundle *old = b; b = spare; spare = old;
+                    bundle_free(spare);
+                    dp->brightness(b->brightness);
+                    tf_say(2, "reloaded ", b->dir, "\n", NULL);
+                } else {
+                    bundle_free(spare);
+                    tf_say(2, "reload refused; keeping ", b->dir, "\n", NULL);
+                }
+            }
+            int cnt; uint32_t s;
+            size_t jlen = assemble(b, pc + 1, &cnt, &s);
+            if (!jlen || jlen > MAX_FRAME) { char d[24]; tf_say(2, "frame error (", tf_u64(d, jlen), " bytes)\n", NULL); return 1; }
+            dp->frame(pc, cnt, jlen, s);
+            frames++;
+            advance(b);
+
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            /* keepalive: send now if waiting one more frame could pass 1 s; gaps stay under 1 s + one iteration's overrun */
+            if (since(&last_ka, &now) + 1.0 / b->fps >= 1.0) { dp->keepalive(); last_ka = now; }
+            if (since(&last_sample, &now) >= 1.0) {
+                last_sample = now;
+                sample(&m);
+                sample_sources(b, &m);
+                graph_sample(b, &m);
+                detect_changes(b, &m);
+                if (render_dirty(b, &m)) return 1;
+            }
+            long step = 1000000000L / b->fps;
+            next.tv_nsec += step;
+            while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+            if (now.tv_sec > next.tv_sec + 1) next = now;
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        }
+        dp->off(keep_on_exit);
+        close_tty(); /* give the port back (TIOCNXCL, flock), so the shutdown step can reach the screen */
+        char d[24];
+        if (!released) {
+            tf_say(2, "stopping after ", tf_u64(d, frames), " frames", keep_on_exit ? "" : "; screen off", "\n", NULL);
+            return 0;
+        }
+        tf_say(2, "no bundle at ", dir, ": screen released after ", tf_u64(d, frames), " frames", keep_on_exit ? "" : "; screen off", "\n", NULL);
+        bundle_free(b);
     }
-    dp->off(keep_on_exit);
-    close_tty(); /* give the port back (TIOCNXCL, flock), so the shutdown step can reach the screen */
-    char d[24];
-    tf_say(2, "stopping after ", tf_u64(d, frames), " frames", keep_on_exit ? "" : "; screen off", "\n", NULL);
-    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -2325,10 +2390,10 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "off")) return off_cmd(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "info")) return info_cmd(argc, argv);
-    tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH] [--graphs SEED]]\n"
-              "                     [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE]\n"
+    tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P]... [--once OUT.jpg [--metrics V,..,EPOCH] [--graphs SEED]]\n"
+              "                     [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE] [--optional]\n"
               "       arc-panel check DIR\n"
-              "       arc-panel off [--usb VID:PID]... [--screen P]... [--lock FILE]\n"
+              "       arc-panel off [--usb VID:PID]... [--screen P]... [--lock FILE] [--frames WxH]...\n"
               "       arc-panel info [--usb VID:PID]... [--screen P]...\n", NULL);
     return 2;
 }

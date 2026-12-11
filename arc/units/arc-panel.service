@@ -8,8 +8,9 @@ StartLimitIntervalSec=0
 Type=notify
 NotifyAccess=main
 Environment=TZ=America/Bogota
-# Other HONGTAI screens of the same USB id that no player drives (such as a
-# strip no profile uses) are turned off at start; add --keep-others to leave them.
+# Other HONGTAI screens of the same USB id that no player drives get 0x14 at
+# start (nothing drawn); add --keep-others to leave them. The strip, when the
+# profile has a design for it, is driven by arc-strip.service.
 ExecStart=%h/.local/bin/arc-panel run
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always

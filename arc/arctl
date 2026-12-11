@@ -2,20 +2,22 @@
 # arctl (on arc): switch and inspect display profiles. POSIX sh, no Python.
 #   arctl list                         profiles, * marks the current one
 #   arctl use PROFILE                  switch atomically; players reload on SIGHUP
-#   arctl status                       current profile, players, memory and CPU, schedules
+#   arctl status                       current profile, players (arc-strip: the profile's strip design), memory and CPU, schedules
 #   arctl schedule list                timers that switch profiles
 #   arctl schedule add HH:MM PROFILE   switch to PROFILE every day at HH:MM, America/Bogota (ARC_TZ)
 #   arctl schedule remove HH:MM        drop that rule
 #   arctl system check                 are the deployed system units and udev rules installed?
 #   sudo arctl system install          install them for the sudo user (screens off at boot and shutdown)
 #   arctl restart-changed              restart each running player whose binary changed since the last deploy (deploy runs it)
-# Profiles live in ~/.local/share/arc/profiles/<name>/{panel,lights}; built on the Mac.
+# Profiles live in ~/.local/share/arc/profiles/<name>/{panel,lights[,strip]}; built on the Mac.
 set -eu
 TZ_RULES=${ARC_TZ:-America/Bogota}   # arc's clock is UTC; rules are in the owner's time
 ARC=${ARC_HOME:-$HOME/.local/share/arc}
 UNITS=$HOME/.config/systemd/user
-PLAYERS="arc-panel arc-lights"
-BIN=${ARC_BIN:-$HOME/.local/bin}    # the players; a unit is named after its binary
+PLAYERS="arc-panel arc-strip arc-lights"
+BIN=${ARC_BIN:-$HOME/.local/bin}    # the players
+# a unit's binary: arc-strip is a second arc-panel (the strip bundle); the others are named after theirs
+bin_of() { case $1 in arc-strip) echo arc-panel ;; *) echo "$1" ;; esac; }
 
 die() { echo "arctl: $*" >&2; exit 1; }
 current() { [ -L "$ARC/current" ] && basename "$(readlink "$ARC/current")" || echo "-"; }
@@ -40,6 +42,9 @@ owner_ok() {
   case $2 in /*) ;; *) return 1 ;; esac
   case $2 in *[!A-Za-z0-9._/-]*) return 1 ;; esac
 }
+
+# status: the strip player drives nothing when the profile has no strip design
+note() { [ "$1" = arc-strip ] && [ ! -f "$ARC/current/strip/panel.bin" ] && echo "  (no strip design in this profile: strip left alone)" || true; }
 
 cmd=${1:-status}; [ $# -gt 0 ] && shift
 case $cmd in
@@ -70,9 +75,9 @@ case $cmd in
       if [ "${pid:-0}" != 0 ] && [ -r "/proc/$pid/status" ]; then
         rss=$(awk '/^VmRSS/{print $2}' "/proc/$pid/status")
         cpu=$(awk -v hz="$(getconf CLK_TCK)" '{printf "%.1f", ($14+$15)/hz}' "/proc/$pid/stat")
-        printf '%-11s %-8s pid %-7s rss %s kB  cpu %s s total\n' "$u" "$state" "$pid" "$rss" "$cpu"
+        printf '%-11s %-8s pid %-7s rss %s kB  cpu %s s total%s\n' "$u" "$state" "$pid" "$rss" "$cpu" "$(note "$u")"
       else
-        printf '%-11s %s\n' "$u" "$state"
+        printf '%-11s %s%s\n' "$u" "$state" "$(note "$u")"
       fi
     done
     "$0" schedule list ;;
@@ -120,8 +125,9 @@ case $cmd in
     # last deploy ($ARC/.players.cksum; none recorded counts as changed).
     rec=$ARC/.players.cksum; mkdir -p "$ARC"; : > "$rec.new.$$"
     for u in $PLAYERS; do
-      [ -f "$BIN/$u" ] || die "no $BIN/$u"
-      new=$(cksum < "$BIN/$u")
+      b=$BIN/$(bin_of "$u")
+      [ -f "$b" ] || die "no $b"
+      new=$(cksum < "$b")
       old=$(sed -n "s/^$u //p" "$rec" 2>/dev/null || true)
       pid=$(systemctl --user show -p MainPID --value "$u" 2>/dev/null || echo 0)
       if [ "$new" = "$old" ]; then echo "$u: binary unchanged"

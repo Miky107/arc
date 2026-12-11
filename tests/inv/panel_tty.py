@@ -494,21 +494,127 @@ cases = {}
 q, rc, err = off_case()
 cases["off"] = (rc == 0 and "screen off (answers display off after 0x14 alone)" in err and not ctl(q, 0x11) and not images(q), rc, err)
 q, rc, err = off_case(answer=False); cases["silent"] = (rc == 0 and "no answer to device info after 0x14 alone" in err, rc, err)
-q, rc, err = off_case(off_needs="live")
-cases["needs-live"] = (rc == 0 and "answers display off after live mode, then 0x14)" in err and ctl(q, 0x11) and not images(q), rc, err)
-q, rc, err = off_case(off_needs="frame")
-frames = decoded(q.jpegs) if "decoded" in globals() else ["428 142 0"] * 3  # libjpeg, when PP is built
-cases["needs-frame"] = (rc == 0 and "after live mode and black frames, then 0x14 (428x142)" in err and images(q) == 3
-                        and frames == ["428 142 0"] * 3 and all(ok for _, k, (n, ok) in [e for e in q.events if e[1] == "img"]), rc, f"{err} decoded {frames}")
 q, rc, err = off_case(ignore_off=True)
-cases["still-on"] = (rc == 1 and "still answers display on (4 steps, the last live mode and black frames (width and height swapped), then 0x14 (142x428))" in err
-                     and '"diplay_on":true' in err and '"width":428' in err and len(ctl(q, 0x14)) == 4 and images(q) == 6, rc, err)
+cases["still-on"] = (rc == 1 and "still answers display on (1 step, 0x14 alone; no frames drawn: it reports 428x142, not a --frames size)" in err
+                     and '"diplay_on":true' in err and '"width":428' in err and len(ctl(q, 0x14)) == 1 and not ctl(q, 0x11) and images(q) == 0, rc, err)
 q, rc, err = off_case(no_display_key=True)
-cases["no-key"] = (rc == 1 and "names no display state (4 steps" in err and '"height":142' in err, rc, err)
+cases["no-key"] = (rc == 1 and "names no display state (1 step, 0x14 alone; no frames drawn" in err and '"height":142' in err, rc, err)
 rc, err = off("--screen", f"{SHARE}/no-such-tty"); err = err.strip()
 cases["no-port"] = (rc == 1 and "cannot open it (open: No such file or directory)" in err, rc, err)
 prop("off-says-why", all(v[0] for v in cases.values()),
      "; ".join(f"{k}: {'ok' if v[0] else 'WRONG'} rc {v[1]} '{v[2] if not v[0] else v[2][:150]}'" for k, v in cases.items()))
+
+# ---------------------------------------------------------------- no fake off: black frames only where they end in a real off
+# A screen that ignores 0x14 (the strip on arc) must never be left showing drawn black as a fake off. The off
+# step draws only on a screen that reports a --frames size (the 6.67-inch panel, proven to go off after them);
+# the idle step at a player's start never draws.
+nf = {}
+q, rc, err = off_case(off_needs="frame")  # would go off after frames, but 428x142 is not listed: nothing drawn
+nf["unlisted"] = (rc == 1 and images(q) == 0 and not ctl(q, 0x11) and len(ctl(q, 0x14)) == 1
+                  and "no frames drawn: it reports 428x142, not a --frames size" in err, rc, err)
+q = Panel(size=(428, 142), off_needs="live")  # live mode alone is no longer a step: it never ended in an off
+rc, err = off("--screen", q.path); q.finish()
+nf["live-not-a-step"] = (rc == 1 and not ctl(q, 0x11) and images(q) == 0, rc, err.strip())
+q = Panel(size=(428, 142), off_needs="frame")
+rc, err = off("--screen", q.path, "--frames", "428x142"); q.finish(); err = err.strip()
+frames = decoded(q.jpegs) if "decoded" in globals() else ["428 142 0"] * 3  # libjpeg, when PP is built
+nf["listed"] = (rc == 0 and "answers display off after live mode and black frames, then 0x14 (428x142)" in err and images(q) == 3
+                and frames == ["428 142 0"] * 3 and len(ctl(q, 0x14)) == 2, rc, f"{err} decoded {frames}")
+q = Panel(size=(428, 142), ignore_off=True)
+rc, err = off("--screen", q.path, "--frames", "2400x1080"); q.finish()
+nf["ignores-off"] = (rc == 1 and images(q) == 0 and not ctl(q, 0x11) and [k for k, _ in q.kinds()] == ["clear", "abort", "ctl", "ctl"], rc, err.strip())
+use(A)
+a, b = Panel(), Panel(size=(428, 142), ignore_off=True)  # a player's idle step on a screen that ignores 0x14
+proc = run_on(a.path, "--other", b.path)
+came = a.wait_for(lambda p: images(p) >= 3, 20)
+rc = stop(proc); a.finish(); b.finish()
+nf["idle-step"] = (came and rc == 0 and images(b) == 0 and not ctl(b, 0x11) and len(ctl(b, 0x14)) == 1, rc, f"other screen: {b.kinds()}")
+prop("off-no-fake-off", all(v[0] for v in nf.values()),
+     "; ".join(f"{k}: {'ok' if v[0] else 'WRONG'} rc {v[1]} '{v[2] if not v[0] else v[2][:120]}'" for k, v in nf.items()))
+
+# ---------------------------------------------------------------- the strip player: a second arc-panel with the profile's strip bundle
+# arc-strip.service: run --bundle current/strip --optional --keep-others. Without a strip design it drives
+# nothing; a SIGHUP onto one finds and drives the strip; onto a profile without one it gives the strip back.
+if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
+    def strip_player(*ports, extra=()):
+        args = [BIN, "run", "--bundle", f"{SHARE}/current/strip", "--optional", "--keep-others", "--lock", LOCK]
+        for x in ports:
+            args += ["--port", x]
+        return subprocess.Popen(args + list(extra), stderr=subprocess.PIPE, text=True)
+
+    def held(path):
+        fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+
+    use(A)  # full: no strip design
+    q = Panel(size=(428, 142), ignore_off=True)  # as the strip on arc: device info says display on after 0x14
+    proc = strip_player(q.path)
+    time.sleep(1.5)
+    idle = (proc.poll() is None, len(q.events), held(q.path))
+    use("duo"); proc.send_signal(signal.SIGHUP)
+    came = q.wait_for(lambda p: images(p) >= 3, 15)
+    sizes = decoded([q.last_jpeg]) if "decoded" in globals() else ["142 428 0"]
+    n = len(q.events); proc.send_signal(signal.SIGHUP); time.sleep(1)  # the same profile again: reloaded, frames go on
+    again = images(q) > 0 and len(q.events) > n
+    use(A); proc.send_signal(signal.SIGHUP)
+    gone = q.wait_for(lambda p: p.events and p.events[-1][1] == "ctl" and p.events[-1][2][0] == 0x14, 10)
+    time.sleep(1.2)
+    tail = [(k, d[0] if k == "ctl" else None) for _, k, d in q.events[-2:]]
+    n = len(q.events); time.sleep(1); quiet = len(q.events) == n
+    released = (gone, tail, quiet, held(q.path), proc.poll() is None)
+    use("duo"); proc.send_signal(signal.SIGHUP)
+    n_img = images(q)
+    back = q.wait_for(lambda p: images(p) >= n_img + 3, 15)
+    rc = stop(proc)
+    q.finish()
+    err = proc.stderr.read()
+    ok = (idle == (True, 0, False) and came and sizes == ["142 428 0"] and again and "reloaded " in err
+          and released == (True, [("abort", None), ("ctl", 0x14)], True, False, True) and back and rc == 0
+          and "no bundle at" in err and "screen released after" in err)
+    prop("strip-player-optional", ok,
+         f"no strip design: running, writes, port held {idle} (want True, 0, False); SIGHUP onto duo: frames {came}, decoded {sizes}; "
+         f"SIGHUP again: reloaded {'reloaded ' in err} and frames kept flowing {again}; onto {A}: 0x14 sent, last writes, quiet, port held, running "
+         f"{released} (want True, abort then 0x14, True, False, True); onto duo again: frames {back}; exit {rc}")
+
+    q = Panel(size=(428, 142))  # a stop while it waits for a design
+    use(A); proc = strip_player(q.path); time.sleep(1)
+    t0 = time.monotonic(); rc = stop(proc, timeout=5); el = time.monotonic() - t0
+    q.finish()
+    prop("strip-player-stops-while-idle", rc == 0 and el < 1 and not q.events, f"SIGTERM while waiting: exit {rc} after {el:.2f} s, writes {len(q.events)}")
+
+    # both players: each drives its own screen, found by the size it reports, and leaves the other's alone
+    use("duo")
+    a, b = Panel(), Panel(size=(428, 142))
+    ps = strip_player(a.path, b.path)  # tries the 6.67-inch screen first: it answers 2400x1080, not the strip's size
+    b_came = b.wait_for(lambda p: images(p) >= 3, 15)
+    a_before = sorted({k for _, k, _ in a.events}), [d[0] for _, k, d in a.events if k == "ctl"]
+    pa = run_on(a.path, "--other", b.path)
+    a_came = a.wait_for(lambda p: images(p) >= 3, 20)
+    for pr in (pa, ps):
+        pr.send_signal(signal.SIGHUP)  # arctl use signals both
+    n_a, n_b = images(a), images(b)
+    time.sleep(1.5)
+    flowing = images(a) > n_a and images(b) > n_b
+    b14 = len(ctl(b, 0x14))
+    rc_a, rc_s = stop(pa), stop(ps)
+    a.finish(); b.finish()
+    ea, es = pa.stderr.read(), ps.stderr.read()
+    sz = decoded([b.last_jpeg]) if "decoded" in globals() else ["142 428 0"]
+    last = lambda p: next((d[0] for _, k, d in reversed(p.events) if k == "ctl" and d[0] != 0x06), None)
+    prop("two-players-own-screens", b_came and a_came and a_before == (["clear", "ctl"], [0x06]) and "driven by a player" in ea
+         and flowing and b14 == 0 and "reloaded " in ea and "reloaded " in es and sz == ["142 428 0"] and rc_a == 0 and rc_s == 0
+         and last(a) == 0x14 and last(b) == 0x14,
+         f"strip player given both ports: strip frames {b_came} (decoded {sz}); the 6.67-inch screen got only {a_before} from it (want the clear "
+         f"sequence and device info); panel player: frames {a_came}, left the strip alone {'driven by a player' in ea}; both reloaded on SIGHUP "
+         f"{'reloaded ' in ea and 'reloaded ' in es}, frames kept flowing {flowing}; 0x14 on the strip while driven {b14}; "
+         f"exits {rc_a}, {rc_s}; last control on each {last(a)}, {last(b)} (want 20)")
+    use(A)
 
 q = Panel(size=(428, 142))
 r = subprocess.run([BIN, "info", "--screen", q.path], capture_output=True, text=True, timeout=60)

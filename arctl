@@ -84,6 +84,9 @@ case $cmd in
     done
     # players whose binary changed restart now (a reload would keep the old binary); the others keep running
     ssh "$host" 'systemctl --user daemon-reload && ~/.local/bin/arctl restart-changed'
+    # the strip player (arc-strip.service) is new: say once how to turn it on
+    ssh "$host" 'systemctl --user -q is-enabled arc-strip.service' 2>/dev/null ||
+      echo "deploy: the strip player is not enabled; to drive the strip with each profile's strip design: ssh $host 'systemctl --user enable --now arc-strip.service'" >&2
     # the system part needs root: never asked for here, only printed when missing or changed
     if ! ssh "$host" '~/.local/bin/arctl system check' >&2; then
       echo "deploy: the system units (screens off at boot and shutdown) need root; run once:" >&2

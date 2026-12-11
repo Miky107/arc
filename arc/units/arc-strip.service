@@ -1,0 +1,21 @@
+[Unit]
+Description=arc display: HONGTAI strip player (the profile's strip design, ~/.local/share/arc/current/strip)
+StartLimitIntervalSec=0
+
+[Service]
+# A second arc-panel for the 428x142 strip. --optional: a profile without a strip
+# design leaves the strip alone (the player sleeps until `arctl use` sends SIGHUP).
+# It finds its screen by the size the bundle names; --keep-others leaves the
+# 6.67" panel to arc-panel.service. Same notify, reload and locks as that unit.
+Type=notify
+NotifyAccess=main
+Environment=TZ=America/Bogota
+ExecStart=%h/.local/bin/arc-panel run --bundle %h/.local/share/arc/current/strip --optional --keep-others
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+Nice=5
+MemoryMax=16M
+
+[Install]
+WantedBy=default.target

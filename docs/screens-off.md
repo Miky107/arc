@@ -2,12 +2,17 @@
 
 A HONGTAI screen that receives no frames shows its factory animation. arc has
 two of them on one USB serial number: the 6.67" panel (2400x1080) and a
-428x142 strip that no profile uses. The owner never wants to see the
-animation. Before this change it showed:
+428x142 strip. The owner never wants to see the animation. Before the screens-off
+work it showed:
 
 1. after a hard reset (the panel boots afresh when USB power returns);
 2. from power-on until the user service `arc-panel` starts, about 2 minutes;
-3. always on the strip, which nothing drives.
+3. always on the strip, which nothing drove.
+
+The strip ignores `0x14` while idle (below), so it cannot be turned off from
+the host, only driven: `arc-strip.service` plays the profile's strip design
+(`[strip]` in the theme, README) on it. A profile without one leaves the strip
+alone.
 
 What arc knows about the protocol (fw 3.4, `panel/arc-panel.c`): `0x14 [0,0]`
 after an aborted stream turns the screen off (as the vendor app does at
@@ -19,10 +24,11 @@ restarts a screen, which re-enumerates in about 6 s with its display on.
 
 | When | What | Unit |
 |---|---|---|
-| A screen's port appears: boot, a hard reset, any re-enumeration | `arc-panel off --screen /dev/ttyACMn`: off unless a player drives it | udev `71-arc-screens.rules` starts `arc-screen-off@ttyACMn.service` (system, `User=` the owner, no default dependencies) |
-| `arc-panel run` starts | its own screen is found by USB id and reported size; then every other screen of that USB id that no player drives is turned off, before live mode starts (`--keep-others` leaves them) | `arc-panel.service` (user) |
-| `arc-panel run` stops | its screen off (abort, pause, `0x14 [0,0]`), then the port is released | `arc-panel.service` (user) |
-| poweroff, reboot, halt | `arc-panel off --usb 33c3:7792`: every screen of the id that is not driven goes off | `arc-screens-off.service` (system, `User=` the owner, does its work on stop, ordered before `user@UID.service` so it stops after it) |
+| A screen's port appears: boot, a hard reset, any re-enumeration | `arc-panel off --screen /dev/ttyACMn --frames 2400x1080`: off unless a player drives it | udev `71-arc-screens.rules` starts `arc-screen-off@ttyACMn.service` (system, `User=` the owner, no default dependencies) |
+| `arc-panel run` starts | its own screen is found by USB id and reported size; then every other screen of that USB id that no player drives gets `0x14` alone, before live mode starts; nothing is drawn on it (`--keep-others` leaves them) | `arc-panel.service` (user) |
+| `arc-panel run` stops | its screen off (abort, pause, `0x14 [0,0]`), then the port is released | `arc-panel.service`, `arc-strip.service` (user) |
+| the profile has a strip design (`<profile>/strip`) | a second `arc-panel run --optional --keep-others` finds the strip by its reported size and drives it; on `arctl use` onto a profile without one it stops driving it (its stop, then the port is released) and sleeps until the next SIGHUP | `arc-strip.service` (user) |
+| poweroff, reboot, halt | `arc-panel off --usb 33c3:7792 --frames 2400x1080`: every screen of the id that is not driven goes off | `arc-screens-off.service` (system, `User=` the owner, does its work on stop, ordered before `user@UID.service` so it stops after it) |
 
 All of it is generic: screens are found by USB id (in the unit and the udev
 rule, one line per id) and nothing depends on a theme. The size a screen reports
@@ -44,22 +50,46 @@ is used only by `run`, to pick the screen its bundle names.
   alone. Without the lock it turned the screen off before the player took it
   back, and the player gave up (pty property `off-waits-for-restart`, control
   run).
-- **The off sequence** for a screen that is not driven goes up to the path
-  proven on the panel (the player's stop: live mode, frames, abort,
-  `0x14 [0,0]`), asking device info after each step and stopping at the first
-  that answers display off: (1) clear, 300 ms, abort, 20 ms, `0x14`; (2) live
-  mode (`0x11`), 300 ms, abort, `0x14`; (3) live mode and three black frames
-  of the size the screen reports, abort, `0x14`; (4) the same with width and
-  height swapped. None writes a setting. A screen that answers nothing, or
-  answers that its display is off, counts as off; an answer without the
-  display state does not.
+- **The off sequence** for a screen that is not driven: (1) clear, 300 ms,
+  abort, 20 ms, `0x14 [0,0]`, device info; (2) only if it still answers
+  display on and it reports a `--frames` size: live mode (`0x11`), three black
+  frames of the size it reports, abort, `0x14`, device info. Step 2 is the
+  path proven on the panel just after it enumerates (journal at boot: `screen
+  off (answers display off after live mode and black frames, then 0x14
+  (2400x1080))`); the units list only that size. A screen that reports any
+  other size never gets a frame or live mode, so a screen that ignores `0x14`
+  is not left showing drawn black as a fake off. None writes a setting. A
+  screen that answers nothing, or answers that its display is off, counts as
+  off; an answer without the display state does not.
+- **Why no fake off.** Earlier versions went on to live mode alone and to
+  black frames (also with width and height swapped) on every screen. On the
+  strip neither ever turned it off, and what the frames left was black drawn
+  on a screen that was still on. The rule now: frames only where they end in
+  a real off, named by the size the screen reports (`--frames WxH`, in the
+  system units), with no state kept about devices. The trade-off: a new screen
+  kind that needs frames to go off gets none until its size is added to the
+  units; one that is listed but does not go off after them is left with the
+  black frames (the panel never has, and `off` says so if it does).
 - **Seen on arc** (`arc-panel info`, fw 3.4 on both): the strip
   (`TXW813-NV3007-2.99inch-hor`, bcdDevice 0200, `angle: 90`) opens and
   answers device info like the panel (281 B, 2 ms, `diplay_on` present), and
   still answered `diplay_on: true` after three rounds of step 1. Which later
   step turns it off is for the device to show (`arc-panel off --screen
   /dev/ttyACM0` names it). With all four steps it still answered
-  `diplay_on: true` (fw 3.4, 3f6ada0).
+  `diplay_on: true` (fw 3.4, 3f6ada0). By sight (2026-12-11): six rounds of
+  clear, abort, `0x14 [0,0]` while it showed the factory animation never
+  darkened it; after a live stream and the player's stop (abort, `0x14`) it went
+  black and stayed black while device info still said `diplay_on: true`. So the
+  flag does not report the strip's display state, and the off results above,
+  judged by it, say nothing about what the strip showed.
+- **Pixel format (open).** Driven with arc's JPEG frames (a strip90-like
+  bundle, 8.6 KB frames) the strip showed coloured static, not the design.
+  The vendor app treats every model whose string contains `2.99` as
+  "SPI-class", which takes a bare big-endian RGB565 frame (no length, no
+  checksum) instead of JPEG (kechie/hongtai-panel, `protocol.py`, from the
+  app's `checkIsSPI`; untested on hardware there). Our strip is
+  `TXW813-NV3007-2.99inch-hor`. Frame-only experiments decide it before the
+  strip player can show a design.
 - **ModemManager** ran on arc. The screens call themselves CDC modems (AT
   commands), so it would probe each one as it appears; the udev rule sets
   `ID_MM_DEVICE_IGNORE=1` for the USB id.
@@ -152,6 +182,21 @@ everything):
 - `idle-screen-off-at-start`: the other screen gets exactly one `0x14`, before
   live mode on the driven screen, and no frame, `0x11` or `0x01`.
 - `keep-others-leaves-them`: with `--keep-others` the other screen gets nothing.
+- `off-no-fake-off`: a screen that would go off only after frames, without
+  `--frames` for its size, gets no frame and no `0x11` (one `0x14`); with its
+  size listed it goes off after three black frames that decode at its size;
+  a screen that ignores `0x14` gets exactly clear, abort, `0x14`, device info;
+  a player's idle step draws nothing on it.
+- `strip-player-optional`, `strip-player-stops-while-idle`: with no strip
+  design the strip player writes nothing and holds no port; a SIGHUP onto one
+  drives the strip (frames decode as 142x428), another SIGHUP reloads it, a
+  SIGHUP onto a profile without one ends with abort and `0x14`, releases the
+  port and stays quiet; back onto one, it drives again; SIGTERM while it waits
+  ends it at once.
+- `two-players-own-screens`: the strip player, given both screens, sends the
+  6.67" one only the clear sequence and device info and drives the strip; the
+  panel player then leaves the strip alone as driven; both reload on SIGHUP and
+  their frames keep flowing.
 - `idle-skips-driven-screen`: a screen another player drives gets no clear and
   no `0x14` from the second player, and its frames keep flowing.
 - `off-honours-flock`: a port held only with `flock` (no `TIOCEXCL`) is left
@@ -179,8 +224,8 @@ everything):
 
 Only on the device:
 
-- whether the strip goes dark at all from the host: none of the four off
-  steps made it answer display off; what it shows meanwhile is not known;
+- the strip's pixel format and orientation (above), and so whether the strip
+  player shows a design at all; its RSS and CPU on arc;
 - whether the panel takes step 1 seconds after it enumerates;
 - that `arc-screen-off@.service` starts early enough at boot, and the ordering
   at a real poweroff (`journalctl -b -1 -u arc-screens-off` shows the step);
