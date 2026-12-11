@@ -19,11 +19,16 @@ now=$(mktemp); log=$(mktemp); trap 'rm -f "$now" "$log"' EXIT
 step "invariants"; tests/invariants.sh > "$log" 2>&1 || { cat "$log"; exit 1; }; tail -1 "$log"
 step "pin"
 (cd build/test/profiles && find full dim aurora -type f ! -name manifest.json | sort | xargs shasum -a 256) > "$now"
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - panel/arc-panel.c tests/inv/panel_props.c build/test/profiles/full/panel |
+# The frame comes from the sources (glibc, the test image); the shipped static
+# player (musl) must produce the same bytes for the same fixed metrics.
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - panel tests/inv/panel_props.c build/test/profiles/full/panel out/bin/arc-panel |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota arc-test:24.04 sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   gcc -O2 -w -o pp tests/inv/panel_props.c -l:libjpeg.a -lm
   ./pp frame build/test/profiles/full/panel frame.jpg >/dev/null
+  out/bin/arc-panel run --bundle build/test/profiles/full/panel --once shipped.jpg --metrics 37.4,54.2,61.0,48.3,12.3,4.5,123.4,0,0,1796958000 >/dev/null
+  cmp -s frame.jpg shipped.jpg || { echo "shipped out/bin/arc-panel renders a different frame than the sources" >&2; exit 1; }
   sha256sum frame.jpg | sed "s/  frame.jpg/  frame (--once path, fixed metrics)/"' >> "$now"
+echo "shipped player: same frame as the sources"
 if [ "${1:-}" = --repin ]; then cp "$now" tests/pin.sha256; echo "pinned $(wc -l < tests/pin.sha256) outputs"; exit 0; fi
 if diff tests/pin.sha256 "$now"; then echo "pin: $(wc -l < "$now" | tr -d ' ') outputs identical"; else echo "pin: outputs changed" >&2; exit 1; fi

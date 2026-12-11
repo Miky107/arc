@@ -7,27 +7,39 @@
 # On arc, `arctl use|list|status|schedule` (arc/arctl) switches profiles.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-# bin: compile arc-panel and arc-lights for linux/amd64 (arc runs Ubuntu, glibc 2.44;
-# building on Ubuntu 24.04 / glibc 2.39 keeps the binaries forward compatible).
+# bin: compile the players for linux/amd64 against musl (Alpine 3.20: musl 1.2.5,
+# gcc 13.2), fully static, so arc needs no -dev package and the only text pages
+# counted in their RSS are the few kB of libc they call; glibc's static libc
+# brought in ~0.6 MB (stdio, locale, iconv, dynamic loader support) whether used
+# or not. arc-bake, the build-machine tool, is built against glibc (Ubuntu 24.04,
+# libjpeg-turbo 2.1.5) and is the libjpeg reference the tests compare against.
 # Docker here cannot mount this directory, so sources go in and binaries come
-# out as tar streams. Both players are fully static: arc needs no -dev package,
-# and no shared libc pages count against their RSS.
+# out as tar streams.
+image() { # name, Dockerfile body
+  docker image inspect "$1" >/dev/null 2>&1 ||
+    printf '%s\n' "$2" | docker build --platform linux/amd64 -q -t "$1" - >/dev/null
+}
+CFLAGS="-O2 -pipe -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -fno-plt -D_FORTIFY_SOURCE=2"
 build_bin() {
-  img=arc-build:24.04
-  if ! docker image inspect "$img" >/dev/null 2>&1; then
-    printf 'FROM --platform=linux/amd64 ubuntu:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev libjpeg-turbo8-dev >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
-      | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
-  fi
+  image arc-build:24.04 'FROM --platform=linux/amd64 ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev libjpeg-turbo8-dev >/dev/null && rm -rf /var/lib/apt/lists/*'
+  image arc-musl:3.20 'FROM --platform=linux/amd64 alpine:3.20
+RUN apk add --no-cache gcc musl-dev libjpeg-turbo-dev libjpeg-turbo-static binutils >/dev/null'
   mkdir -p "$here/out/bin"
   COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights |
-  docker run --rm -i --platform linux/amd64 "$img" sh -euc '
+  docker run --rm -i --platform linux/amd64 -e CFLAGS="$CFLAGS" arc-musl:3.20 sh -euc '
     mkdir -p /w/out && cd /w && tar -xf -
-    CFLAGS="-O2 -pipe -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -fno-plt -D_FORTIFY_SOURCE=2"
     gcc $CFLAGS -static -o out/arc-panel panel/arc-panel.c -l:libjpeg.a -lm 1>&2
     gcc $CFLAGS -static -o out/arc-lights lights/arc-lights.c 1>&2
+    strip out/arc-panel out/arc-lights
+    tar -C /w/out -cf - arc-panel arc-lights
+  ' | tar -C "$here/out/bin" -xf -
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel |
+  docker run --rm -i --platform linux/amd64 -e CFLAGS="$CFLAGS" arc-build:24.04 sh -euc '
+    mkdir -p /w/out && cd /w && tar -xf -
     gcc $CFLAGS -static -o out/arc-bake panel/arc-bake.c -l:libjpeg.a -lm 1>&2
-    strip out/arc-panel out/arc-lights out/arc-bake
-    tar -C /w/out -cf - arc-panel arc-lights arc-bake
+    strip out/arc-bake
+    tar -C /w/out -cf - arc-bake
   ' | tar -C "$here/out/bin" -xf -
   ls -la "$here/out/bin"
 }
