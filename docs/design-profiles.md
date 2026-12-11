@@ -33,9 +33,13 @@ and CPU won by moving off Python.
    previous profile. Check: a seeded bad bundle.
 5. **Rollback.** Earlier bundles stay on arc; `winterctl use <old>` restores one.
 6. **Cost.** Steady state: no image or effect computation beyond the stats
-   strip encode when a value changes; one pread + one writev per panel frame and
-   at most one hidraw packet set per changed lights frame. Check: the
-   `panel-cpu` / `lights-cpu` comparisons in run c4345930.
+   strip encode when a value changes, and then only for the bands a changed
+   widget touches; per panel frame one writev of the in-memory pieces (header,
+   stats scan, markers) and one sendfile of the animation strip from its file
+   (a pread + writev fallback where the port refuses sendfile; sendfile to a
+   pty works on Linux 6.18, unchecked on arc's ttyACM); at most one hidraw
+   packet set per changed lights frame. Check: the `panel-cpu` / `lights-cpu`
+   comparisons in run c4345930, and `bench/local.sh` (docs/players-small.md).
 
 ## Shape A (recommended): compiled bundles + dumb players + systemd timers
 
@@ -79,7 +83,8 @@ Most flexible, but returns to ~87 MB RSS and per-frame rendering.
 
 ## Open assumptions
 
-- 16-row alignment of panel regions (landscape x splits) is acceptable.
+- 16-row alignment of panel regions (regions start on 16-row framebuffer
+  boundaries) is acceptable.
 - A looping lights table of about 4 minutes hides the repeat of random glints.
 - Time rules are wall-clock (America/Bogota); sunrise-based rules would need a
   small timer generator, not daemon changes.
