@@ -76,4 +76,41 @@ except Exception as e:  # a crash is a failure of the property, reported like on
     bad.append(f"{type(e).__name__}: {e}")
 prop("builder-static-kinds", not bad, f"text, line, rect and image baked into the stats background at their positions; {'; '.join(bad) or 'all four'}")
 
+# metric sources: the path rule (shared list with the player, tests/inv/source_paths.txt) and the declaration checks
+bad = []
+rows = [ln.rstrip("\n").split("\t", 1) for ln in (Path(__file__).parent / "source_paths.txt").read_text(encoding="utf-8").splitlines(True)
+        if not ln.startswith("#")]
+for verdict, path in rows:
+    why = ab.source_path_error(path)
+    if (why is None) != (verdict == "ok"):
+        bad.append(f"{path!r}: builder says {why or 'ok'}, list says {verdict}")
+good = {"path": "/proc/loadavg", "range": [0, 16]}
+refused = {
+    "name with a capital": ("Load", good), "name that is a built-in": ("cpu", good),
+    "relative path": ("x", {**good, "path": "proc/loadavg"}), "'..' in the path": ("x", {**good, "path": "/proc/../etc/shadow"}),
+    "no range": ("x", {"path": "/proc/loadavg"}), "empty range": ("x", {**good, "range": [5, 5]}),
+    "range of three": ("x", {**good, "range": [0, 1, 2]}), "field 256": ("x", {**good, "field": 256}),
+    "rate as a string": ("x", {**good, "rate": "yes"}), "infinite scale": ("x", {**good, "scale": float("inf")}),
+    "unknown key": ("x", {**good, "every": 5}), "key of 32 bytes": ("x", {**good, "key": "k" * 32}),
+}
+for what, (name, src) in refused.items():
+    try:
+        ab.metric_sources({"sources": {name: src}})
+        bad.append(f"{what}: accepted")
+    except ab.ThemeError:
+        pass
+try:
+    recs = ab.metric_sources({"sources": {"load": good, "rx": {"path": "/proc/net/dev", "key": "eth0:", "field": 0, "rate": True,
+                                                                "scale": 8e-6, "range": [0, 1000]}}})
+    if [n for n, _ in recs] != ["load", "rx"] or any(len(r) != 196 for _, r in recs):
+        bad.append(f"accepted declarations encode wrong: {[(n, len(r)) for n, r in recs]}")
+except ab.ThemeError as e:
+    bad.append(f"good declarations refused: {e}")
+try:
+    ab.metric_sources({"sources": {f"s{i}": good for i in range(9)}})
+    bad.append("9 sources accepted")
+except ab.ThemeError:
+    pass
+prop("builder-source-declarations", not bad, f"{len(rows)} paths from tests/inv/source_paths.txt judged as listed, {len(refused) + 1} malformed declarations refused, good ones encoded as 196-byte records; {'; '.join(bad[:3]) or 'all as expected'}")
+
 sys.exit(1 if failures else 0)

@@ -2,7 +2,7 @@
 # Stage the fixture themes into build/test/fixtures and make the video they play.
 #   tests/fixtures/stage.sh      then: ./arctl build build/test/fixtures/themes/<name> --out build/test/profiles
 # The clip is ffmpeg's testsrc2 pattern, encoded losslessly (FFV1), so the test
-# needs no network and the repo carries no video. Profiles: full, dim, aurora;
+# needs no network and the repo carries no video. Profiles: full, dim, aurora, sources;
 # fx is refused by design (tests/inv/layers_props.py).
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)

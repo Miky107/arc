@@ -23,6 +23,7 @@ import io
 import json
 import math
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -42,6 +43,8 @@ IMAGE = "arc-build:24.04"
 LAND_H = 1080
 MAX_FRAME = 260 * 1024
 METRICS = ["cpu", "temp", "ram", "disk", "net_down", "net_up", "uptime_h", "clock", "date"]
+MAX_SOURCES = 8
+PANEL_VERSION = 4
 HALIGN = {"l": 0, "m": 1, "r": 2}
 VALIGN = {"a": 0, "m": 1, "s": 2}
 
@@ -274,6 +277,68 @@ def glyph_blob(used: dict[int, tuple[ImageFont.FreeTypeFont, str]]) -> bytes:
     return bytes(out)
 
 
+def source_path_error(path) -> str | None:
+    """Why a metric source path is refused, or None. The player applies the same
+    rule at load (panel/arc-panel.c, source_path_ok)."""
+    if not isinstance(path, str) or not path:
+        return "is empty"
+    if len(path.encode()) > 127:
+        return "is longer than 127 bytes"
+    if not all(0x21 <= ord(c) <= 0x7E for c in path):
+        return "has a space, control or non-ASCII character"
+    if not path.startswith("/") or path == "/":
+        return "is not an absolute file path"
+    if any(part in ("", ".", "..") for part in path[1:].split("/")):
+        return "has an empty, '.' or '..' component"
+    return None
+
+
+def metric_sources(panel: dict) -> list[tuple[str, bytes]]:
+    """[panel.sources.NAME]: a number read from a file, for widgets that name it.
+    path (absolute), key (read after its first occurrence; default: the start),
+    field (skip that many numbers first; default 0), scale and offset (value =
+    number * scale + offset), rate (true: change per second of a counter),
+    range = [lo, hi] (values are clamped to it; the size check uses it)."""
+    out = []
+    for name, src in panel.get("sources", {}).items():
+        where = f"source {name!r}"
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,15}", name):
+            raise ThemeError(f"{where}: a name is a lowercase letter then up to 15 of a-z, 0-9, _")
+        if name in METRICS:
+            raise ThemeError(f"{where}: {name!r} is a built-in metric")
+        unknown = set(src) - {"path", "key", "field", "scale", "offset", "rate", "range"}
+        if unknown:
+            raise ThemeError(f"{where}: unknown keys {sorted(unknown)}")
+        why = source_path_error(src.get("path"))
+        if why:
+            raise ThemeError(f"{where}: path {src.get('path')!r} {why}")
+        key = src.get("key", "")
+        if not isinstance(key, str) or len(key.encode()) > 31 or not all(0x20 <= ord(c) <= 0x7E for c in key):
+            raise ThemeError(f"{where}: key must be printable ASCII, at most 31 bytes")
+        field = src.get("field", 0)
+        if not isinstance(field, int) or isinstance(field, bool) or not 0 <= field <= 255:
+            raise ThemeError(f"{where}: field must be an integer 0..255")
+        rate = src.get("rate", False)
+        if not isinstance(rate, bool):
+            raise ThemeError(f"{where}: rate must be true or false")
+        nums = []
+        for k, default in (("scale", 1.0), ("offset", 0.0)):
+            v = src.get(k, default)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ThemeError(f"{where}: {k} must be a finite number")
+            nums.append(float(v))
+        rng = src.get("range")
+        if (not isinstance(rng, list) or len(rng) != 2 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in rng)
+                or not all(math.isfinite(v) for v in rng) or not rng[0] < rng[1]):
+            raise ThemeError(f"{where}: range must be [lo, hi] with lo < hi (the values the widget can show)")
+        rec = (fixed(src["path"], 128) + fixed(key, 32) + struct.pack("<BBH", field, int(rate), 0)
+               + struct.pack("<4d", *nums, float(rng[0]), float(rng[1])))
+        out.append((name, rec))
+    if len(out) > MAX_SOURCES:
+        raise ThemeError(f"at most {MAX_SOURCES} metric sources")
+    return out
+
+
 def fixed(s: str, n: int) -> bytes:
     b = s.encode()
     if len(b) >= n:
@@ -349,6 +414,8 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     if x != lw:
         raise ThemeError(f"regions cover {x}px of {lw}")
 
+    sources = metric_sources(panel)
+    metric_names = METRICS + [n for n, _ in sources]
     widgets = panel.get("widgets", [])
     font_ids: dict[str, int] = {}
     charsets: dict[int, list] = {}
@@ -359,8 +426,8 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
         if regions[ri]["kind"] != "stats":
             raise ThemeError(f"widget {wi}: region {ri} is not a stats region")
         metric = w["metric"]
-        if metric not in METRICS:
-            raise ThemeError(f"widget {wi}: unknown metric {metric!r}")
+        if metric not in metric_names:
+            raise ThemeError(f"widget {wi}: unknown metric {metric!r} (built-ins {METRICS}, or a [panel.sources] name)")
         a = b = (0, 0, 0)
         lo = hi = 0
         fmt, missing, ref, ha, va, X, Y, W, H = "", "--", 0, 0, 0, 0, 0, 0, 0
@@ -394,7 +461,7 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                 kind = 2
         else:
             raise ThemeError(f"widget {wi}: unknown kind {w['kind']!r}")
-        records.append(struct.pack("<6B4h3B3B2h", kind, ri, METRICS.index(metric), ref, ha, va, X, Y, W, H, *a, *b, lo, hi)
+        records.append(struct.pack("<6B4h3B3B2h", kind, ri, metric_names.index(metric), ref, ha, va, X, Y, W, H, *a, *b, lo, hi)
                        + fixed(fmt, 32) + fixed(missing, 8))
 
     glyph_sets = {}
@@ -459,10 +526,12 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             raise ThemeError(f"ring {rad}/{wid}: span round trip differs")
         ring_blob += struct.pack("<H", rad) + spans
     (dest / "rings.bin").write_bytes(bytes(ring_blob))
-    head = b"ARCP" + struct.pack("<HHBBBBHH", 3, fps, brightness, quality, len(regions), len(records), lw, lh)
-    (dest / "panel.bin").write_bytes(head + b"".join(region_recs) + b"".join(records))
+    head = b"ARCP" + struct.pack("<HHBBBBHH", PANEL_VERSION, fps, brightness, quality, len(regions), len(records), lw, lh)
+    tail = struct.pack("<B", len(sources)) + b"".join(rec for _, rec in sources)
+    (dest / "panel.bin").write_bytes(head + b"".join(region_recs) + b"".join(records) + tail)
     return {"fps": fps, "brightness": brightness, "quality": quality, "regions": len(regions), "widgets": len(records),
-            "fonts": {n: i for n, i in font_ids.items()}, "rings": rings}
+            "fonts": {n: i for n, i in font_ids.items()}, "rings": rings,
+            "sources": [n for n, _ in sources]}
 
 
 def check_panel(dest: Path, preview: Path) -> dict:

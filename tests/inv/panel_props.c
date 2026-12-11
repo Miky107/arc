@@ -18,7 +18,8 @@
 #include <setjmp.h>
 
 static int failures;
-#define PROP(name, ok, ...) do { int ok_ = (ok); printf("%s %s ", ok_ ? "PASS" : "FAIL", name); \
+static const char *prop_suffix = ""; /* `pp size DIR LABEL`: names of a second fixture's run end in -LABEL */
+#define PROP(name, ok, ...) do { int ok_ = (ok); printf("%s %s%s ", ok_ ? "PASS" : "FAIL", name, prop_suffix); \
     printf(__VA_ARGS__); printf("\n"); fflush(stdout); if (!ok_) failures++; } while (0)
 
 static uint64_t rng = 88172645463325252ULL;
@@ -423,6 +424,13 @@ static struct box text_box(const struct bundle *b, const struct widget *w, const
 static const double DOM_LO[M_COUNT] = {0, -50, 0, 0, 0, 0, 0, 0, 0};
 static const double DOM_HI[M_COUNT] = {100, 150, 100, 100, 100000, 100000, 1e6, 0, 0};
 static const char *MNAME[M_COUNT] = {"cpu", "temp", "ram", "disk", "net_down", "net_up", "uptime_h", "clock", "date"};
+/* The domain of metric m: a built-in's, or a source's declared range. */
+static double dom_lo(const struct bundle *b, int m) { return m < M_COUNT ? DOM_LO[m] : b->src[m - M_COUNT].lo; }
+static double dom_hi(const struct bundle *b, int m) { return m < M_COUNT ? DOM_HI[m] : b->src[m - M_COUNT].hi; }
+static const char *mname(int m) {
+    static const char *const src[MAX_SOURCES] = {"source0", "source1", "source2", "source3", "source4", "source5", "source6", "source7"};
+    return m < M_COUNT ? MNAME[m] : src[m - M_COUNT];
+}
 
 static int fmt_prec(const char *fmt) {
     const char *p = fmt;
@@ -438,8 +446,8 @@ static int fmt_prec(const char *fmt) {
 }
 
 /* Worst (most ink) value per metric and time, found by the sweep; used by the size check. */
-static double ink_worst_v[M_COUNT];
-static long ink_worst[M_COUNT];
+static double ink_worst_v[M_ALL];
+static long ink_worst[M_ALL];
 static time_t ink_worst_day, ink_worst_min;
 static long ink_worst_day_ink = -1, ink_worst_min_ink = -1;
 
@@ -464,7 +472,7 @@ static void consider(const struct bundle *b, const struct widget *w, const char 
 static int cmd_text(const char *dir) {
     static struct bundle b;
     if (load_bundle(dir, &b)) { PROP("text-glyphs-and-bounds", 0, "bundle did not load"); return 0; }
-    for (int i = 0; i < M_COUNT; i++) ink_worst[i] = -1;
+    for (int i = 0; i < M_ALL; i++) ink_worst[i] = -1;
     long total = 0; int bad = 0;
     for (int i = 0; i < b.nwid; i++) {
         struct widget *w = &b.wid[i];
@@ -494,7 +502,7 @@ static int cmd_text(const char *dir) {
         } else {
             int p = fmt_prec(w->fmt);
             double scale = pow(10, p);
-            long lo = (long)ceil(DOM_LO[w->metric] * scale), hi = (long)floor(DOM_HI[w->metric] * scale);
+            long lo = (long)ceil(dom_lo(&b, w->metric) * scale), hi = (long)floor(dom_hi(&b, w->metric) * scale);
             long steps = hi - lo + 1;
             m.v[w->metric] = NAN;
             widget_text(w, &m, t, sizeof t); consider(&b, w, t, &s); /* unavailable */
@@ -509,7 +517,7 @@ static int cmd_text(const char *dir) {
         }
         total += s.strings;
         if (s.bad) bad++;
-        printf("  widget %d %-8s \"%s\": %ld strings (%s), ink x %d..%d y %d..%d of %dx%d%s%s\n", i, MNAME[w->metric], w->fmt,
+        printf("  widget %d %-8s \"%s\": %ld strings (%s), ink x %d..%d y %d..%d of %dx%d%s%s\n", i, mname(w->metric), w->fmt,
                s.strings, how, s.ext.x0, s.ext.x1, s.ext.y0, s.ext.y1, b.reg[w->region].w, LAND_H,
                s.bad ? "  COUNTEREXAMPLE: " : "", s.bad ? s.first : "");
     }
@@ -544,26 +552,31 @@ static int cmd_size(const char *dir) {
         }
     }
     /* candidate metric vectors */
-    struct metrics c[8]; int nc = 0;
-    for (int k = 0; k < N_WORST; k++) sample_worst(&c[nc++], k); /* what arc-panel check sizes */
+    struct metrics c[MAX_WORST + 4];
+    int nc = worst_vectors(&b, c), nworst = nc; /* what arc-panel check sizes */
     struct metrics hi = {0}, lo = {0}, ink = {0};
-    for (int i = 0; i < M_COUNT; i++) { hi.v[i] = DOM_HI[i]; lo.v[i] = DOM_LO[i]; ink.v[i] = ink_worst[i] >= 0 ? ink_worst_v[i] : DOM_HI[i]; }
+    for (int i = 0; i < M_COUNT + b.nsrc; i++) {
+        hi.v[i] = dom_hi(&b, i); lo.v[i] = dom_lo(&b, i);
+        ink.v[i] = ink_worst[i] >= 0 ? ink_worst_v[i] : dom_hi(&b, i);
+    }
     hi.now = lo.now = 1796958000;
     struct tm tm; time_t day = ink_worst_day_ink >= 0 ? ink_worst_day : 1796958000;
     localtime_r(&day, &tm); tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = (int)ink_worst_min; tm.tm_isdst = -1;
     ink.now = mktime(&tm);
     c[nc++] = hi; c[nc++] = lo; c[nc++] = ink;
-    struct metrics nan_ = ink; nan_.v[M_TEMP] = NAN; c[nc++] = nan_;
+    struct metrics nan_ = ink; nan_.v[M_TEMP] = NAN; /* unavailable: the missing texts */
+    for (int i = 0; i < b.nsrc; i++) nan_.v[M_COUNT + i] = NAN;
+    c[nc++] = nan_;
     {
         char when[64]; struct tm wt; localtime_r(&ink.now, &wt); strftime(when, sizeof when, "%a %d %b %Y %H:%M:%S", &wt);
         printf("  most-ink vector:");
-        for (int i = 0; i < M_CLOCK; i++) printf(" %s=%g", MNAME[i], ink.v[i]);
+        for (int i = 0; i < M_COUNT + b.nsrc; i++) if (i != M_CLOCK && i != M_DATE) printf(" %s=%g", mname(i), ink.v[i]);
         printf(" time=%s\n", when);
     }
     size_t worst_stats = 0, at_worst_vec = 0, sw = 0;
     for (int k = 0; k < nc; k++) {
         size_t s = stats_scan_for(&b, &c[k]);
-        if (k < N_WORST && s > sw) sw = s;
+        if (k < nworst && s > sw) sw = s;
         if (s > worst_stats) { worst_stats = s; at_worst_vec = k; }
     }
     /* noise envelope: every text widget's widest ink box filled with random pixels, rings and bars full */
@@ -786,6 +799,146 @@ static int cmd_fuzz(const char *src, long iters, unsigned seed) {
     return 0;
 }
 
+/* -------------------------------------------------------------- sources */
+
+static void write_file(const char *p, const char *text) {
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, text, strlen(text)) != (ssize_t)strlen(text)) die(p);
+    close(fd);
+}
+
+static int widget_of(const struct bundle *b, int metric, int type) {
+    for (int i = 0; i < b->nwid; i++) if (b->wid[i].metric == metric && b->wid[i].type == type) return i;
+    return -1;
+}
+
+static int cmd_sources(const char *dir, const char *paths) {
+    char first[256] = "";
+    long cases = 0, bad = 0;
+    /* 1. the path rule, from the list the builder test reads too */
+    FILE *f = fopen(paths, "r");
+    if (!f) die(paths);
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#') continue;
+        line[strcspn(line, "\n")] = 0;
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = 0;
+        int want = !strcmp(line, "ok"), got = source_path_ok(tab + 1);
+        cases++;
+        if (want != got && !bad++) snprintf(first, sizeof first, "\"%s\": player says %s, list says %s", tab + 1, got ? "ok" : "bad", line);
+    }
+    fclose(f);
+    PROP("source-path-rule", bad == 0 && cases > 20, "%ld paths from tests/inv/source_paths.txt (relative, empty, '.', '..', '//', trailing '/', spaces, control, non-ASCII, 128 bytes): source_path_ok judges each as listed, as the builder does%s%s",
+         cases, bad ? "; first: " : "", first);
+
+    /* 2. the reader: texts built from known tokens, the expected number known by construction */
+    cases = 0; bad = 0; first[0] = 0;
+    static const char *const words[] = {"some", "total", "Inter", "face", "bytes", "x", "MemTotal", "kB", "=", "_", "|", "eth:x"}; /* no word contains a key */
+    static const char *const keys[] = {"avg10=", "MemAvailable:", "lo:", "cpu ", "capacity"};
+    static const char *const seps[] = {" ", "  ", "\t", "\n", ", ", "/", ":"};
+    for (int it = 0; it < 100000; it++) {
+        char text[2048], tok[64][32], *p = text;
+        int nt = 1 + rnd() % 30, keyat = rnd() % 4 ? (int)(rnd() % nt) : -1, isnum[64];
+        const char *key = rnd() % 5 ? keys[rnd() % 5] : "";
+        for (int k = 0; k < nt; k++) {
+            if (k == keyat && *key) { p += sprintf(p, "%s", key); if (rnd() % 2) p += sprintf(p, "%s", seps[rnd() % 2]); }
+            if (rnd() % 2) { /* a number: [-+]digits[.digits], at most 15 digits */
+                char *t = tok[k];
+                if (rnd() % 6 == 0) *t++ = rnd() % 2 ? '-' : '+';
+                int nd = 1 + rnd() % 12, dot = rnd() % 2 ? (int)(rnd() % nd) + 1 : 0;
+                for (int d = 0; d < nd; d++) { if (d == dot && dot) *t++ = '.'; *t++ = (char)('0' + rnd() % 10); }
+                *t = 0; isnum[k] = 1;
+            } else { snprintf(tok[k], sizeof tok[k], "%s", words[rnd() % 12]); isnum[k] = 0; }
+            p += sprintf(p, "%s%s", tok[k], seps[rnd() % 7]);
+        }
+        *p = 0;
+        int field = rnd() % 4;
+        /* expected: numbers after the key's first occurrence (the key is inserted before token keyat) */
+        double want = NAN;
+        if (!*key || keyat >= 0) {
+            int from = *key ? keyat : 0, seen = 0;
+            if (*key && strstr(text, key) != strstr(text, key)) from = 0; /* never */
+            for (int k = from; k < nt; k++) if (isnum[k] && seen++ == field) { want = strtod(tok[k], NULL); break; }
+        }
+        if (*key && keyat < 0) want = NAN; /* the key is not in the text */
+        double got = source_number(text, key, field);
+        cases++;
+        if (!((isnan(want) && isnan(got)) || (!isnan(got) && !memcmp(&want, &got, sizeof got))) && !bad++)
+            snprintf(first, sizeof first, "key \"%s\" field %d in \"%.120s\": got %g, want %g", key, field, text, got, want);
+    }
+    PROP("source-read", bad == 0, "%ld texts of words, numbers and separators with a key placed at a known token (or absent): source_number returns the field-th number after the key's first occurrence, NAN without the key or the number%s%s",
+         cases, bad ? "; first: " : "", first);
+
+    /* 3. sampling the fixture's sources from files this test writes */
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("source-sample", 0, "bundle did not load"); return 0; }
+    char tmp[] = "/tmp/srcXXXXXX", pth[MAX_SOURCES][PATH_MAX];
+    if (!mkdtemp(tmp)) die("mkdtemp");
+    for (int i = 0; i < b.nsrc; i++) {
+        if (b.src[i].fd >= 0) close(b.src[i].fd);
+        b.src[i].fd = -1; b.src[i].have = 0;
+        snprintf(pth[i], sizeof pth[i], "%s/s%d", tmp, i);
+        snprintf(b.src[i].path, sizeof b.src[i].path, "%s", pth[i]);
+    }
+    /* fixture order: load, pressure, rx, battery, drift */
+    enum { LOAD, PRESSURE, RX, BATTERY, DRIFT };
+    char t[48], why[512] = ""; int ok = 1;
+#define EXPECT(metric, type, want) do { int wi_ = widget_of(&b, M_COUNT + (metric), type); widget_text(&b.wid[wi_], &m, t, sizeof t); \
+        if (strcmp(t, want)) { ok = 0; if (!why[0]) snprintf(why, sizeof why, "%s: \"%s\", want \"%s\"", #metric, t, want); } } while (0)
+    sample_sources(&b, &m); /* no file yet: every source unavailable */
+    EXPECT(LOAD, W_TEXT, "--"); EXPECT(BATTERY, W_TEXT, "no bat"); EXPECT(RX, W_TEXT, "--");
+    write_file(pth[LOAD], "99.5 0.58 0.59 1/389 12345\n");            /* clamped to the range [0, 64] */
+    write_file(pth[PRESSURE], "some avg10=12.50 avg60=3.00 total=5\n");
+    write_file(pth[RX], "Inter-|\n face |\n    lo: 1000 10 0 0 0 0 0 0 1000 10\n  eth0: 7 7\n");
+    write_file(pth[BATTERY], "42\n");
+    write_file(pth[DRIFT], "1000.5 3000.25\n");                       /* 1000.5 * -0.001 + 50 */
+    sample_sources(&b, &m); /* files appear: opened again, read */
+    EXPECT(LOAD, W_TEXT, "64.00 load"); EXPECT(PRESSURE, W_TEXT, "13%"); EXPECT(BATTERY, W_TEXT, "42% bat"); EXPECT(DRIFT, W_TEXT, "+49.0");
+    EXPECT(RX, W_TEXT, "--"); /* a counter's first reading has no rate yet */
+    struct timespec t0 = b.src[RX].prev_t;
+    usleep(100000);
+    write_file(pth[RX], "    lo: 126000 10 0 0 0 0 0 0 1000 10\n");
+    sample_sources(&b, &m);
+    struct timespec t1 = b.src[RX].prev_t;
+    double dt = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9, want = (126000.0 - 1000.0) / dt * 8e-6;
+    if (m.v[M_COUNT + RX] != want) { ok = 0; if (!why[0]) snprintf(why, sizeof why, "rx rate %g, want %g", m.v[M_COUNT + RX], want); }
+    write_file(pth[RX], "    lo: 5 10\n"); /* the counter went back (interface reset): 0 */
+    sample_sources(&b, &m);
+    EXPECT(RX, W_TEXT, "    0.0 Mb/s");
+    unlink(pth[BATTERY]); /* the file goes away: the open fd still reads; a new open after an error would not */
+    write_file(pth[PRESSURE], "full avg60=1\n"); /* the key is gone */
+    sample_sources(&b, &m);
+    EXPECT(PRESSURE, W_TEXT, "--");
+    for (int i = 0; i < b.nsrc; i++) unlink(pth[i]);
+    rmdir(tmp);
+    PROP("source-sample", ok, "the sources fixture over files this test writes: absent file -> the widget's missing text, the file appearing -> read on the next sample, key and field, clamp to range, scale and offset, a counter's rate per second (none on its first reading, 0 when it goes back), a key that disappears -> missing%s%s",
+         ok ? "" : "; ", why);
+
+    /* 4. a bundle of the previous version is refused, saying so */
+    char old[] = "/tmp/oldXXXXXX", pb[PATH_MAX], msg[512] = "";
+    if (!mkdtemp(old)) die("mkdtemp");
+    size_t n; unsigned char *raw = slurp_at(dir, "panel.bin", &n);
+    raw[4] = 3; raw[5] = 0;
+    snprintf(pb, sizeof pb, "%s/panel.bin", old);
+    int fd = open(pb, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, raw, n) != (ssize_t)n) die(pb);
+    close(fd); free(raw);
+    int err = tmpfd(), saved = dup(2);
+    dup2(err, 2);
+    static struct bundle ob;
+    int refused = load_bundle(old, &ob) != 0;
+    dup2(saved, 2); close(saved);
+    ssize_t k = pread(err, msg, sizeof msg - 1, 0);
+    msg[k > 0 ? k : 0] = 0; msg[strcspn(msg, "\n")] = 0;
+    close(err); unlink(pb); rmdir(old);
+    PROP("old-bundle-refused", refused && strstr(msg, "panel.bin has version 3 (this player reads 4; rebuild the theme)"),
+         "a version-3 panel.bin is refused: \"%s\"", msg);
+    return 0;
+}
+
 /* -------------------------------------------------------------- textfmt */
 
 static const char *pick(const char *const *a, size_t n) { return a[rnd() % n]; }
@@ -931,10 +1084,11 @@ int main(int argc, char **argv) {
     else if (argc >= 2 && !strcmp(argv[1], "splice")) cmd_splice();
     else if (argc >= 3 && !strcmp(argv[1], "anim")) cmd_anim(argv[2]);
     else if (argc >= 3 && !strcmp(argv[1], "text")) cmd_text(argv[2]);
-    else if (argc >= 3 && !strcmp(argv[1], "size")) cmd_size(argv[2]);
+    else if (argc >= 3 && !strcmp(argv[1], "size")) { if (argc >= 4) prop_suffix = argv[3]; cmd_size(argv[2]); }
     else if (argc >= 2 && !strcmp(argv[1], "sample")) cmd_sample();
     else if (argc >= 2 && !strcmp(argv[1], "envelope")) cmd_envelope();
     else if (argc >= 3 && !strcmp(argv[1], "textfmt")) cmd_textfmt(argv[2]);
+    else if (argc >= 4 && !strcmp(argv[1], "sources")) cmd_sources(argv[2], argv[3]);
     else if (argc >= 4 && !strcmp(argv[1], "frame")) return cmd_frame(argv[2], argv[3]);
     else if (argc >= 5 && !strcmp(argv[1], "fuzz")) cmd_fuzz(argv[2], atol(argv[3]), (unsigned)atoi(argv[4]));
     else { fprintf(stderr, "usage: see the header\n"); return 2; }

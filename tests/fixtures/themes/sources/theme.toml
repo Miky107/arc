@@ -1,0 +1,122 @@
+# Test fixture: extends full with metric sources declared by the theme (panel.bin v4).
+# Exercises a plain number, a key, a field, a counter rate with scale, a negative
+# scale with offset, and a file that does not exist (its widget shows `missing`).
+# The invariants (tests/inv/panel_props.c sources) point the paths at files they write.
+extends = "../full/theme.toml"
+
+[panel.sources.load]
+path = "/proc/loadavg"          # "0.52 0.58 0.59 1/389 12345": the first number
+range = [0, 64]
+
+[panel.sources.pressure]
+path = "/proc/pressure/cpu"     # "some avg10=1.25 avg60=..."
+key = "avg10="
+range = [0, 100]
+
+[panel.sources.rx]
+path = "/proc/net/dev"
+key = "lo:"                     # received bytes of the loopback interface
+field = 0
+rate = true                     # bytes per second ...
+scale = 8e-6                    # ... as Mb/s
+range = [0, 100000]
+
+[panel.sources.battery]
+path = "/sys/class/power_supply/BAT0/capacity"   # absent in the test container
+range = [0, 100]
+
+[panel.sources.drift]
+path = "/proc/uptime"
+scale = -0.001
+offset = 50
+range = [-1000, 100]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "clock"
+format = "%H:%M"
+font = "clock"
+at = [520, 255]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "drift"
+format = "%+.1f"
+font = "label"
+at = [1120, 70]
+anchor = "ra"
+color = "#687896"
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "cpu"
+center = [250, 595]
+radius = 140
+width = 16
+track = "#1a243c"
+colors = ["#80b0e8", "#d6e4f8"]
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "pressure"
+center = [600, 595]
+radius = 140
+width = 16
+track = "#1a243c"
+colors = ["#ff9cc8", "#ff5a78"]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "pressure"
+format = "%d%%"
+font = "big"
+at = [600, 589]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "load"
+format = "%.2f load"
+font = "row"
+at = [1110, 850]
+anchor = "ra"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "battery"
+format = "%d%% bat"
+missing = "no bat"
+font = "row"
+at = [1110, 912]
+anchor = "rs"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+metric = "rx"
+at = [90, 960]
+size = [700, 24]
+track = "#1a243c"
+colors = ["#80b0e8", "#ff5a78"]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "rx"
+format = "%7.1f Mb/s"
+font = "row"
+at = [1110, 990]
+anchor = "rm"
+color = "#d6e4f8"

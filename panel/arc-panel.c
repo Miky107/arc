@@ -186,13 +186,28 @@ static uint32_t bsum(const unsigned char *p, size_t n) {
 enum { R_ANIM = 0, R_STATS = 1 };
 enum { W_TEXT = 0, W_RING = 1, W_BAR = 2 };
 enum { M_CPU, M_TEMP, M_RAM, M_DISK, M_NET_DOWN, M_NET_UP, M_UPTIME_H, M_CLOCK, M_DATE, M_COUNT };
+/* Metric sources a theme declares (panel.bin v4): widget metric M_COUNT + i reads
+ * source i. A number from a file: after the first occurrence of key (or from the
+ * start), skip `field` numbers; value = number * scale + offset, or for a counter
+ * (rate) its change per second, clamped to [lo, hi]. Unavailable (no file, no
+ * key, no number, first sample of a counter) is NAN: the widget shows `missing`. */
+#define MAX_SOURCES 8
+#define M_ALL (M_COUNT + MAX_SOURCES)
+#define SOURCE_REC (128 + 32 + 4 + 4 * 8)
+struct msource {
+    char path[128], key[32];
+    uint8_t field, rate;
+    double scale, offset, lo, hi;
+    int fd, have;            /* have: prev holds the last reading of a counter */
+    double prev; struct timespec prev_t;
+};
 enum { A_LEFT, A_MID, A_RIGHT };
 enum { V_ASC, V_MID, V_BASE };
 
 /* Glyph alpha and ring thresholds stay in the compact forms the builder writes
  * (run-length rows, per-row spans): checked whole at load, decoded per band. */
 #define GLYPH_W_MAX 1024
-#define BUNDLE_VERSION 3
+#define BUNDLE_VERSION 4
 struct glyph { uint32_t cp; int16_t adv, x0, y0; uint16_t w, h; const unsigned char *rle; uint32_t rle_len; };
 struct font { int present; int16_t ascent, descent; int n; struct glyph *g; };
 struct ringmap { int r; const unsigned char *spans; };
@@ -231,6 +246,7 @@ struct bundle {
     struct ringmap rings[MAX_RINGS];
     unsigned char *glyph_blob, *ring_blob;
     unsigned char hdr[HDR_CAP]; size_t hdr_len; uint32_t hdr_sum;
+    struct msource src[MAX_SOURCES]; int nsrc;
 };
 
 static void bundle_free(struct bundle *b) {
@@ -240,6 +256,7 @@ static void bundle_free(struct bundle *b) {
         free(r->offs); free(r->sums); free(r->scan); free(r->bands);
     }
     for (int i = 0; i < MAX_FONTS; i++) free(b->fonts[i].g);
+    for (int i = 0; i < b->nsrc; i++) if (b->src[i].fd >= 0) close(b->src[i].fd);
     free(b->glyph_blob); free(b->ring_blob);
     memset(b, 0, sizeof *b);
 }
@@ -403,6 +420,39 @@ static int load_strips(struct bundle *b, struct region *r, const char *name) {
     return 0;
 }
 
+/* A source path: absolute, printable ASCII without spaces, at most 127 bytes, no
+ * empty, "." or ".." component (the builder's source_path_error, same rule). */
+static int source_path_ok(const char *p) {
+    size_t n = strnlen(p, 128);
+    if (n == 0 || n > 127 || p[0] != '/' || n == 1) return 0;
+    for (size_t i = 0; i < n; i++) if (p[i] < 0x21 || p[i] > 0x7E) return 0;
+    for (const char *c = p + 1;;) { /* each component after a '/' */
+        const char *e = strchr(c, '/');
+        size_t len = e ? (size_t)(e - c) : strlen(c);
+        if (len == 0 || (len == 1 && c[0] == '.') || (len == 2 && c[0] == '.' && c[1] == '.')) return 0;
+        if (!e) return 1;
+        c = e + 1;
+    }
+}
+
+static int is_digit(char c) { return c >= '0' && c <= '9'; }
+
+/* The number a source reads from text: after the first occurrence of key (from
+ * the start when key is ""), skip `field` numbers ([-+]digits[.digits]) and read
+ * the next; NAN when the key or the number is not there. */
+static double source_number(const char *text, const char *key, int field) {
+    const char *p = text;
+    if (*key) { if (!(p = strstr(text, key))) return NAN; p += strlen(key); }
+    for (int k = 0;; k++) {
+        while (*p && !is_digit(*p) && !((*p == '-' || *p == '+') && is_digit(p[1]))) p++;
+        if (!*p) return NAN;
+        const char *e;
+        double v = parse_dec(p, &e);
+        if (k == field) return v;
+        p = e;
+    }
+}
+
 static int load_bundle(const char *path, struct bundle *b) {
     memset(b, 0, sizeof *b);
     for (int i = 0; i < MAX_REGIONS; i++) b->reg[i].fd = -1;
@@ -452,8 +502,29 @@ static int load_bundle(const char *path, struct bundle *b) {
         RD(w->a, q, 3); RD(w->b, q, 3); RD(w->lo, q, 2); RD(w->hi, q, 2);
         RD(w->fmt, q, 32); RD(w->missing, q, 8);
         w->fmt[31] = 0; w->missing[7] = 0;
-        if (w->region >= nr || b->reg[w->region].kind != R_STATS || w->metric >= M_COUNT) { fail("bad widget", NULL); goto out; }
+        if (w->region >= nr || b->reg[w->region].kind != R_STATS) { fail("bad widget", NULL); goto out; }
     }
+    if (q + 1 > end) { fail("truncated", "panel.bin"); goto out; }
+    uint8_t ns; RD(ns, q, 1);
+    if (ns > MAX_SOURCES) { fail("too many metric sources", NULL); goto out; }
+    for (int i = 0; i < ns; i++) {
+        struct msource *s = &b->src[i];
+        if (end - q < SOURCE_REC) { fail("truncated", "panel.bin"); goto out; }
+        RD(s->path, q, 128); RD(s->key, q, 32); RD(s->field, q, 1); RD(s->rate, q, 1); q += 2;
+        RD(s->scale, q, 8); RD(s->offset, q, 8); RD(s->lo, q, 8); RD(s->hi, q, 8);
+        s->fd = -1;
+        b->nsrc = i + 1;
+        if (s->path[127] || !source_path_ok(s->path)) { s->path[127] = 0; fail("metric source path refused (absolute, no spaces, '.' or '..', at most 127 bytes)", s->path); goto out; }
+        int key_ok = !s->key[31];
+        for (int k = 0; key_ok && s->key[k]; k++) key_ok = s->key[k] >= 0x20 && s->key[k] <= 0x7E;
+        if (!key_ok || s->rate > 1 || !isfinite(s->scale) || !isfinite(s->offset) || !isfinite(s->lo) || !isfinite(s->hi) || !(s->lo < s->hi)) {
+            fail("bad metric source", s->path); goto out;
+        }
+        s->fd = open(s->path, O_RDONLY | O_CLOEXEC); /* may not exist yet: retried every sample */
+    }
+    if (q != end) { fail("trailing bytes in", "panel.bin"); goto out; }
+    for (int i = 0; i < nw; i++)
+        if (b->wid[i].metric >= M_COUNT + ns) { fail("widget names a metric source the bundle lacks", NULL); goto out; }
     if (load_glyphs(b) || load_rings(b)) goto out;
     for (int i = 0; i < nw; i++) {
         struct widget *w = &b->wid[i];
@@ -485,7 +556,7 @@ out:
 
 /* ------------------------------ live metrics ------------------------------ */
 
-struct metrics { double v[M_COUNT]; time_t now; };
+struct metrics { double v[M_ALL]; time_t now; };
 static int fd_stat = -1, fd_mem = -1, fd_net = -1, fd_up = -1, fd_temp = -1;
 static unsigned long long prev_busy, prev_total, prev_rx, prev_tx;
 static struct timespec prev_net_t;
@@ -567,6 +638,86 @@ static void sample(struct metrics *m) {
     read0(fd_up);
     m->v[M_UPTIME_H] = parse_dec(rbuf, NULL) / 3600.0;
     m->now = time(NULL);
+}
+
+static double clamp_to(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* The bundle's metric sources into m->v[M_COUNT..]: one pread each; a missing
+ * file is opened again next time, a read error closes it. */
+static void sample_sources(struct bundle *b, struct metrics *m) {
+    for (int i = 0; i < b->nsrc; i++) {
+        struct msource *s = &b->src[i];
+        double v = NAN;
+        if (s->fd < 0) s->fd = open(s->path, O_RDONLY | O_CLOEXEC);
+        ssize_t n = s->fd < 0 ? -1 : pread(s->fd, rbuf, sizeof rbuf - 1, 0);
+        if (n < 0 && s->fd >= 0) { close(s->fd); s->fd = -1; }
+        double raw = NAN;
+        if (n >= 0) { rbuf[n] = 0; raw = source_number(rbuf, s->key, s->field); }
+        if (s->rate) {
+            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+            double dt = (now.tv_sec - s->prev_t.tv_sec) + (now.tv_nsec - s->prev_t.tv_nsec) / 1e9;
+            if (!isnan(raw) && s->have && dt > 0) v = raw >= s->prev ? (raw - s->prev) / dt : 0; /* a counter reset reads 0 */
+            s->have = !isnan(raw); s->prev = raw; s->prev_t = now;
+        } else v = raw;
+        m->v[M_COUNT + i] = isnan(v) ? NAN : clamp_to(v * s->scale + s->offset, s->lo, s->hi);
+    }
+}
+
+/* The ink of a glyph: its alpha summed (the size check's measure of a string). */
+static uint32_t glyph_ink(const struct glyph *g) {
+    unsigned char a[GLYPH_W_MAX];
+    const unsigned char *q = g->rle, *end = q + g->rle_len;
+    uint32_t ink = 0;
+    for (int y = 0; y < g->h; y++) {
+        q = rle_row(q, end, g->w, a);
+        for (int x = 0; x < g->w; x++) ink += a[x];
+    }
+    return ink;
+}
+
+static void widget_text(const struct widget *w, const struct metrics *m, char *out, size_t n);
+
+/* Candidates for the most ink a source's widgets can show, for check, by class so
+ * that every source takes the same class in one vector: 0 unavailable (the missing
+ * text), 1 the top of the range, 2 the bottom, 3 a full ring or bar (100), then for
+ * each text widget the value whose text has the most ink, found the way tests/inv
+ * (panel_props text) finds it: every printable value of the range at the format's
+ * precision, sampled when there are more than 4 million. */
+#define SOURCE_CANDS (4 + MAX_WIDGETS)
+static int source_candidates(const struct bundle *b, int si, double *c) {
+    const struct msource *s = &b->src[si];
+    int n = 0;
+    c[n++] = NAN; c[n++] = s->hi; c[n++] = s->lo; c[n++] = clamp_to(100, s->lo, s->hi);
+    for (int i = 0; i < b->nwid; i++) {
+        const struct widget *w = &b->wid[i];
+        if (w->metric != M_COUNT + si || w->type != W_TEXT) continue;
+        int p = 0;
+        if (w->conv == 'f') {
+            const char *q = strchr(w->fmt, '%');
+            while (q && q[1] == '%') q = strchr(q + 2, '%');
+            struct tf_spec sp;
+            if (q && tf_spec_parse(q + 1, &sp)) p = sp.prec < 0 ? 6 : sp.prec;
+        }
+        const struct font *f = &b->fonts[w->ref];
+        uint32_t ink[128] = {0}; /* ASCII glyph inks: numbers print only ASCII besides the format's literals */
+        for (int k = 0; k < f->n; k++) if (f->g[k].cp < 128) ink[f->g[k].cp] = glyph_ink(&f->g[k]);
+        double scale = 1;
+        for (int k = 0; k < p; k++) scale *= 10; /* exact: 10^p, p <= 9 */
+        long lo = (long)ceil(s->lo * scale), hi = (long)floor(s->hi * scale), steps = hi - lo + 1;
+        long stride = steps > 4000000 ? steps / 4000000 + 1 : 1, best_ink = -1;
+        double best = s->hi;
+        struct metrics m = {0};
+        for (long k = lo; k <= hi; k += stride) {
+            char t[48];
+            m.v[M_COUNT + si] = k / scale;
+            widget_text(w, &m, t, sizeof t);
+            long sum = 0;
+            for (const char *q = t; *q;) { uint32_t cp = utf8_next(&q); if (cp < 128) sum += ink[cp]; else { const struct glyph *g = find_glyph(f, cp); if (g) sum += glyph_ink(g); } }
+            if (sum > best_ink) { best_ink = sum; best = k / scale; }
+        }
+        c[n++] = best;
+    }
+    return n;
 }
 
 /* Worst cases for the size check: candidates for the most ink a widget can show over the
@@ -1134,13 +1285,33 @@ static int write_once(struct bundle *b, const char *out) {
     return 0;
 }
 
+
+/* The metric vectors check sizes the stats strips with: each of sample_worst's,
+ * with every source at each candidate class in turn (a source with fewer classes
+ * keeps its last). Without sources, sample_worst's alone. tests/inv (panel_props
+ * size) compares the largest with an adversarial sweep. */
+#define MAX_WORST (N_WORST * SOURCE_CANDS)
+static int worst_vectors(const struct bundle *b, struct metrics *c) {
+    double cand[MAX_SOURCES][SOURCE_CANDS];
+    int ncand[MAX_SOURCES], classes = 1, n = 0;
+    for (int i = 0; i < b->nsrc; i++) if ((ncand[i] = source_candidates(b, i, cand[i])) > classes) classes = ncand[i];
+    for (int k = 0; k < N_WORST; k++)
+        for (int j = 0; j < classes; j++, n++) {
+            memset(&c[n], 0, sizeof c[n]);
+            sample_worst(&c[n], k);
+            for (int i = 0; i < b->nsrc; i++) c[n].v[M_COUNT + i] = cand[i][j < ncand[i] ? j : ncand[i] - 1];
+        }
+    return n;
+}
+
 static int check(const char *dir) {
     static struct bundle b;
     if (load_bundle(dir, &b)) return 1;
     size_t stats = 0; /* the largest stats strip over the worst-case candidates */
-    for (int k = 0; k < N_WORST; k++) {
-        struct metrics m = {0};
-        sample_worst(&m, k);
+    struct metrics c[MAX_WORST];
+    int nc = worst_vectors(&b, c);
+    for (int k = 0; k < nc; k++) {
+        struct metrics m = c[k];
         if (prime(&b, &m)) return 1;
         size_t s = 0;
         for (int i = 0; i < b.nreg; i++) if (b.reg[i].kind == R_STATS) s += b.reg[i].scan_len;
@@ -1190,12 +1361,17 @@ static int run(int argc, char **argv) {
     struct bundle *b = &bundles[0], *spare = &bundles[1];
     open_sources();
     struct metrics m = {0};
-    if (fixed) {
+    if (load_bundle(dir, b)) return 1;
+    if (fixed) { /* V,..(9),EPOCH[,S1,..]: a source without a value is unavailable */
         const char *e = fixed;
         for (int k = 0; k < M_COUNT; k++) m.v[k] = parse_dec(e, &e), e += *e == ',';
-        m.now = (time_t)parse_int(e, NULL);
-    } else { sample(&m); usleep(200000); sample(&m); }
-    if (load_bundle(dir, b) || prime(b, &m)) return 1;
+        m.now = (time_t)parse_int(e, &e);
+        for (int i = 0; i < b->nsrc; i++) {
+            if (*e == ',') m.v[M_COUNT + i] = clamp_to(parse_dec(e + 1, &e), b->src[i].lo, b->src[i].hi);
+            else m.v[M_COUNT + i] = NAN;
+        }
+    } else { sample(&m); sample_sources(b, &m); usleep(200000); sample(&m); sample_sources(b, &m); }
+    if (prime(b, &m)) return 1;
     if (once) return write_once(b, once);
 
     unsigned width = 0;
@@ -1214,7 +1390,7 @@ static int run(int argc, char **argv) {
     while (!stopping) {
         if (reload) {
             reload = 0;
-            if (load_bundle(dir, spare) == 0 && prime(spare, &m) == 0) {
+            if (load_bundle(dir, spare) == 0 && (sample_sources(spare, &m), prime(spare, &m) == 0)) {
                 struct bundle *old = b; b = spare; spare = old;
                 bundle_free(spare);
                 set_brightness(b->brightness);
@@ -1243,6 +1419,7 @@ static int run(int argc, char **argv) {
         if (since(&last_sample, &now) >= 1.0) {
             last_sample = now;
             sample(&m);
+            sample_sources(b, &m);
             detect_changes(b, &m);
             if (render_dirty(b, &m)) return 1;
         }

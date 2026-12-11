@@ -11,10 +11,10 @@ if ! docker image inspect "$img" >/dev/null 2>&1; then
   printf 'FROM --platform=linux/amd64 arc-build:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 systemd >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
     | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
 fi
-for p in full dim aurora; do [ -f "$here/build/test/profiles/$p/panel/panel.bin" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
+for p in full dim aurora sources; do [ -f "$here/build/test/profiles/$p/panel/panel.bin" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
@@ -35,6 +35,8 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   run ./pp sample
   run ./pp envelope
   run ./pp textfmt glibc
+  run ./pp sources build/test/profiles/sources/panel tests/inv/source_paths.txt
+  ./pp size build/test/profiles/sources/panel -sources 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true
   if ! ASAN_OPTIONS=detect_leaks=0 ./ppa fuzz $W 3000 1 2> fz.err | grep -E "^(PASS|FAIL)"; then
     echo "FAIL load-refuses-malformed $(grep CASE fz.err | tail -1 | cut -c6-): $(grep -m1 -E "ERROR: AddressSanitizer|runtime error" fz.err | sed "s/^.*ERROR: //;s/ on address.*//") at $(grep -m1 -E "#1 .* in " fz.err | sed "s/.* in //;s|tests/inv/../../||")"
   fi

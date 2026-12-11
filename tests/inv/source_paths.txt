@@ -1,0 +1,30 @@
+# Metric source paths and whether a bundle may name them (builder and player apply the same rule).
+# Format: verdict, one tab, the path (to the end of the line).
+ok	/proc/loadavg
+ok	/sys/class/power_supply/BAT0/capacity
+ok	/proc/pressure/cpu
+ok	/run/user/1000/weather.txt
+ok	/a
+ok	/proc/net/dev
+ok	/sys/class/hwmon/hwmon2/temp1_input
+ok	/x/.hidden
+ok	/x/..y
+ok	/x/y..z
+ok	/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+bad	
+bad	/
+bad	proc/loadavg
+bad	./x
+bad	~/x
+bad	/proc//loadavg
+bad	/proc/loadavg/
+bad	/proc/./loadavg
+bad	/proc/../etc/shadow
+bad	/..
+bad	/.
+bad	/a/b/..
+bad	/with space
+bad	/tab	here
+bad	/café
+bad	/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+bad	//proc/loadavg
