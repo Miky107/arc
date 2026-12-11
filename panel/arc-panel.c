@@ -20,6 +20,8 @@
  *   arc-panel check  DIR            worst-case frame size against the 260 KB budget
  *   arc-panel off   [--usb VID:PID]... [--screen P]... [--lock FILE]
  *                                   screens off, except those a player drives
+ *   arc-panel info  [--usb VID:PID]... [--screen P]...
+ *                                   what each screen is and answers (read only: device info)
  *
  * Idle screens: once run has its screen, it turns off every other screen of the
  * same USB id that no player drives (--keep-others leaves them as they are).
@@ -1459,13 +1461,13 @@ static void advance(struct bundle *b) {
 /* ---------------------------------- panel ---------------------------------- */
 
 static int tty = -1, fake_port; /* fake_port: --port names a regular file (tests) */
-static int soft_io, io_failed;   /* soft_io: a write error marks io_failed instead of ending the player (another screen) */
+static int soft_io, io_failed, io_errno; /* soft_io: a write error marks io_failed (errno in io_errno) instead of ending the player (another screen) */
 
 static void write_all(const void *p, size_t n) {
     const unsigned char *c = p;
     while (n && !io_failed) {
         ssize_t w = write(tty, c, n);
-        if (w < 0) { if (errno == EINTR) continue; if (soft_io) { io_failed = 1; return; } die("write"); }
+        if (w < 0) { if (errno == EINTR) continue; if (soft_io) { io_failed = 1; io_errno = errno; return; } die("write"); }
         c += w; n -= w;
     }
 }
@@ -1556,20 +1558,25 @@ static void screen_off(void) {
  * panel and a 428x142 strip), so /dev/serial/by-id names only one of them. A
  * screen is chosen by what it reports: device info (0x06) answers JSON with its
  * width, height and whether the display is on. */
-struct panel_info { int answered, w, h, on; };
+struct panel_info { int answered, w, h, on, known; }; /* known: the answer names the display state */
 
 static int json_int(const char *j, const char *key) {
     const char *p = strstr(j, key);
     return p ? (int)parse_int(p + strlen(key), NULL) : -1;
 }
 
-static void raw_tty(int fd) {
+/* Why the last claim_port failed ("open: Permission denied"), for the off step's report. */
+static char claim_err[128];
+static int claim_fail(const char *what) { join(claim_err, sizeof claim_err, what, ": ", strerror(errno), NULL); return -1; }
+
+static int raw_tty(int fd) {
     struct termios t;
-    if (tcgetattr(fd, &t) < 0) die("tcgetattr");
+    if (tcgetattr(fd, &t) < 0) return claim_fail("tcgetattr");
     cfmakeraw(&t);
     t.c_cflag |= CLOCAL | CREAD;
     cfsetspeed(&t, B115200); /* ignored by CDC-ACM */
-    if (tcsetattr(fd, TCSANOW, &t) < 0) die("tcsetattr");
+    if (tcsetattr(fd, TCSANOW, &t) < 0) return claim_fail("tcsetattr");
+    return 0;
 }
 
 /* Give a port back: drop exclusive mode first, or it outlives this close.
@@ -1585,43 +1592,77 @@ static void close_tty(void) {
  * driven screen), -1 when it cannot be opened. */
 #define PORT_BUSY (-2)
 static int claim_port(const char *port) {
+    claim_err[0] = 0;
     int fd = open(port, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (fd < 0) return errno == EBUSY ? PORT_BUSY : -1; /* EBUSY: TIOCEXCL held elsewhere */
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) { int busy = errno == EWOULDBLOCK; close(fd); return busy ? PORT_BUSY : -1; }
-    if (isatty(fd) && ioctl(fd, TIOCEXCL) < 0) { close(fd); return -1; }
-    if (isatty(fd)) raw_tty(fd);
+    if (fd < 0) return errno == EBUSY ? PORT_BUSY : claim_fail("open"); /* EBUSY: TIOCEXCL held elsewhere */
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int busy = errno == EWOULDBLOCK;
+        if (!busy) claim_fail("flock");
+        close(fd);
+        return busy ? PORT_BUSY : -1;
+    }
+    if (isatty(fd) && (ioctl(fd, TIOCEXCL) < 0 ? claim_fail("TIOCEXCL") : raw_tty(fd)) < 0) { close(fd); return -1; }
     return fd;
 }
 
-/* Ask the screen open on tty for device info (0x06) and read the reply. */
-static struct panel_info ask_info(void) {
-    struct panel_info in = {0, -1, -1, 0};
-    control(0x06, NULL, 0); /* device info, as the vendor app does before live mode */
-    char rep[2048];
+/* Read what the screen sends: up to first_ms for the first byte, then until it
+ * has been quiet for quiet_ms (or buf is full). Bytes read; *first: ms to the first. */
+static size_t read_reply(unsigned char *buf, size_t cap, int first_ms, int quiet_ms, long *first) {
     size_t got = 0;
     struct pollfd pfd = {tty, POLLIN, 0};
-    for (int wait = 1000;;) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (first) *first = -1;
+    for (int wait = first_ms; got < cap;) {
         int pr = poll(&pfd, 1, wait);
         if (pr < 0 && errno == EINTR && !stopping) continue;
         if (pr <= 0 || !(pfd.revents & POLLIN)) break;
-        ssize_t n = read(tty, rep + got, sizeof rep - 1 - got);
+        ssize_t n = read(tty, buf + got, cap - got);
         if (n <= 0) break;
+        if (!got && first) { clock_gettime(CLOCK_MONOTONIC, &t1); *first = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000; }
         got += (size_t)n;
-        if (got == sizeof rep - 1) break;
-        wait = 50;
+        wait = quiet_ms;
     }
-    rep[got] = 0;
-    for (size_t i = 0; i < got; i++) if (!rep[i]) rep[i] = ' '; /* binary frame header */
-    in.answered = got > 0;
+    return got;
+}
+
+/* The last device-info answer, as it came (the off step reports it). */
+static unsigned char info_rep[2048];
+static size_t info_len;
+
+/* Ask the screen open on tty for device info (0x06) and read the reply. */
+static struct panel_info ask_info(void) {
+    struct panel_info in = {0, -1, -1, 0, 0};
+    control(0x06, NULL, 0); /* device info, as the vendor app does before live mode */
+    info_len = read_reply(info_rep, sizeof info_rep - 1, 1000, 50, NULL);
+    char rep[sizeof info_rep];
+    memcpy(rep, info_rep, info_len);
+    rep[info_len] = 0;
+    for (size_t i = 0; i < info_len; i++) if (!rep[i]) rep[i] = ' '; /* binary frame header */
+    in.answered = info_len > 0;
     in.w = json_int(rep, "\"width\":");
     in.h = json_int(rep, "\"height\":");
-    in.on = !strstr(rep, "\"diplay_on\":false") && !strstr(rep, "\"display_on\":false");
+    int off = strstr(rep, "\"diplay_on\":false") || strstr(rep, "\"display_on\":false");
+    in.known = off || strstr(rep, "\"diplay_on\":true") || strstr(rep, "\"display_on\":true");
+    in.on = !off;
     return in;
+}
+
+/* n bytes as text: printable ASCII as is, the rest as \xNN; cut to fit cap. */
+static char *shown(char *out, size_t cap, const unsigned char *b, size_t n) {
+    size_t k = 0;
+    for (size_t i = 0; i < n && k + 8 < cap; i++) {
+        if (b[i] >= 0x20 && b[i] < 0x7f && b[i] != '\\') out[k++] = (char)b[i];
+        else { out[k++] = '\\'; out[k++] = 'x'; out[k++] = "0123456789abcdef"[b[i] >> 4]; out[k++] = "0123456789abcdef"[b[i] & 15]; }
+        if (k + 8 >= cap && i + 1 < n) { out[k++] = '.'; out[k++] = '.'; out[k++] = '.'; break; }
+    }
+    out[k] = 0;
+    return out;
 }
 
 /* Open a port as the panel and ask for device info; tty stays open (and held). */
 static struct panel_info query(const char *port) {
-    struct panel_info in = {0, -1, -1, 0};
+    struct panel_info in = {0, -1, -1, 0, 0};
     tty = claim_port(port);
     if (tty < 0) { tty = -1; return in; }
     write_all(CLEAR, sizeof CLEAR);
@@ -1679,7 +1720,7 @@ static void hongtai_open(const struct device *d, const char *port) {
         if (port) join(ports[0], sizeof ports[0], port, NULL);
         for (int i = 0; i < n; i++) {
             struct panel_info in = query(ports[i]);
-            if (tty < 0) continue;
+            if (tty < 0) { if (claim_err[0]) tf_say(2, ports[i], ": ", claim_err, "\n", NULL); continue; }
             if (in.answered && in.w == w && in.h == h) {
                 char a[24], c[24];
                 if (in.on) {
@@ -1742,25 +1783,37 @@ static void hongtai_off(int keep_image) {
  * off sequence it is asked for device info, and the sequence is sent again (up
  * to three times) while it still answers that its display is on; a screen that
  * answers nothing is taken as off (older firmware, or fw 3.4 after 0x14).
- * 0: off; 1: driven by another process, left alone; -1: cannot open, or still on.
+ * 0: off; 1: driven by another process, left alone; -1: cannot open, a write
+ * failed, or it still answers display on (or an answer without the display state).
+ * off_why says which, with the errno or the last answer as it came.
  * The descriptor of a driven screen, if any, is kept aside and restored. */
+static char off_why[700];
 static int hongtai_off_port(const char *port) {
     int keep = tty, keep_fake = fake_port, fd = claim_port(port);
-    if (fd == PORT_BUSY) return 1;
-    if (fd < 0) return -1;
+    if (fd == PORT_BUSY) { join(off_why, sizeof off_why, "driven by a player; left alone", NULL); return 1; }
+    if (fd < 0) { join(off_why, sizeof off_why, "not turned off: cannot open it (", claim_err, ")", NULL); return -1; }
     tty = fd; fake_port = !isatty(fd); soft_io = 1; io_failed = 0;
-    int off = 0;
-    for (int k = 0; k < 3 && !off && !io_failed && !stopping; k++) {
+    int off = 0, tries = 0;
+    struct panel_info in = {0, -1, -1, 0, 0};
+    for (; tries < 3 && !off && !io_failed && !stopping; tries++) {
         write_all(CLEAR, sizeof CLEAR);
         usleep(300000);
         drain_input(0);
         screen_off();
         usleep(300000);
         drain_input(0);
-        struct panel_info in = ask_info();
-        off = !in.answered || !in.on;
+        in = ask_info();
+        off = !in.answered || (in.known && !in.on);
     }
-    off = off && !io_failed;
+    char ans[400], n[24], t[24];
+    shown(ans, sizeof ans, info_rep, info_len);
+    const char *nb = tf_u64(n, info_len), *nt = tf_u64(t, (uint64_t)tries);
+    if (io_failed) { join(off_why, sizeof off_why, "not turned off: write failed (", strerror(io_errno), ")", NULL); off = 0; }
+    else if (off && !in.answered) join(off_why, sizeof off_why, "screen off (no answer to device info after 0x14)", NULL);
+    else if (off) join(off_why, sizeof off_why, "screen off (answers display off)", NULL);
+    else if (stopping) join(off_why, sizeof off_why, "not turned off: stopped", NULL);
+    else if (!in.known) join(off_why, sizeof off_why, "not turned off: device info after 0x14 names no display state (", nt, " tries); last answer, ", nb, " B: ", ans, NULL);
+    else join(off_why, sizeof off_why, "not turned off: still answers display on after 0x14 (", nt, " tries); last answer, ", nb, " B: ", ans, NULL);
     close_tty();
     tty = keep; fake_port = keep_fake; soft_io = 0; io_failed = 0;
     return off ? 0 : -1;
@@ -1976,7 +2029,7 @@ static int screens_off(const struct display_port *dp, char ports[][32], int n, c
     for (int i = 0; i < n && !stopping; i++) {
         if (skip && !strcmp(ports[i], skip)) continue;
         int r = dp->off_port(ports[i]);
-        tf_say(2, ports[i], r == 0 ? ": screen off\n" : r == 1 ? ": driven by a player; left alone\n" : ": not turned off (cannot open it, or it still answers display on)\n", NULL);
+        tf_say(2, ports[i], ": ", off_why, "\n", NULL);
         failed += r < 0;
     }
     return failed;
@@ -2004,10 +2057,82 @@ static int parse_usb(const char *s, struct device *d) {
     return 0;
 }
 
+#define MAX_USB 4
+
+/* arc-panel info: what a screen is and what it answers, read only. Per port:
+ * its USB attributes from sysfs, the modem lines, anything it sends unasked
+ * (1 s), then device info (0x06) alone, then the player's own sequence (the
+ * clear sequence, 300 ms, 0x06). Nothing else is sent: no 0x14, no restart,
+ * no write opcode. A port a player holds is left alone. 0: every port answered. */
+static void say_answer(const char *what, const unsigned char *b, size_t n, long first) {
+    char txt[1000], a[24], f[24];
+    tf_say(2, "  ", what, ": ", tf_u64(a, n), " B", n ? " (first byte after " : "", n ? tf_u64(f, (uint64_t)first) : "", n ? " ms)" : "", "\n", NULL);
+    for (size_t k = 0; k < n; k += 600) tf_say(2, "    ", shown(txt, sizeof txt, b + k, n - k < 600 ? n - k : 600), "\n", NULL);
+}
+
+static int info_port(const char *port) {
+    static const char *attr[] = {"idVendor", "idProduct", "bcdDevice", "manufacturer", "product", "serial", "speed", "devpath"};
+    char p[PATH_MAX], v[128], *nm = strrchr(port, '/');
+    tf_say(2, port, "\n", NULL);
+    nm = nm ? nm + 1 : (char *)port;
+    for (unsigned k = 0; k < sizeof attr / sizeof *attr; k++) {
+        if (read_small(join(p, sizeof p, "/sys/class/tty/", nm, "/device/../", attr[k], NULL), v, sizeof v) <= 0) continue;
+        v[strcspn(v, "\n")] = 0;
+        tf_say(2, "  ", attr[k], ": ", v, "\n", NULL);
+    }
+    if (read_small(join(p, sizeof p, "/sys/class/tty/", nm, "/device/bInterfaceNumber", NULL), v, sizeof v) > 0) { v[strcspn(v, "\n")] = 0; tf_say(2, "  interface: ", v, "\n", NULL); }
+    int fd = claim_port(port);
+    if (fd == PORT_BUSY) { tf_say(2, "  driven by a player; left alone\n", NULL); return 0; }
+    if (fd < 0) { tf_say(2, "  cannot open it: ", claim_err, "\n", NULL); return 1; }
+    int keep = tty, keep_fake = fake_port;
+    tty = fd; fake_port = !isatty(fd); soft_io = 1; io_failed = 0;
+    int m = 0;
+    if (!fake_port && ioctl(tty, TIOCMGET, &m) == 0)
+        tf_say(2, "  modem lines:", m & TIOCM_DTR ? " DTR" : "", m & TIOCM_RTS ? " RTS" : "", m & TIOCM_CTS ? " CTS" : "", m & TIOCM_DSR ? " DSR" : "", m & TIOCM_CAR ? " CD" : "", "\n", NULL);
+    static unsigned char b[4096];
+    long first;
+    size_t n = read_reply(b, sizeof b, 1000, 200, &first);
+    say_answer("sent unasked (1 s)", b, n, first);
+    control(0x06, NULL, 0);
+    n = read_reply(b, sizeof b, 3000, 300, &first);
+    say_answer("device info (0x06 alone, 3 s)", b, n, first);
+    size_t answered = n;
+    write_all(CLEAR, sizeof CLEAR);
+    n = read_reply(b, sizeof b, 300, 100, &first);
+    say_answer("after the clear sequence (300 ms)", b, n, first);
+    control(0x06, NULL, 0);
+    n = read_reply(b, sizeof b, 3000, 300, &first);
+    say_answer("device info after clear (3 s)", b, n, first);
+    answered += n;
+    if (io_failed) tf_say(2, "  write failed: ", strerror(io_errno), "\n", NULL);
+    int bad = io_failed || !answered;
+    close_tty();
+    tty = keep; fake_port = keep_fake; soft_io = 0; io_failed = 0;
+    return bad;
+}
+
+static int info_cmd(int argc, char **argv) {
+    struct device d[MAX_USB] = {{0}};
+    char ports[MAX_SCREENS][32];
+    int n = 0, usb = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--usb") && i + 1 < argc) {
+            if (usb == MAX_USB || parse_usb(argv[++i], &d[usb])) { tf_say(2, "--usb wants vvvv:pppp (hex), at most 4 times\n", NULL); return 2; }
+            usb++;
+        } else if (!strcmp(argv[i], "--screen") && i + 1 < argc) n = add_port(ports, n, argv[++i]);
+        else { tf_say(2, "info: unknown argument ", argv[i], "\n", NULL); return 2; }
+    }
+    if (!usb && !n) { tf_say(2, "info: name screens with --usb VID:PID or --screen PORT\n", NULL); return 2; }
+    for (int k = 0; k < usb; k++) n += usb_ports(&d[k], ports + n, MAX_SCREENS - n);
+    int bad = 0;
+    for (int i = 0; i < n && !stopping; i++) bad |= info_port(ports[i]);
+    if (!n) tf_say(2, "info: no screen found\n", NULL);
+    return bad || !n;
+}
+
 /* arc-panel off: the system step at boot (per port, from udev) and at shutdown
  * (every screen of a USB id). A screen a player drives is left to the player,
  * which turns it off itself when it stops. */
-#define MAX_USB 4
 static int off_cmd(int argc, char **argv) {
     struct device d[MAX_USB] = {{0}};
     char ports[MAX_SCREENS][32];
@@ -2153,9 +2278,11 @@ int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "check")) return check(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "off")) return off_cmd(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "info")) return info_cmd(argc, argv);
     tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH] [--graphs SEED]]\n"
               "                     [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE]\n"
               "       arc-panel check DIR\n"
-              "       arc-panel off [--usb VID:PID]... [--screen P]... [--lock FILE]\n", NULL);
+              "       arc-panel off [--usb VID:PID]... [--screen P]... [--lock FILE]\n"
+              "       arc-panel info [--usb VID:PID]... [--screen P]...\n", NULL);
     return 2;
 }

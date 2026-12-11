@@ -50,6 +50,24 @@ is used only by `run`, to pick the screen its bundle names.
   yet) gets the sequence again, up to three times. A screen that answers
   nothing, or answers that its display is off, counts as off.
 
+### When a screen is not turned off
+
+`arc-panel off` prints one line per screen saying which case it is: `screen
+off (answers display off)` or `(no answer to device info after 0x14)`;
+`driven by a player; left alone`; `not turned off: cannot open it (open:
+Permission denied)` (the call that failed and its errno); `write failed
+(...)`; or `still answers display on after 0x14` / `device info after 0x14
+names no display state`, followed by the last answer as it came (bytes
+outside printable ASCII as `\xNN`). An answer without the display state is not
+counted as off.
+
+`arc-panel info --usb 33c3:7792` (or `--screen /dev/ttyACMn`) shows what a
+screen is and answers, read only: its USB attributes (`bcdDevice`, product,
+interface), the modem lines, anything it sends unasked, then its answer to
+device info alone and after the clear sequence, with the time to the first
+byte. It sends nothing else (no `0x14`, no restart, no write opcode) and leaves
+a port a player holds alone.
+
 ### Shutdown order
 
 At shutdown systemd stops units in the reverse of their start order. The

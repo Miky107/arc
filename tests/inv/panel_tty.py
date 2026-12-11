@@ -23,12 +23,14 @@ def prop(name, ok, detail):
 class Panel:
     """A fake panel on a pty master: parses what arc-panel writes, optionally answers device info."""
 
-    def __init__(self, answer=True, answer_delay=0.0, on_info=None, size=(2400, 1080), on=True, answer_after_restart=True):
+    def __init__(self, answer=True, answer_delay=0.0, on_info=None, size=(2400, 1080), on=True, answer_after_restart=True,
+                 ignore_off=False, no_display_key=False):
         self.master, self.slave = pty.openpty()
         tty.setraw(self.slave)
         self.path = os.ttyname(self.slave)
         self.answer, self.answer_delay, self.on_info = answer, answer_delay, on_info
         self.size, self.on, self.answer_after_restart = size, on, answer_after_restart
+        self.ignore_off, self.no_display_key = ignore_off, no_display_key  # firmware unlike fw 3.4: 0x14 ignored; info without diplay_on
         self.events = []  # (time, kind, detail)
         self.jpegs, self.last_jpeg = [], b""  # the first few images and the latest, for decoding
         self.buf = b""
@@ -37,8 +39,8 @@ class Panel:
 
     def info(self):
         """Device info as fw 3.4 sends it: a control frame whose payload is JSON."""
-        j = ('{"cmd":"info","data":{"uid":"TEST","width":%d,"height":%d,"diplay_on":%s,"brightness":80}}'
-             % (*self.size, "true" if self.on else "false")).encode()
+        disp = "" if self.no_display_key else ',"diplay_on":%s' % ("true" if self.on else "false")
+        j = ('{"cmd":"info","data":{"uid":"TEST","width":%d,"height":%d%s,"brightness":80}}' % (*self.size, disp)).encode()
         f = b"\x55\xaa" + struct.pack("<H", len(j) + 7) + b"\x06" + j
         return f + struct.pack("<H", sum(f) & 0xFFFF)
 
@@ -69,7 +71,7 @@ class Panel:
                 self.events.append((now, "ctl", (key, bytes(payload), ok)))
                 if key == 0x01:  # restart: fw 3.4 comes back answering, display on
                     self.on, self.answer = True, self.answer_after_restart
-                if key == 0x14:  # screen off: fw 3.4 then answers device info with the display off
+                if key == 0x14 and not self.ignore_off:  # screen off: fw 3.4 then answers device info with the display off
                     self.on = False
                 if key == 0x06:
                     if self.on_info:
@@ -474,6 +476,42 @@ prop("off-waits-for-restart", came and alive and not early and "driven by a play
      f"off started after the player's 0x01: 0x14 before the first frame {len(early)} (want 0), frames {images(a)}, "
      f"off said 'driven' {'driven by a player' in o_err} (exit {o_rc}); control without the shared lock: 0x14 early {len(early2)}, "
      f"player found its screen {came2} (exit {rc2}: the race the lock closes)")
+
+# ---------------------------------------------------------------- the off step says why; info is read only
+def off_case(**kw):
+    q = Panel(size=(428, 142), **kw)
+    rc, err = off("--screen", q.path)
+    q.finish()
+    return q, rc, err.strip()
+
+
+cases = {}
+q, rc, err = off_case(); cases["off"] = (rc == 0 and "screen off (answers display off)" in err, rc, err)
+q, rc, err = off_case(answer=False); cases["silent"] = (rc == 0 and "no answer to device info after 0x14" in err, rc, err)
+q, rc, err = off_case(ignore_off=True)
+cases["still-on"] = (rc == 1 and "still answers display on after 0x14 (3 tries)" in err and '"diplay_on":true' in err
+                     and '"width":428' in err and len(ctl(q, 0x14)) == 3, rc, err)
+q, rc, err = off_case(no_display_key=True)
+cases["no-key"] = (rc == 1 and "names no display state" in err and '"height":142' in err, rc, err)
+rc, err = off("--screen", f"{SHARE}/no-such-tty"); err = err.strip()
+cases["no-port"] = (rc == 1 and "cannot open it (open: No such file or directory)" in err, rc, err)
+prop("off-says-why", all(v[0] for v in cases.values()),
+     "; ".join(f"{k}: {'ok' if v[0] else 'WRONG'} rc {v[1]} '{v[2][:160]}'" for k, v in cases.items()))
+
+q = Panel(size=(428, 142))
+r = subprocess.run([BIN, "info", "--screen", q.path], capture_output=True, text=True, timeout=60)
+q.finish()
+keys = [d[0] for _, k, d in q.events if k == "ctl"]
+kinds = sorted({k for _, k, _ in q.events})
+holder = Panel(size=(428, 142))
+hfd = os.open(holder.path, os.O_RDWR | os.O_NOCTTY); fcntl.flock(hfd, fcntl.LOCK_EX)
+r2 = subprocess.run([BIN, "info", "--screen", holder.path], capture_output=True, text=True, timeout=60)
+os.close(hfd); holder.finish()
+prop("info-read-only", r.returncode == 0 and keys == [0x06, 0x06] and kinds == ["clear", "ctl"] and '"width":428' in r.stderr
+     and "device info (0x06 alone, 3 s): " in r.stderr and r2.returncode == 0 and "driven by a player" in r2.stderr and not holder.events,
+     f"commands sent {[hex(k) for k in keys]} (want 0x6 twice), kinds {kinds} (want clear and ctl), answer shown {'\"width\":428' in r.stderr}, "
+     f"exit {r.returncode}; a held port: {len(holder.events)} writes, said driven {'driven by a player' in r2.stderr}, exit {r2.returncode}")
+
 
 # ---------------------------------------------------------------- SIGHUP at READY (Type=notify)
 # arctl signals only an active unit, and the unit is active from READY=1 on. The notify queue is
