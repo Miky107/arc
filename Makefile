@@ -1,0 +1,41 @@
+# Build machine entry points. The work lives in ./arctl, the builder and tests/;
+# make only decides what is out of date.
+#
+#   make                         players, then a profile per theme folder in $(THEMES)
+#   make THEMES=~/my-themes      themes kept anywhere: each folder with a theme.toml
+#   make test                    invariants and the byte-for-byte pin
+#   make deploy [HOST=arc]       players, units and profiles to the host
+#
+# The builder records every file a profile read (theme chain, fonts, images,
+# video) in $(OUT)/.<name>.d, so a profile is rebuilt only when one changes.
+THEMES ?= themes
+OUT ?= build/profiles
+HOST ?= arc
+
+BIN := out/bin/arc-panel out/bin/arc-lights
+NAMES := $(notdir $(patsubst %/theme.toml,%,$(wildcard $(THEMES)/*/theme.toml)))
+PROFILES := $(NAMES:%=$(OUT)/%/manifest.json)
+
+.PHONY: all bin profiles test deploy clean
+all: bin profiles
+bin: $(BIN)
+profiles: $(PROFILES)
+
+# one Docker run builds both players (no grouped targets: macOS ships make 3.81)
+out/bin/arc-panel: panel/arc-panel.c lights/arc-lights.c
+	./arctl bin >/dev/null
+out/bin/arc-lights: out/bin/arc-panel
+
+$(OUT)/%/manifest.json: $(THEMES)/%/theme.toml $(BIN) tools/arctl_build.py
+	./arctl build $(THEMES)/$* --out $(OUT) >/dev/null
+
+-include $(wildcard $(OUT)/.*.d)
+
+test:
+	tests/run.sh
+
+deploy: all
+	./arctl deploy $(HOST) $(OUT)
+
+clean:
+	rm -rf out build

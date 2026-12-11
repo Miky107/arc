@@ -7,7 +7,6 @@ SHARE_DIR holds profiles/{winter,night} and a `current` link. Prints one PASS/FA
 import os, pty, signal, struct, subprocess, sys, termios, threading, time, tty
 
 BIN, SHARE = sys.argv[1], sys.argv[2]
-BYID = "/dev/serial/by-id/usb-HONGTAI_MONITOR_test-if00"
 failures = 0
 
 
@@ -20,15 +19,23 @@ def prop(name, ok, detail):
 class Panel:
     """A fake panel on a pty master: parses what arc-panel writes, optionally answers device info."""
 
-    def __init__(self, answer=True, answer_delay=0.0, on_info=None):
+    def __init__(self, answer=True, answer_delay=0.0, on_info=None, size=(2400, 1080), on=True, answer_after_restart=True):
         self.master, self.slave = pty.openpty()
         tty.setraw(self.slave)
         self.path = os.ttyname(self.slave)
         self.answer, self.answer_delay, self.on_info = answer, answer_delay, on_info
+        self.size, self.on, self.answer_after_restart = size, on, answer_after_restart
         self.events = []  # (time, kind, detail)
         self.buf = b""
         self.done = False
         threading.Thread(target=self.reader, daemon=True).start()
+
+    def info(self):
+        """Device info as fw 3.4 sends it: a control frame whose payload is JSON."""
+        j = ('{"cmd":"info","data":{"uid":"TEST","width":%d,"height":%d,"diplay_on":%s,"brightness":80}}'
+             % (*self.size, "true" if self.on else "false")).encode()
+        f = b"\x55\xaa" + struct.pack("<H", len(j) + 7) + b"\x06" + j
+        return f + struct.pack("<H", sum(f) & 0xFFFF)
 
     def reader(self):
         while not self.done:
@@ -55,11 +62,13 @@ class Panel:
                 key, payload = b[4], b[5:ln - 2]
                 ok = sum(b[:ln - 2]) & 0xFFFF == (b[ln - 2] | b[ln - 1] << 8)
                 self.events.append((now, "ctl", (key, bytes(payload), ok)))
+                if key == 0x01:  # restart: fw 3.4 comes back answering, display on
+                    self.on, self.answer = True, self.answer_after_restart
                 if key == 0x06:
                     if self.on_info:
                         self.on_info()
                     if self.answer:
-                        threading.Timer(self.answer_delay, lambda: os.write(self.master, b"\x55\xaa\x0d\x00\x06HONGTAI-3.4")).start()
+                        threading.Timer(self.answer_delay, lambda: os.write(self.master, self.info())).start()
                 b = b[ln:]
             elif b[:4] == b"\xff\xd9\xff\xd9":
                 if len(b) >= 8 and b[4:8] == b"\0\0\0\0":
@@ -143,34 +152,48 @@ p.finish()
 ok = rc == 0 and p.events[-1][1] == "clear" and not any(k == "ctl" and d[0] == 0x14 for _, k, d in p.events)
 prop("keep-on-exit-no-screen-off", ok, f"exit {rc}; last write {p.events[-1][1]}; 0x14 sent: {any(k == 'ctl' and d[0] == 0x14 for _, k, d in p.events)}")
 
-# ---------------------------------------------------------------- wake a silent panel, once
-os.makedirs(os.path.dirname(BYID), exist_ok=True)
-first = Panel(answer=False)
-second = Panel(answer=False)  # still silent after the restart: must not restart again
-if os.path.lexists(BYID):
-    os.unlink(BYID)
-os.symlink(second.path, BYID)
-t0 = time.monotonic()
-proc = start(first.path)
-came = second.wait_for(lambda p: images(p) >= 3, 30)
-alive = proc.poll() is None
-rc = stop(proc)
-first.finish(); second.finish()
-restarts = [k for k in first.kinds() + second.kinds() if k == ("ctl", 0x01)]
-ok = came and alive and len(restarts) == 1 and ("ctl", 0x01) in first.kinds() and ("ctl", 0x06) in second.kinds()
-prop("wake-silent-panel-once", ok, f"one 0x01 restart on the first port ({len(restarts)} total), device info asked again on the re-enumerated port, frames there: {images(second)}, still running: {alive}")
-os.unlink(BYID)
+# ---------------------------------------------------------------- find and wake the panel
+def run_until_frames(p, secs=30):
+    t0 = time.monotonic()
+    proc = start(p.path)
+    came = p.wait_for(lambda p: images(p) >= 3, secs)
+    alive = proc.poll() is None
+    stop(proc)
+    p.finish()
+    return came, alive, sum(1 for k in p.kinds() if k == ("ctl", 0x01)), time.monotonic() - t0
 
-first = Panel(answer=False)
+p = Panel(on=False)  # left dark by a previous screen off: answers, display off
+came, alive, restarts, _ = run_until_frames(p)
+prop("wake-off-panel-once", came and alive and restarts == 1,
+     f"display_on false: {restarts} restart(s) (want 1), then frames {images(p)}, still running {alive}")
+
+p = Panel(answer=False)  # older firmware: a blanked panel answers nothing until restarted
+came, alive, restarts, _ = run_until_frames(p)
+prop("wake-silent-panel-once", came and alive and restarts == 1,
+     f"silent panel: {restarts} restart(s) (want 1), then frames {images(p)}, still running {alive}")
+
+p = Panel(answer=False, answer_after_restart=False)
 t0 = time.monotonic()
-proc = start(first.path)
+proc = start(p.path)
 try:
     rc = proc.wait(40)
 except subprocess.TimeoutExpired:
     rc = "hung"; proc.kill()
 el = time.monotonic() - t0
-first.finish()
-prop("wake-terminates", rc == 1 and el < 25, f"panel never comes back: exit {rc} after {el:.1f} s (bound: 2 s + 60 x 0.25 s polling + start-up)")
+p.finish()
+restarts = sum(1 for k in p.kinds() if k == ("ctl", 0x01))
+prop("wake-terminates", rc == 1 and el < 25 and restarts == 1,
+     f"panel never comes back: exit {rc} after {el:.1f} s with {restarts} restart(s) (bound: 1.3 s + 10 s + 1.3 s + start-up)")
+
+p = Panel(size=(428, 142))  # another HONGTAI screen (arc has a 428x142 strip on the same serial)
+proc = start(p.path)
+try:
+    rc = proc.wait(20)
+except subprocess.TimeoutExpired:
+    rc = "hung"; proc.kill()
+p.finish()
+prop("wrong-size-screen-refused", rc == 1 and images(p) == 0 and ("ctl", 0x01) not in p.kinds(),
+     f"428x142 screen: exit {rc}, frames {images(p)}, restarts {sum(1 for k in p.kinds() if k == ('ctl', 0x01))}")
 
 # ---------------------------------------------------------------- SIGHUP while starting (device info pending)
 sent = []

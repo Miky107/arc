@@ -9,21 +9,28 @@ and a theme builder that runs on another machine.
   changes. About 2.3 MB RSS.
 - `lights/arc-lights.c`: plays a baked colour loop on the Aura controller
   through hidraw. About 0.8 MB RSS.
-- `tools/arctl_build.py`: compiles a TOML theme (`themes/`) into a bundle.
+- `tools/arctl_build.py`: compiles a theme folder (`themes/<name>/theme.toml`) into a profile.
 - `arc/arctl`: on the server, `arctl use|list|status|schedule`.
 
 ## Build and deploy (from the build machine)
 
-Needs Docker (linux/amd64) and `uv`.
+Needs Docker (linux/amd64), `uv` and `ffmpeg`.
 
 ```sh
-mkdir -p media && curl -L -o media/steamboat-willie-1928-720p.webm \
-  'https://upload.wikimedia.org/wikipedia/commons/transcoded/5/5f/Steamboat_Willie_%281928%29_by_Walt_Disney.webm/Steamboat_Willie_%281928%29_by_Walt_Disney.webm.720p.vp9.webm'
-./arctl bin                      # static players into out/bin
-./arctl build themes/winter.toml # bundle into build/profiles/winter
-./arctl deploy arc               # binaries, units and profiles to the host
+make                        # static players, then one profile per theme folder
+make THEMES=~/my-themes     # themes can live anywhere
+make test                   # invariants and the byte-for-byte pin
+make deploy HOST=arc        # players, units and profiles (only changed files travel)
 ssh arc 'arctl use winter'
 ```
+
+## Themes
+
+A theme is a folder with a `theme.toml` and the assets it names (fonts,
+images); the profile takes the folder's name. Paths are relative to the file
+that names them, and a remote source is `{ url, sha256 }`, fetched once into
+the build cache and checked. `extends = "../winter/theme.toml"` inherits a
+theme and overrides parts of it (see `themes/night`).
 
 ## Checks
 

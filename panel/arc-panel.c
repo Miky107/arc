@@ -895,72 +895,128 @@ static void screen_off(void) {
     control(0x14, off, 2);
 }
 
-static int find_port(char *out, size_t n) {
-    glob_t gl;
-    int ok = -1;
-    if (glob("/dev/serial/by-id/usb-HONGTAI_MONITOR_*", 0, NULL, &gl) == 0 && gl.gl_pathc) {
-        snprintf(out, n, "%s", gl.gl_pathv[0]);
-        ok = 0;
-    }
-    globfree(&gl);
-    return ok;
+/* Several HONGTAI screens can share one USB serial number (arc has the 6.67"
+ * panel and a 428x142 strip), so /dev/serial/by-id names only one of them. A
+ * screen is chosen by what it reports: device info (0x06) answers JSON with its
+ * width, height and whether the display is on. */
+struct panel_info { int answered, w, h, on; };
+
+static int json_int(const char *j, const char *key) {
+    const char *p = strstr(j, key);
+    return p ? atoi(p + strlen(key)) : -1;
 }
 
-static void open_panel(const char *port);
+static void raw_tty(int fd) {
+    struct termios t;
+    if (tcgetattr(fd, &t) < 0) die("tcgetattr");
+    cfmakeraw(&t);
+    t.c_cflag |= CLOCAL | CREAD;
+    cfsetspeed(&t, B115200); /* ignored by CDC-ACM */
+    if (tcsetattr(fd, TCSANOW, &t) < 0) die("tcsetattr");
+}
 
-/* A panel left dark by screen_off() does not answer device info. Restart it
- * (it re-enumerates in about 6 s) and open it again. Only paid after a blank. */
-static void wake_panel(void) {
-    fprintf(stderr, "panel silent; restarting it\n");
-    control(0x01, NULL, 0);
+/* Give a port back: drop exclusive mode first, or it outlives this close. */
+static void close_tty(void) {
+    ioctl(tty, TIOCNXCL);
     close(tty);
     tty = -1;
-    char p[PATH_MAX];
-    sleep(2);
-    for (int i = 0; i < 60; i++) {
-        if (find_port(p, sizeof p) == 0 && access(p, R_OK | W_OK) == 0) {
-            usleep(500000);
-            open_panel(NULL);
-            return;
-        }
-        usleep(250000);
-    }
-    fprintf(stderr, "panel did not come back after restart\n");
-    exit(1);
 }
 
-static void open_panel(const char *port) {
-    static int woke;
-    char found[PATH_MAX] = {0};
-    if (!port && find_port(found, sizeof found) == 0) port = found;
-    if (!port) { fprintf(stderr, "panel not found\n"); exit(1); }
+/* Open a port as the panel and ask for device info; tty stays open. */
+static struct panel_info query(const char *port) {
+    struct panel_info in = {0, -1, -1, 0};
+    tty = open(port, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (tty < 0) return in;
+    if (ioctl(tty, TIOCEXCL) < 0) { close(tty); tty = -1; return in; }
+    raw_tty(tty);
+    write_all(CLEAR, sizeof CLEAR);
+    usleep(300000);
+    drain_input(0);
+    control(0x06, NULL, 0); /* device info, as the vendor app does before live mode */
+    char rep[2048];
+    size_t got = 0;
+    struct pollfd pfd = {tty, POLLIN, 0};
+    for (int wait = 1000;;) {
+        int pr = poll(&pfd, 1, wait);
+        if (pr < 0 && errno == EINTR && !stopping) continue;
+        if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+        ssize_t n = read(tty, rep + got, sizeof rep - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+        if (got == sizeof rep - 1) break;
+        wait = 50;
+    }
+    rep[got] = 0;
+    for (size_t i = 0; i < got; i++) if (!rep[i]) rep[i] = ' '; /* binary frame header */
+    in.answered = got > 0;
+    in.w = json_int(rep, "\"width\":");
+    in.h = json_int(rep, "\"height\":");
+    in.on = !strstr(rep, "\"diplay_on\":false") && !strstr(rep, "\"display_on\":false");
+    return in;
+}
+
+/* Every CDC-ACM port of a HONGTAI screen (USB 33c3:7792). */
+static int hongtai_ports(char ports[][32], int max) {
+    glob_t gl;
+    int n = 0;
+    if (glob("/dev/ttyACM*", 0, NULL, &gl) != 0) return 0;
+    for (size_t i = 0; i < gl.gl_pathc && n < max; i++) {
+        const char *name = gl.gl_pathv[i] + 5;
+        char p[PATH_MAX], id[2][8] = {{0}};
+        static const char *f[2] = {"idVendor", "idProduct"};
+        for (int k = 0; k < 2; k++) {
+            snprintf(p, sizeof p, "/sys/class/tty/%s/device/../%s", name, f[k]);
+            FILE *fp = fopen(p, "re");
+            if (fp) { if (!fgets(id[k], sizeof id[k], fp)) id[k][0] = 0; fclose(fp); }
+        }
+        if (!strncmp(id[0], "33c3", 4) && !strncmp(id[1], "7792", 4)) snprintf(ports[n++], 32, "%s", gl.gl_pathv[i]);
+    }
+    globfree(&gl);
+    return n;
+}
+
+/* Restart (0x01) the screen open on tty: it re-enumerates in about 6 s with
+ * its display on. The only proven way back from screen_off() on fw 3.4. */
+static void restart_open_screen(void) {
+    control(0x01, NULL, 0);
+    close_tty();
+    for (int i = 0; i < 20 && !stopping; i++) usleep(500000); /* 10 s: gone, then back */
+}
+
+/* Find and open the screen of size w x h, turning it on if it is off.
+ * port: an explicit device or a regular file (tests); NULL to search. */
+static void open_panel(const char *port, int w, int h) {
     struct stat st;
-    if (stat(port, &st) == 0 && S_ISREG(st.st_mode)) {
+    if (port && stat(port, &st) == 0 && S_ISREG(st.st_mode)) {
         fake_port = 1;
         tty = open(port, O_WRONLY | O_TRUNC | O_CLOEXEC);
         if (tty < 0) die(port);
         fprintf(stderr, "test port %s\n", port);
         return;
     }
-    tty = open(port, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (tty < 0) die(port);
-    if (ioctl(tty, TIOCEXCL) < 0) die("TIOCEXCL");
-    struct termios t;
-    if (tcgetattr(tty, &t) < 0) die("tcgetattr");
-    cfmakeraw(&t);
-    t.c_cflag |= CLOCAL | CREAD;
-    cfsetspeed(&t, B115200); /* ignored by CDC-ACM */
-    if (tcsetattr(tty, TCSANOW, &t) < 0) die("tcsetattr");
-    write_all(CLEAR, sizeof CLEAR);
-    usleep(300000);
-    drain_input(0);
-    control(0x06, NULL, 0); /* device info, as the vendor app does before live mode */
-    if (drain_input(1000) == 0 && !woke && !stopping) {
-        woke = 1;
-        wake_panel();
-        return;
+    for (int attempt = 0; attempt < 2 && !stopping; attempt++) {
+        char ports[8][32];
+        int n = port ? 1 : hongtai_ports(ports, 8), restarted = 0;
+        if (port) snprintf(ports[0], sizeof ports[0], "%s", port);
+        for (int i = 0; i < n; i++) {
+            struct panel_info in = query(ports[i]);
+            if (tty < 0) continue;
+            if (in.answered && in.w == w && in.h == h) {
+                if (in.on) { fprintf(stderr, "panel %s (%dx%d)\n", ports[i], w, h); return; }
+                if (attempt == 0) { fprintf(stderr, "panel %s is off; restarting it\n", ports[i]); restart_open_screen(); restarted = 1; break; }
+            }
+            if (!in.answered && attempt == 0) { /* older firmware: a blanked screen answers nothing */
+                fprintf(stderr, "%s silent; restarting it\n", ports[i]);
+                restart_open_screen();
+                restarted = 1;
+                continue;
+            }
+            close_tty();
+        }
+        if (!restarted) break;
     }
-    fprintf(stderr, "panel %s\n", port);
+    fprintf(stderr, "no %dx%d HONGTAI panel found\n", w, h);
+    exit(1);
 }
 
 static void set_brightness(int v) {
@@ -1045,7 +1101,9 @@ static int run(int argc, char **argv) {
     if (load_bundle(dir, b) || prime(b, &m)) return 1;
     if (once) return write_once(b, once);
 
-    open_panel(port);
+    unsigned width = 0;
+    for (int i = 0; i < b->nreg; i++) width += b->reg[i].w;
+    open_panel(port, (int)width, LAND_H);
     control(0x11, NULL, 0);
     set_brightness(b->brightness);
 

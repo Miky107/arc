@@ -1,8 +1,9 @@
 #!/bin/sh
 # arctl (Mac side): build themes into profiles and ship them to arc.
 #   ./arctl bin                      compile arc-panel / arc-lights for linux/amd64
-#   ./arctl build themes/X.toml      build profile X into build/profiles/X
-#   ./arctl deploy [HOST]            copy players, arctl, units and all built profiles to HOST (default arc)
+#   ./arctl build DIR [--out OUT]    build the theme folder DIR (anywhere) into OUT/<folder name>
+#   ./arctl deploy [HOST] [OUT]      copy players, arctl, units and the profiles in OUT
+#                                    (default build/profiles) to HOST (default arc)
 # On arc, `arctl use|list|status|schedule` (arc/arctl) switches profiles.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -37,13 +38,18 @@ case $cmd in
     exec uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tools/arctl_build.py" "$@" ;;
   deploy)
     host=${1:-arc}
+    profiles=${2:-$here/build/profiles}
     ssh "$host" 'mkdir -p ~/.local/bin ~/.local/share/arc/profiles ~/.config/systemd/user'
-    scp -q "$here/out/bin/arc-panel" "$here/out/bin/arc-lights" "$here/arc/arctl" "$host:.local/bin/"
-    scp -q "$here/arc/units/"*.service "$host:.config/systemd/user/"
-    for p in "$here"/build/profiles/*/; do
+    # rsync --partial resumes a copy cut off by a weak link (up to 5 tries); it
+    # writes to a temporary name, so a running player never reads a half-written file
+    push() { for _ in 1 2 3 4 5; do rsync -a --partial --timeout=30 "$@" && return 0; done; return 1; }
+    push "$here/out/bin/arc-panel" "$here/out/bin/arc-lights" "$here/arc/arctl" "$host:.local/bin/"
+    push "$here/arc/units/"*.service "$host:.config/systemd/user/"
+    for p in "$profiles"/*/; do
       n=$(basename "$p")
       ssh "$host" "rm -rf ~/.local/share/arc/profiles/.$n.new && mkdir -p ~/.local/share/arc/profiles/.$n.new"
-      scp -q -r "$p". "$host:.local/share/arc/profiles/.$n.new/"
+      # unchanged files are hard-linked from the live profile, so only changes cross the link
+      push --link-dest="../$n" "$p" "$host:.local/share/arc/profiles/.$n.new/"
       # swap in place so a running player never sees a half-copied profile
       ssh "$host" "cd ~/.local/share/arc/profiles && { [ -e $n ] && mv $n .$n.old || true; } && mv .$n.new $n && rm -rf .$n.old"
     done

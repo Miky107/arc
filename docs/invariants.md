@@ -7,7 +7,7 @@ each is established, and what broke. Re-check all of them with one command:
 
 It compiles `arc-panel` and `arc-lights` from the current sources, so it checks
 the code as it stands, not the binaries in `out/bin`. It needs the built
-profiles (`./arctl build themes/winter.toml`, `themes/night.toml`).
+profiles (`./arctl build themes/winter`, `themes/night`).
 
 Status words: **proved** = argument over all inputs, backed by a check;
 **exhaustive** = every input of a finite domain checked; **checked** = property

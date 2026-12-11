@@ -11,7 +11,7 @@ if ! docker image inspect "$img" >/dev/null 2>&1; then
   printf 'FROM --platform=linux/amd64 arc-build:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 systemd >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
     | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
 fi
-for p in winter night; do [ -f "$here/build/profiles/$p/panel/panel.bin" ] || { echo "build/profiles/$p missing: run ./arctl build themes/$p.toml" >&2; exit 2; }; done
+for p in winter night; do [ -f "$here/build/profiles/$p/panel/panel.bin" ] || { echo "build/profiles/$p missing: run ./arctl build themes/$p" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel/arc-panel.c lights/arc-lights.c arc/arctl tests/inv build/profiles/winter build/profiles/night |

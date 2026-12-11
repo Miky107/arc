@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
 step() { printf '== %s\n' "$*"; }
 step "players";  ./arctl bin >/dev/null
-step "profiles"; ./arctl build themes/winter.toml >/dev/null; ./arctl build themes/night.toml >/dev/null
+step "profiles"; ./arctl build themes/winter >/dev/null; ./arctl build themes/night >/dev/null
 now=$(mktemp); log=$(mktemp); trap 'rm -f "$now" "$log"' EXIT
 step "invariants"; tests/invariants.sh > "$log" 2>&1 || { cat "$log"; exit 1; }; tail -1 "$log"
 step "pin"

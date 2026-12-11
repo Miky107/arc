@@ -1,8 +1,13 @@
-"""arctl build: turn a theme (TOML) into a profile of bundles arc's players can play.
+"""arctl build: turn a theme into a profile of bundles arc's players can play.
 
-    arctl build themes/winter.toml [--out build/profiles]
+    arctl build THEME_DIR [--out build/profiles] [--cache build/cache]
 
-Writes <out>/<name>/{panel/,lights/,manifest.json} and build/previews/<name>.jpg.
+A theme is a folder holding theme.toml and the assets it names (paths relative
+to the file that names them); it can live anywhere. The profile takes the
+folder's name. Writes <out>/<name>/{panel/,lights/,manifest.json}, the preview
+<out>/.previews/<name>.jpg and <out>/.<name>.d, a make rule listing every input
+file the build read (theme files, fonts, images, video), so make rebuilds a
+profile exactly when one of them changes.
 Everything costly is decided here (fonts, backgrounds, video, effects), so the
 players on arc only read and send bytes. Runs on the Mac: Python 3.11+, Pillow,
 ffmpeg, and Docker for the linux/amd64 arc-panel used to bake and check strips.
@@ -23,6 +28,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import urllib.request
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
@@ -41,6 +47,14 @@ class ThemeError(Exception):
     pass
 
 
+INPUTS: set[Path] = set()  # every file the build reads, for <out>/.<name>.d
+
+
+def used(p: Path) -> Path:
+    INPUTS.add(p.resolve())
+    return p
+
+
 # ---------------------------------------------------------------- theme load
 
 def merge(base: dict, over: dict) -> dict:
@@ -51,7 +65,7 @@ def merge(base: dict, over: dict) -> dict:
 
 
 def load_theme(path: Path) -> tuple[dict, Path]:
-    raw = tomllib.loads(path.read_text())
+    raw = tomllib.loads(used(path).read_text())
     base_dir = path.parent
     if "extends" in raw:
         parent, base_dir = load_theme(path.parent / raw.pop("extends"))
@@ -104,7 +118,7 @@ def fonts_of(panel: dict, base: Path) -> dict[str, ImageFont.FreeTypeFont]:
         p = fdir / spec["file"]
         if not p.exists():
             raise ThemeError(f"font {name}: {p} not found")
-        out[name] = ImageFont.truetype(str(p), spec["size"])
+        out[name] = ImageFont.truetype(str(used(p)), spec["size"])
     return out
 
 
@@ -180,12 +194,35 @@ def fixed(s: str, n: int) -> bytes:
     return b + b"\0" * (n - len(b))
 
 
+def fetch(spec: dict, cache: Path) -> Path:
+    """A remote source: {url, sha256}. Downloaded once into the cache and checked."""
+    url, want = spec.get("url"), spec.get("sha256")
+    if not url or not want:
+        raise ThemeError("a remote source needs url and sha256")
+    dest = cache / "sources" / (want + Path(url.split("?")[0]).suffix)
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_suffix(dest.suffix + ".part")
+        req = urllib.request.Request(url, headers={"User-Agent": "arctl-build/1"})
+        h = hashlib.sha256()
+        with urllib.request.urlopen(req) as r, open(part, "wb") as f:
+            while chunk := r.read(1 << 20):
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != want:
+            part.unlink()
+            raise ThemeError(f"{url}: sha256 {h.hexdigest()} is not {want}")
+        part.rename(dest)
+    return dest
+
+
 def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache: Path) -> Path:
-    src = (base / region["source"]).resolve()
+    spec = region["source"]
+    src = fetch(spec, cache) if isinstance(spec, dict) else used(base / spec).resolve()
     if not src.exists():
         raise ThemeError(f"video {src} not found")
     w, x = region["width"], region["x"]
-    key = json.dumps([str(src), src.stat().st_size, region["start"], region["duration"], region["filter"],
+    key = json.dumps([src.name, src.stat().st_size, region["start"], region["duration"], region["filter"],
                       region.get("intermediate_q", 4), fps, quality, x, w,
                       hashlib.sha256((BIN / "arc-panel").read_bytes()).hexdigest()]).encode()
     h = hashlib.sha256(key).hexdigest()[:16]
@@ -307,7 +344,7 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                 elif s["kind"] == "line":
                     d.line((*s["from"], *s["to"]), fill=colour(s["color"]), width=s.get("width", 1))
                 elif s["kind"] == "image":
-                    with Image.open(base / s["file"]) as im:
+                    with Image.open(used(base / s["file"])) as im:
                         img.paste(im.convert("RGB"), tuple(s["at"]))
                 else:
                     raise ThemeError(f"unknown static kind {s['kind']!r}")
@@ -422,24 +459,29 @@ def build_lights(theme: dict, dest: Path) -> dict:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="arctl build")
-    ap.add_argument("theme", type=Path)
+    ap.add_argument("theme", type=Path, help="theme folder (or its theme.toml)")
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "profiles")
+    ap.add_argument("--cache", type=Path, default=ROOT / "build" / "cache")
     a = ap.parse_args(argv)
     for b in ("arc-panel", "arc-lights"):
         if not (BIN / b).exists():
             raise ThemeError(f"{BIN / b} missing: run ./arctl bin")
-    theme, base = load_theme(a.theme.resolve())
-    name = theme["name"]
-    cache = ROOT / "build" / "cache"
+    tfile = a.theme / "theme.toml" if a.theme.is_dir() else a.theme
+    if not tfile.is_file():
+        raise ThemeError(f"{tfile} not found")
+    tfile = tfile.resolve()
+    theme, base = load_theme(tfile)
+    name = tfile.parent.name
+    cache = a.cache
     cache.mkdir(parents=True, exist_ok=True)
     stage = a.out / f".{name}.tmp"
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
     panel = build_panel(theme, base, stage / "panel", cache)
-    check = check_panel(stage / "panel", ROOT / "build" / "previews" / f"{name}.jpg")
+    check = check_panel(stage / "panel", a.out / ".previews" / f"{name}.jpg")
     lights = build_lights(theme, stage / "lights")
-    manifest = {"name": name, "theme": str(a.theme), "built": dt.datetime.now().isoformat(timespec="seconds"),
+    manifest = {"name": name, "theme": str(tfile), "built": dt.datetime.now().isoformat(timespec="seconds"),
                 "panel": {**panel, **check}, "lights": lights,
                 "players": {b: hashlib.sha256((BIN / b).read_bytes()).hexdigest()[:16] for b in ("arc-panel", "arc-lights")}}
     (stage / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
@@ -447,6 +489,9 @@ def main(argv: list[str]) -> int:
     if final.exists():
         shutil.rmtree(final)
     stage.rename(final)
+    esc = lambda p: str(p).replace(" ", "\\ ")
+    rule = f"{esc(final / 'manifest.json')}: " + " ".join(esc(p) for p in sorted(INPUTS)) + "\n"
+    (a.out / f".{name}.d").write_text(rule)
     print(json.dumps(manifest, indent=1))
     return 0
 
