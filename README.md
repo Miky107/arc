@@ -30,7 +30,14 @@ A theme is a folder with a `theme.toml` and the assets it names (fonts,
 images); the profile takes the folder's name. Paths are relative to the file
 that names them, and a remote source is `{ url, sha256 }`, fetched once into
 the build cache and checked. `extends = "../winter/theme.toml"` inherits a
-theme and overrides parts of it (see `themes/night`).
+theme and overrides parts of it (see `themes/night`). A theme can live
+anywhere: `./arctl build path/to/theme --out build/profiles`.
+
+Fonts take `file` and `size`, plus `weight` (a variable font's weight axis)
+and `tabular = true` (every digit as wide as the widest, so changing numbers
+don't shift). Static elements are `text`, `line`, `rect` (`at`, `size`,
+`radius`, `color`) and `image`; the build stops if a font lacks a character
+that a static text or a widget can print.
 
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the

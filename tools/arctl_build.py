@@ -90,7 +90,7 @@ def docker(cmd: str, inputs: dict[str, Path], outputs: list[str], dest: Path) ->
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for arc, p in inputs.items():
             tar.add(str(p), arcname=arc)
-    script = f"set -eu; mkdir -p /w && cd /w && tar -xf - && {{ {cmd} ; }} >/w/.stdout && tar -cf - .stdout {' '.join(outputs)}"
+    script = f"set -eu; mkdir -p /w && cd /w && tar -xf - && {{ {cmd} ; }} >/w/.stdout || {{ cat /w/.stdout >&2; exit 1; }}; tar -cf - .stdout {' '.join(outputs)}"
     proc = subprocess.run(["docker", "run", "--rm", "-i", "--platform", "linux/amd64", "-e", "TZ=America/Bogota",
                            IMAGE, "sh", "-c", script], input=buf.getvalue(), capture_output=True)
     if proc.returncode:
@@ -121,6 +121,13 @@ def fonts_of(panel: dict, base: Path) -> dict[str, ImageFont.FreeTypeFont]:
         if not p.exists():
             raise ThemeError(f"font {name}: {p} not found")
         out[name] = ImageFont.truetype(str(used(p)), spec["size"])
+        if "weight" in spec:  # a variable font's weight axis, e.g. weight = 600
+            axes = out[name].get_variation_axes()
+            if not any(a["name"] == b"Weight" for a in axes):
+                raise ThemeError(f"font {name}: {p.name} has no weight axis")
+            out[name].set_variation_by_axes([spec["weight"] if a["name"] == b"Weight" else a["default"] for a in axes])
+        # tabular = true: every digit gets the widest digit's advance, so changing values don't shift
+        out[name].tabular = bool(spec.get("tabular", False))
     return out
 
 
@@ -177,6 +184,7 @@ def glyph_blob(used: dict[int, tuple[ImageFont.FreeTypeFont, str]]) -> bytes:
     for fid, (font, chars) in sorted(used.items()):
         ascent, descent = font.getmetrics()
         out += struct.pack("<BhhH", fid, ascent, descent, len(chars))
+        tab = max(round(font.getlength(d)) for d in "0123456789") if getattr(font, "tabular", False) else 0
         for ch in chars:
             adv = round(font.getlength(ch))
             x0, y0, x1, y1 = font.getbbox(ch, anchor="ls")
@@ -184,6 +192,8 @@ def glyph_blob(used: dict[int, tuple[ImageFont.FreeTypeFont, str]]) -> bytes:
             mask = Image.new("L", (max(1, w), max(1, h)), 0)
             if w and h:
                 ImageDraw.Draw(mask).text((-x0, -y0), ch, font=font, fill=255, anchor="ls")
+            if tab and ch.isdigit():  # centre the digit in the tabular cell
+                adv, x0 = tab, x0 + (tab - adv) // 2
             out += struct.pack("<IhhhHH", ord(ch), adv, x0, y0, w, h)
             out += mask.tobytes()[: w * h]
     return bytes(out)
@@ -331,6 +341,25 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
         elif r["kind"] == "stats":
             img = gradient(r["width"], *(colour(c) for c in r["gradient"]))
             d = ImageDraw.Draw(img)
+            for s in panel.get("static", []):
+                if s["region"] != i:
+                    continue
+                if s["kind"] == "text":
+                    bad = sorted({c for c in s["text"] if missing_glyph(F[s["font"]], c)})
+                    if bad:
+                        raise ThemeError(f"static text {s['text']!r}: font {s['font']!r} lacks glyphs for {bad!r}")
+                    d.text(tuple(s["at"]), s["text"], font=F[s["font"]], fill=colour(s["color"]), anchor=s.get("anchor", "la"))
+                elif s["kind"] == "line":
+                    d.line((*s["from"], *s["to"]), fill=colour(s["color"]), width=s.get("width", 1))
+                elif s["kind"] == "rect":
+                    (X, Y), (W, H) = s["at"], s["size"]
+                    d.rounded_rectangle((X, Y, X + W - 1, Y + H - 1), radius=s.get("radius", 0), fill=colour(s["color"]))
+                elif s["kind"] == "image":
+                    with Image.open(used(base / s["file"])) as im:
+                        img.paste(im.convert("RGB"), tuple(s["at"]))
+                else:
+                    raise ThemeError(f"unknown static kind {s['kind']!r}")
+            # widget tracks above the static layer, so a track on a card shows
             for w in widgets:
                 if w["region"] == i and w["kind"] == "ring":
                     cx, cy, rad = *w["center"], w["radius"]
@@ -338,18 +367,6 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                 if w["region"] == i and w["kind"] == "bar" and "track" in w:
                     X, Y = w["at"]; W, H = w["size"]
                     d.rectangle((X, Y, X + W - 1, Y + H - 1), fill=colour(w["track"]))
-            for s in panel.get("static", []):
-                if s["region"] != i:
-                    continue
-                if s["kind"] == "text":
-                    d.text(tuple(s["at"]), s["text"], font=F[s["font"]], fill=colour(s["color"]), anchor=s.get("anchor", "la"))
-                elif s["kind"] == "line":
-                    d.line((*s["from"], *s["to"]), fill=colour(s["color"]), width=s.get("width", 1))
-                elif s["kind"] == "image":
-                    with Image.open(used(base / s["file"])) as im:
-                        img.paste(im.convert("RGB"), tuple(s["at"]))
-                else:
-                    raise ThemeError(f"unknown static kind {s['kind']!r}")
             name = f"bg{i}.rgb"
             # framebuffer orientation (90 degrees cw), so the player reads one 16-row band per pread
             (dest / name).write_bytes(img.transpose(Image.Transpose.ROTATE_270).tobytes())
