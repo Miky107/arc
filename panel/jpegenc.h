@@ -3,15 +3,17 @@
  * written to give byte for byte what libjpeg-turbo gives for arc-panel's one
  * setting, so strips it encodes splice with strips baked by libjpeg:
  *
- *   1080-pixel-wide RGB rows, YCbCr 4:2:0 (h2v2), ISLOW integer DCT, quality Q
+ *   RGB rows of any width up to JE_W_MAX, YCbCr 4:2:0 (h2v2), ISLOW integer DCT, quality Q
  *   tables (jpeg_set_quality(Q, force_baseline)), the standard Huffman tables,
  *   restart_in_rows = 1 (one restart interval per MCU row), JFIF APP0.
  *
  * Each step copies libjpeg-turbo 2.1.5's arithmetic (file and function named at
  * each step); its SIMD paths are bit-exact with those C functions. A band is
- * one MCU row (16 rows): with one restart interval per MCU row every band is
- * an independent entropy-coded segment, so the caller can encode, cache and
- * splice bands one at a time. tests/inv/panel_props.c (`jpeg`) checks the
+ * one MCU row (16 rows, fewer in the last band when the height is not a
+ * multiple of 16): with one restart interval per MCU row every band is an
+ * independent entropy-coded segment, so the caller can encode, cache and
+ * splice bands one at a time. The right and bottom edges follow libjpeg:
+ * replicated samples, and dummy blocks that repeat a DC with no AC. tests/inv/panel_props.c (`jpeg`) checks the
  * bytes against libjpeg on random and adversarial images.
  */
 #ifndef ARC_JPEGENC_H
@@ -22,8 +24,8 @@
 #include <emmintrin.h>
 #endif
 
-#define JE_W 1080                  /* samples per row */
-#define JE_MCUS ((JE_W + 15) / 16) /* 68: the last MCU is half outside the image */
+#define JE_W_MAX 2400                        /* samples per row, at most */
+#define JE_MCUS(w) (((unsigned)(w) + 15) / 16) /* MCUs per row: the last may be partly outside */
 
 struct je_huff { uint16_t code[256]; uint8_t size[256]; };
 
@@ -110,7 +112,7 @@ static void je_setup(struct je *e, int quality) {
 
 /* jcmarker.c: SOI, JFIF APP0, DQT 0 and 1, SOF0, DHT (DC0 AC0 DC1 AC1), DRI, SOS.
  * Returns the header length. */
-static size_t je_header(const struct je *e, unsigned char *o, unsigned height) {
+static size_t je_header(const struct je *e, unsigned char *o, unsigned width, unsigned height) {
     unsigned char *p = o;
     static const unsigned char soi_app0[] = {0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0};
     memcpy(p, soi_app0, sizeof soi_app0); p += sizeof soi_app0;
@@ -118,7 +120,7 @@ static size_t je_header(const struct je *e, unsigned char *o, unsigned height) {
         *p++ = 0xFF; *p++ = 0xDB; *p++ = 0; *p++ = 67; *p++ = (unsigned char)t;
         for (int k = 0; k < 64; k++) *p++ = e->qval[t][je_zigzag[k]];
     }
-    const unsigned char sof[] = {0xFF, 0xC0, 0, 17, 8, height >> 8, height & 0xFF, JE_W >> 8, JE_W & 0xFF, 3,
+    const unsigned char sof[] = {0xFF, 0xC0, 0, 17, 8, height >> 8, height & 0xFF, width >> 8, width & 0xFF, 3,
                                  1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1};
     memcpy(p, sof, sizeof sof); p += sizeof sof;
     for (int t = 0; t < 4; t++) {
@@ -130,7 +132,7 @@ static size_t je_header(const struct je *e, unsigned char *o, unsigned height) {
         memcpy(p, je_bits[t], 16); p += 16;
         memcpy(p, je_vals(t), n); p += n;
     }
-    const unsigned char dri_sos[] = {0xFF, 0xDD, 0, 4, JE_MCUS >> 8, JE_MCUS & 0xFF,
+    const unsigned char dri_sos[] = {0xFF, 0xDD, 0, 4, JE_MCUS(width) >> 8, JE_MCUS(width) & 0xFF,
                                      0xFF, 0xDA, 0, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0};
     memcpy(p, dri_sos, sizeof dri_sos); p += sizeof dri_sos;
     return (size_t)(p - o);
@@ -349,25 +351,37 @@ static inline int je_flat(const int32_t *d) {
     return !x;
 }
 
-/* Encode one band: 16 rows of JE_W RGB pixels (row stride JE_W * 3) as one
- * MCU row with fresh DC predictions, flushed (restart marker left to the caller).
- * Returns the bytes written to out, or 0 if they exceed cap (out has room for
- * cap + JE_SLACK, so the check is exact and nothing is written past it). */
-static size_t je_band(const struct je *e, const unsigned char *rgb, unsigned char *out, size_t cap) {
+/* Encode one band: `rows` (1..16) rows of `width` RGB pixels (row stride
+ * width * 3) as one MCU row with fresh DC predictions, flushed (restart marker
+ * left to the caller). Fewer than 16 rows is the image's last band. Returns the
+ * bytes written to out, or 0 if they exceed cap (out has room for cap +
+ * JE_SLACK, so the check is exact and nothing is written past it). */
+static size_t je_band(const struct je *e, const unsigned char *rgb, unsigned width, int rows, unsigned char *out, size_t cap) {
     struct je_bits w = {0, 0, out, out + cap};
     int dc[3] = {0, 0, 0};
-    for (int m = 0; m < JE_MCUS; m++) {
+    const size_t stride = (size_t)width * 3;
+    /* bottom edge (jcprepct.c): the colour rows are padded to a whole row group (2)
+     * by repeating the last row, then each component to the MCU height by repeating
+     * its last row; Y block rows past the image are dummies (jccoefct.c) */
+    const int rows_c = rows + (rows & 1), crows = rows_c / 2, ydummy = rows <= 8;
+    for (unsigned m = 0; m < JE_MCUS(width); m++) {
         if (w.p > w.end) return 0;
-        int x0 = m * 16, cols = JE_W - x0 < 16 ? JE_W - x0 : 16; /* 16, or 8 in the last MCU */
+        unsigned x0 = m * 16, cols = width - x0 < 16 ? width - x0 : 16; /* fewer in a last, partial MCU */
         /* one colour over the whole MCU (most of a stats background): no conversion,
-         * downsampling or DCT; the padding columns repeat the last one, so they agree */
+         * downsampling or DCT; the padding repeats edge samples and dummy blocks
+         * repeat the DC before them, so they agree */
         const unsigned char *p0 = rgb + (size_t)x0 * 3;
         /* a row is one colour iff it equals itself shifted by a pixel; then every row
-         * must equal the first. Constant lengths let GCC inline the compares (16-byte
-         * loads and pcmpeqb) instead of calling musl's byte-at-a-time memcmp. */
-        int flat = cols == 16 ? !memcmp(p0, p0 + 3, 45) : !memcmp(p0, p0 + 3, 21);
-        for (int r = 1; r < 16 && flat; r++)
-            flat = cols == 16 ? !memcmp(p0 + (size_t)r * JE_W * 3, p0, 48) : !memcmp(p0 + (size_t)r * JE_W * 3, p0, 24);
+         * must equal the first. Constant lengths for a full MCU let GCC inline the
+         * compares (16-byte loads and pcmpeqb) instead of calling musl's memcmp. */
+        int flat;
+        if (cols == 16) {
+            flat = !memcmp(p0, p0 + 3, 45);
+            for (int r = 1; r < rows && flat; r++) flat = !memcmp(p0 + r * stride, p0, 48);
+        } else {
+            flat = cols == 1 || !memcmp(p0, p0 + 3, (cols - 1) * 3);
+            for (int r = 1; r < rows && flat; r++) flat = !memcmp(p0 + r * stride, p0, cols * 3);
+        }
         if (flat) {
             int16_t qy = je_qdc(e, 0, je_y(p0[0], p0[1], p0[2]));
             for (int k = 0; k < 4; k++) je_dc_block(&w, qy, &dc[0], &e->dc[0], &e->ac[0]);
@@ -377,21 +391,27 @@ static size_t je_band(const struct je *e, const unsigned char *rgb, unsigned cha
         }
         int32_t y[16][16], cb[16][16], cr[16][16];
         unsigned char edge[16 * 3];
-        for (int r = 0; r < 16; r++) {
-            const unsigned char *row = rgb + (size_t)r * JE_W * 3 + (size_t)x0 * 3;
+        for (int r = 0; r < rows; r++) {
+            const unsigned char *row = rgb + r * stride + (size_t)x0 * 3;
             if (cols < 16) { /* jcsample.c expand_right_edge(): repeat the last column */
                 memcpy(edge, row, (size_t)cols * 3);
-                for (int c = cols; c < 16; c++) memcpy(edge + c * 3, row + (cols - 1) * 3, 3);
+                for (unsigned c = cols; c < 16; c++) memcpy(edge + c * 3, row + (cols - 1) * 3, 3);
                 row = edge;
             }
             je_conv(row, y[r], cb[r], cr[r]);
         }
+        for (int r = rows; r < 16; r++) memcpy(y[r], y[rows - 1], sizeof y[r]);
+        if (rows < rows_c) { memcpy(cb[rows], cb[rows - 1], sizeof cb[0]); memcpy(cr[rows], cr[rows - 1], sizeof cr[0]); }
         int32_t d[64];
         int16_t q[64];
         int16_t last_y = 0;
         for (int by = 0; by < 2; by++)
             for (int bx = 0; bx < 2; bx++) {
-                if (x0 + bx * 8 >= JE_W) { /* jccoefct.c: a dummy block repeats the previous DC, no AC */
+                if (by && ydummy) { /* a dummy row below the image: the DC of the block before the row */
+                    je_dc_block(&w, last_y, &dc[0], &e->dc[0], &e->ac[0]);
+                    continue;
+                }
+                if (x0 + bx * 8 >= width) { /* jccoefct.c: a dummy block repeats the previous DC, no AC */
                     je_dc_block(&w, last_y, &dc[0], &e->dc[0], &e->ac[0]);
                     continue;
                 }
@@ -406,9 +426,11 @@ static size_t je_band(const struct je *e, const unsigned char *rgb, unsigned cha
             }
         for (int k = 0; k < 2; k++) { /* jcsample.c h2v2_downsample(): bias 1, 2, 1, 2 along the row */
             int32_t (*s)[16] = k ? cr : cb;
-            for (int r = 0; r < 8; r++)
+            for (int r = 0; r < 8; r++) {
+                int rr = r < crows ? r : crows - 1; /* below the image: the last chroma row again */
                 for (int c = 0; c < 8; c++)
-                    d[r * 8 + c] = (s[2 * r][2 * c] + s[2 * r][2 * c + 1] + s[2 * r + 1][2 * c] + s[2 * r + 1][2 * c + 1] + 1 + (c & 1)) >> 2;
+                    d[r * 8 + c] = (s[2 * rr][2 * c] + s[2 * rr][2 * c + 1] + s[2 * rr + 1][2 * c] + s[2 * rr + 1][2 * c + 1] + 1 + (c & 1)) >> 2;
+            }
             if (je_flat(d)) { je_dc_block(&w, je_qdc(e, 1, d[0]), &dc[1 + k], &e->dc[1], &e->ac[1]); continue; }
             for (int i = 0; i < 64; i++) d[i] -= 128;
             je_fdct(d);

@@ -83,13 +83,17 @@ static unsigned char *flatten(const struct piece *pc, int cnt, size_t *n) {
     return o;
 }
 
-/* Encode `rows` framebuffer rows (FB_W RGB pixels each) as one JPEG. Returns bytes or 0 on overflow. */
+/* The width of the test images and of encode_fb(): the framebuffer's, except in jpeg-scan. */
+static unsigned tw = FB_W;
+
+/* Encode `rows` framebuffer rows (tw RGB pixels each) as one JPEG. Returns bytes or 0 on overflow. */
 static size_t encode_fb(const unsigned char *fb, int rows, unsigned char *out, size_t cap) {
     enc_dest.buf = out; enc_dest.cap = cap;
+    lenc.image_width = tw;
     lenc.image_height = rows;
     jpeg_start_compress(&lenc, TRUE);
     while (lenc.next_scanline < (unsigned)rows) {
-        JSAMPROW r = (JSAMPROW)(fb + (size_t)lenc.next_scanline * FB_W * 3);
+        JSAMPROW r = (JSAMPROW)(fb + (size_t)lenc.next_scanline * tw * 3);
         jpeg_write_scanlines(&lenc, &r, 1);
     }
     jpeg_finish_compress(&lenc);
@@ -105,12 +109,12 @@ static void fixed_metrics(struct metrics *m) {
 }
 
 
-/* Test images for the encoder, framebuffer rows of FB_W RGB pixels. */
+/* Test images for the encoder, rows of tw RGB pixels. */
 static void image(unsigned char *fb, int rows, int kind) {
-    size_t n = (size_t)rows * FB_W * 3;
+    size_t n = (size_t)rows * tw * 3;
     unsigned char c0[3] = {rnd(), rnd(), rnd()};
     for (size_t i = 0; i < n; i++) {
-        size_t px = i / 3, x = px % FB_W, y = px / FB_W;
+        size_t px = i / 3, x = px % tw, y = px / tw;
         int ch = i % 3, v;
         switch (kind) {
         case 0: v = rnd() & 255; break;                                   /* noise */
@@ -118,38 +122,41 @@ static void image(unsigned char *fb, int rows, int kind) {
         case 2: v = ((x ^ y) & 1) * 255; break;                           /* checkerboard: highest frequency */
         case 3: v = c0[ch]; break;                                        /* flat */
         case 4: v = c0[ch] / 8 + (rnd() % 3); break;                      /* dark, nearly flat, like a background */
-        case 5: v = (int)((x * 255 / FB_W + y * 3 + ch * 40) & 255); break; /* gradient */
-        default: v = x >= FB_W - 9 ? (int)(rnd() & 255) : (int)(y * 7 + x / 16) & 255; /* busy right edge (padding) */
+        case 5: v = (int)((x * 255 / tw + y * 3 + ch * 40) & 255); break; /* gradient */
+        default: v = x >= tw - 9 ? (int)(rnd() & 255) : (int)(y * 7 + x / 16) & 255; /* busy right edge (padding) */
         }
         fb[i] = (unsigned char)v;
     }
     if (kind == 7) /* anti-aliased ink blobs on a dark field */
         for (int k = 0; k < 40; k++) {
-            int cx = rnd() % FB_W, cy = rnd() % rows, r = 2 + rnd() % 20;
+            int cx = rnd() % tw, cy = rnd() % rows, r = 2 + rnd() % 20;
             for (int y = cy - r; y <= cy + r; y++)
                 for (int x = cx - r; x <= cx + r; x++) {
-                    if (x < 0 || y < 0 || x >= FB_W || y >= rows) continue;
+                    if (x < 0 || y < 0 || x >= tw || y >= rows) continue;
                     int d = (x - cx) * (x - cx) + (y - cy) * (y - cy), a = d >= r * r ? 0 : 255 - 255 * d / (r * r);
-                    unsigned char *p = fb + ((size_t)y * FB_W + x) * 3;
+                    unsigned char *p = fb + ((size_t)y * tw + x) * 3;
                     for (int c = 0; c < 3; c++) p[c] = p[c] + ((c0[c] - p[c]) * a + 127) / 255;
                 }
         }
 }
 
-/* jpegenc's scan for `rows` framebuffer rows: bands with RST(k mod 8) between them, as render_region writes. */
+/* jpegenc's scan for `rows` rows of tw pixels: bands with RST(k mod 8) between
+ * them, as render_region writes; a last band of fewer than 16 rows if rows asks. */
 static size_t je_scan(const unsigned char *fb, int rows, unsigned char *out, size_t cap) {
     size_t len = 0;
-    for (int k = 0; k < rows / 16; k++) {
-        size_t n = je_band(&enc, fb + (size_t)k * 16 * FB_W * 3, out + len, cap - len);
+    int nb = (rows + 15) / 16;
+    for (int k = 0; k < nb; k++) {
+        int n_rows = rows - 16 * k < 16 ? rows - 16 * k : 16;
+        size_t n = je_band(&enc, fb + (size_t)k * 16 * tw * 3, tw, n_rows, out + len, cap - len);
         if (!n) return 0;
         len += n;
-        if (k + 1 < rows / 16) { out[len++] = 0xFF; out[len++] = 0xD0 + (k & 7); }
+        if (k + 1 < nb) { out[len++] = 0xFF; out[len++] = 0xD0 + (k & 7); }
     }
     return len;
 }
 
 static int cmd_jpeg(const char *dir) {
-    unsigned char *ref = malloc(4 * MAX_FRAME), *mine = malloc(4 * MAX_FRAME + JE_SLACK), *fb = malloc((size_t)400 * FB_W * 3);
+    unsigned char *ref = malloc(4 * MAX_FRAME), *mine = malloc(4 * MAX_FRAME + JE_SLACK), *fb = malloc((size_t)400 * JE_W_MAX * 3);
     int bad = 0; char first[200] = "";
     /* headers: every quality, as the player compares them with the strips' */
     for (int q = 1; q <= 100; q++) {
@@ -158,7 +165,7 @@ static int cmd_jpeg(const char *dir) {
         encoder_setup(q); je_setup(&enc, q);
         n = encode_fb(fb, 16, ref, 4 * MAX_FRAME);
         unsigned char h[HDR_CAP];
-        size_t mh = je_header(&enc, h, 16);
+        size_t mh = je_header(&enc, h, FB_W, 16);
         if (!n || split_jpeg(ref, n, &hl, &sl) || hl != mh || memcmp(ref, h, hl)) {
             if (!bad++) snprintf(first, sizeof first, "header at quality %d (%zu vs %zu B)", q, mh, hl);
         }
@@ -184,6 +191,32 @@ static int cmd_jpeg(const char *dir) {
             }
     PROP("jpeg-scan", bad == 0, "%ld random images (noise, 0/255 extremes, checkerboard, flat, near-flat dark, gradient, busy right edge, ink blobs; quality 1..100; 16..400 rows): jpegenc's entropy-coded scan equals libjpeg's (%ld B compared)%s%s",
          cases, bytes, bad ? "; first: " : "", first);
+    /* any size: widths 1..JE_W_MAX (partial last MCU, dummy blocks at the right)
+     * and heights 1..400 (a last band of 1..15 rows, dummy blocks at the bottom);
+     * header (SOF size, DRI) and scan against libjpeg's whole file */
+    cases = 0; bytes = 0; bad = 0;
+    static const unsigned widths[] = {1, 2, 7, 8, 9, 15, 16, 17, 24, 142, 428, 1080, 2400};
+    for (int kind = 0; kind < 8; kind++)
+        for (unsigned qi = 0; qi < sizeof qs / sizeof *qs; qi++)
+            for (int t = 0; t < 4; t++) {
+                tw = t < 2 ? widths[rnd() % (sizeof widths / sizeof *widths)] : 1 + rnd() % JE_W_MAX;
+                int rows = t == 0 ? 1 + (int)(rnd() % 16) : 1 + (int)(rnd() % (tw > 500 ? 200000 / tw : 400)); /* noise at quality 100 fits the buffer */
+                image(fb, rows, kind);
+                encoder_setup(qs[qi]); je_setup(&enc, qs[qi]);
+                size_t n = encode_fb(fb, rows, ref, 4 * MAX_FRAME), hl, sl;
+                unsigned char h[HDR_CAP];
+                size_t mh = je_header(&enc, h, tw, (unsigned)rows);
+                size_t m = je_scan(fb, rows, mine, 4 * MAX_FRAME);
+                cases++;
+                if (!n || split_jpeg(ref, n, &hl, &sl) || mh != hl || memcmp(ref, h, hl) || m != sl || memcmp(ref + hl, mine, sl)) {
+                    size_t at = 0;
+                    while (n && at < sl && at < m && ref[hl + at] == mine[at]) at++;
+                    if (!bad++) snprintf(first, sizeof first, "kind %d quality %d %ux%d: header %zu vs %zu B, scan %zu vs %zu B, first difference at byte %zu", kind, qs[qi], tw, rows, mh, hl, m, sl, at);
+                } else bytes += hl + sl;
+            }
+    tw = FB_W;
+    PROP("jpeg-any-size", bad == 0, "%ld random images (the 8 kinds; quality 1..100; width 1..%d, height 1..400, so partial last MCUs and last bands of 1..15 rows): jpegenc's header and scan equal libjpeg's (%ld B compared)%s%s",
+         cases, JE_W_MAX, bytes, bad ? "; first: " : "", first);
     /* rendered stats: the player's own strips against libjpeg on the same drawn pixels */
     for (int gap = 0; gap < 2; gap++) {
     static struct bundle b;

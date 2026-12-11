@@ -944,7 +944,7 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
             for (;;) {
                 int c = nextc[k];
                 size_t room_end = c < nb ? r->bands[c].off + delta : SCAN_CAP;
-                if (room_end >= w + JE_SLACK + 2) n = je_band(&enc, band, r->scan + w, room_end - w - JE_SLACK - 2);
+                if (room_end >= w + JE_SLACK + 2) n = je_band(&enc, band, FB_W, BAND, r->scan + w, room_end - w - JE_SLACK - 2);
                 if (n || c == nb || delta == SCAN_CAP - old_len) break;
                 /* no room before the next band to keep: move the rest to the end and retry */
                 size_t from = r->bands[c].off, nd = SCAN_CAP - old_len;
@@ -984,7 +984,7 @@ static int prime(struct bundle *b, const struct metrics *m) {
     if (stats) {
         unsigned char h[HDR_CAP];
         je_setup(&enc, b->quality);
-        size_t hl = je_header(&enc, h, 16);
+        size_t hl = je_header(&enc, h, FB_W, 16);
         if (!b->hdr_len) { memcpy(b->hdr, h, hl); b->hdr_len = hl; }
         else if (hl != b->hdr_len || !same_tables(b->hdr, h, hl)) return fail("stats tables differ from strips", NULL);
     }
