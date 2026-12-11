@@ -1,0 +1,259 @@
+"""arc-panel against a pseudo-terminal standing in for the HONGTAI panel (run as root in the test container).
+
+    python3 panel_tty.py ARC_PANEL SHARE_DIR
+
+SHARE_DIR holds profiles/{winter,night} and a `current` link. Prints one PASS/FAIL line per property.
+"""
+import os, pty, signal, struct, subprocess, sys, termios, threading, time, tty
+
+BIN, SHARE = sys.argv[1], sys.argv[2]
+BYID = "/dev/serial/by-id/usb-HONGTAI_MONITOR_test-if00"
+failures = 0
+
+
+def prop(name, ok, detail):
+    global failures
+    print(f"{'PASS' if ok else 'FAIL'} {name} {detail}", flush=True)
+    failures += 0 if ok else 1
+
+
+class Panel:
+    """A fake panel on a pty master: parses what arc-panel writes, optionally answers device info."""
+
+    def __init__(self, answer=True, answer_delay=0.0, on_info=None):
+        self.master, self.slave = pty.openpty()
+        tty.setraw(self.slave)
+        self.path = os.ttyname(self.slave)
+        self.answer, self.answer_delay, self.on_info = answer, answer_delay, on_info
+        self.events = []  # (time, kind, detail)
+        self.buf = b""
+        self.done = False
+        threading.Thread(target=self.reader, daemon=True).start()
+
+    def reader(self):
+        while not self.done:
+            try:
+                chunk = os.read(self.master, 1 << 16)
+            except OSError:
+                time.sleep(0.01)
+                continue
+            if not chunk:
+                time.sleep(0.01)
+                continue
+            self.buf += chunk
+            self.parse(time.monotonic())
+
+    def parse(self, now, eof=False):
+        b = self.buf
+        while b:
+            if b[:2] == b"\x55\xaa":
+                if len(b) < 4:
+                    break
+                ln = b[2] | b[3] << 8
+                if len(b) < ln:
+                    break
+                key, payload = b[4], b[5:ln - 2]
+                ok = sum(b[:ln - 2]) & 0xFFFF == (b[ln - 2] | b[ln - 1] << 8)
+                self.events.append((now, "ctl", (key, bytes(payload), ok)))
+                if key == 0x06:
+                    if self.on_info:
+                        self.on_info()
+                    if self.answer:
+                        threading.Timer(self.answer_delay, lambda: os.write(self.master, b"\x55\xaa\x0d\x00\x06HONGTAI-3.4")).start()
+                b = b[ln:]
+            elif b[:4] == b"\xff\xd9\xff\xd9":
+                if len(b) >= 8 and b[4:8] == b"\0\0\0\0":
+                    self.events.append((now, "clear", None)); b = b[8:]
+                elif len(b) >= 6 or (eof and len(b) == 4):
+                    self.events.append((now, "abort", None)); b = b[4:]
+                else:
+                    break
+            else:
+                if len(b) < 4:
+                    break
+                (n,) = struct.unpack_from("<I", b)
+                if n > 300 * 1024:
+                    self.events.append((now, "garbage", b[:16].hex())); b = b""
+                    break
+                if len(b) < 6 + n:
+                    break
+                ok = sum(b[:4 + n]) & 0xFFFF == (b[4 + n] | b[5 + n] << 8)
+                self.events.append((now, "img", (n, ok)))
+                b = b[6 + n:]
+        self.buf = b
+
+    def finish(self):
+        time.sleep(0.3)
+        self.parse(time.monotonic(), eof=True)
+        self.done = True
+
+    def kinds(self):
+        return [(k, d[0] if k == "ctl" else None) for _, k, d in self.events]
+
+    def wait_for(self, pred, timeout):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred(self):
+                return True
+            time.sleep(0.02)
+        return False
+
+
+def images(p):
+    return sum(1 for _, k, _ in p.events if k == "img")
+
+
+def start(port, *extra):
+    return subprocess.Popen([BIN, "run", "--bundle", f"{SHARE}/current/panel", "--port", port, *extra],
+                            stderr=subprocess.PIPE, text=True)
+
+
+def stop(proc, sig=signal.SIGTERM, timeout=10):
+    if proc.poll() is None:
+        proc.send_signal(sig)
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill(); proc.wait()
+        return "hung"
+    return proc.returncode
+
+
+def use(profile):
+    tmp = f"{SHARE}/.cur.tmp"
+    os.symlink(f"profiles/{profile}", tmp)
+    os.replace(tmp, f"{SHARE}/current")
+
+
+# ---------------------------------------------------------------- screen off on stop
+p = Panel()
+proc = start(p.path)
+p.wait_for(lambda p: images(p) >= 3, 15)
+rc = stop(proc)
+p.finish()
+tail = p.events[-2:]
+ok = (rc == 0 and len(tail) == 2 and tail[0][1] == "abort" and tail[1][1] == "ctl" and tail[1][2] == (0x14, b"\0\0", True))
+prop("stop-screen-off", ok, f"exit {rc}; last two writes {[(k, d) for _, k, d in tail]} (want abort FF D9 FF D9, then 0x14 [0,0] with a valid checksum)")
+
+p = Panel()
+proc = start(p.path, "--keep-on-exit")
+p.wait_for(lambda p: images(p) >= 3, 15)
+rc = stop(proc)
+p.finish()
+ok = rc == 0 and p.events[-1][1] == "clear" and not any(k == "ctl" and d[0] == 0x14 for _, k, d in p.events)
+prop("keep-on-exit-no-screen-off", ok, f"exit {rc}; last write {p.events[-1][1]}; 0x14 sent: {any(k == 'ctl' and d[0] == 0x14 for _, k, d in p.events)}")
+
+# ---------------------------------------------------------------- wake a silent panel, once
+os.makedirs(os.path.dirname(BYID), exist_ok=True)
+first = Panel(answer=False)
+second = Panel(answer=False)  # still silent after the restart: must not restart again
+if os.path.lexists(BYID):
+    os.unlink(BYID)
+os.symlink(second.path, BYID)
+t0 = time.monotonic()
+proc = start(first.path)
+came = second.wait_for(lambda p: images(p) >= 3, 30)
+alive = proc.poll() is None
+rc = stop(proc)
+first.finish(); second.finish()
+restarts = [k for k in first.kinds() + second.kinds() if k == ("ctl", 0x01)]
+ok = came and alive and len(restarts) == 1 and ("ctl", 0x01) in first.kinds() and ("ctl", 0x06) in second.kinds()
+prop("wake-silent-panel-once", ok, f"one 0x01 restart on the first port ({len(restarts)} total), device info asked again on the re-enumerated port, frames there: {images(second)}, still running: {alive}")
+os.unlink(BYID)
+
+first = Panel(answer=False)
+t0 = time.monotonic()
+proc = start(first.path)
+try:
+    rc = proc.wait(40)
+except subprocess.TimeoutExpired:
+    rc = "hung"; proc.kill()
+el = time.monotonic() - t0
+first.finish()
+prop("wake-terminates", rc == 1 and el < 25, f"panel never comes back: exit {rc} after {el:.1f} s (bound: 2 s + 60 x 0.25 s polling + start-up)")
+
+# ---------------------------------------------------------------- SIGHUP while starting (device info pending)
+sent = []
+p = Panel(answer=True, answer_delay=0.4)
+proc = None
+
+
+def hup_on_info():
+    if proc and not sent:
+        sent.append(time.monotonic())
+        proc.send_signal(signal.SIGHUP)
+
+
+p.on_info = hup_on_info
+proc = start(p.path)
+got = p.wait_for(lambda p: images(p) >= 3, 20)
+alive = proc.poll() is None
+rc = stop(proc)
+p.finish()
+restarts = sum(1 for k in p.kinds() if k == ("ctl", 0x01))
+prop("hup-during-start", got and alive and restarts == 0 and bool(sent),
+     f"SIGHUP while waiting for device info: running {alive} (exit {rc}), frames {images(p)}, panel restarts sent {restarts}")
+
+# ---------------------------------------------------------------- keepalive cadence under reload churn
+p = Panel()
+use("winter")
+proc = start(p.path)
+p.wait_for(lambda p: images(p) >= 1, 15)
+t_end = time.monotonic() + 12
+flip = 0
+while time.monotonic() < t_end:
+    time.sleep(0.35)
+    flip ^= 1
+    use("night" if flip else "winter")
+    proc.send_signal(signal.SIGHUP)
+time.sleep(1)
+use("winter")
+rc = stop(proc)
+p.finish()
+ka = [t for t, k, d in p.events if k == "ctl" and d[0] == 0x11]
+gaps = [b - a for a, b in zip(ka, ka[1:])]
+bad_img = sum(1 for _, k, d in p.events if k == "img" and not d[1])
+prop("keepalive-under-1.5s", bool(gaps) and max(gaps) < 1.5 and bad_img == 0,
+     f"{len(ka)} keepalives over {len(gaps) and ka[-1] - ka[0]:.1f} s with a reload every 0.35 s: max gap {max(gaps) if gaps else 0:.3f} s, "
+     f"mean {sum(gaps) / max(1, len(gaps)):.3f} s; {images(p)} frames, {bad_img} bad checksums")
+
+# ---------------------------------------------------------------- reload churn under AddressSanitizer, with refused reloads
+if len(sys.argv) > 3:
+    BIN = sys.argv[3]
+    os.makedirs(f"{SHARE}/profiles/broken/panel", exist_ok=True)
+    open(f"{SHARE}/profiles/broken/panel/panel.bin", "wb").write(b"ARCPxx")
+    p = Panel()
+    use("winter")
+    proc = subprocess.Popen([BIN, "run", "--bundle", f"{SHARE}/current/panel", "--port", p.path],
+                            stderr=subprocess.PIPE, text=True, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+    p.wait_for(lambda p: images(p) >= 1, 20)
+    order = ["night", "broken", "winter", "broken", "broken", "night", "winter"]
+    t_end = time.monotonic() + 10
+    k = 0
+    while time.monotonic() < t_end:
+        use(order[k % len(order)]); k += 1
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.2)
+        if k % 5 == 0:  # two signals back to back: one lands while the first reload runs
+            proc.send_signal(signal.SIGHUP)
+    use("broken"); proc.send_signal(signal.SIGHUP); time.sleep(1)
+    n_before = images(p)
+    time.sleep(1)
+    alive = proc.poll() is None
+    rc = stop(proc)
+    p.finish()
+    err = proc.stderr.read()
+    refused, reloaded = err.count("reload refused"), err.count("reloaded ")
+    bad = sum(1 for _, k_, d in p.events if k_ == "img" and not d[1])
+    prop("reload-churn-asan", alive and rc == 0 and refused > 0 and reloaded > 0 and bad == 0 and images(p) > n_before
+         and "AddressSanitizer" not in err,
+         f"{k} reloads in 10 s ({reloaded} applied, {refused} refused and kept the old bundle), frames kept flowing after a refusal: "
+         f"{images(p) > n_before}, {bad} bad checksums, ASan reports: {err.count('AddressSanitizer')}, exit {rc}")
+    # each applied reload sets the new profile's brightness (winter 70, night 30); refused ones send nothing
+    want = [30 if "/night/" in l else 70 for l in err.splitlines() if l.startswith("reloaded ")]
+    got = [d[1][0] for _, k_, d in p.events if k_ == "ctl" and d[0] == 0x03][1:]
+    prop("reload-sets-brightness", got == want and len(want) > 0,
+         f"brightness after each applied reload {got[:8]}{'...' if len(got) > 8 else ''} matches the profiles loaded: {got == want}")
+    use("winter")
+
+sys.exit(1 if failures else 0)

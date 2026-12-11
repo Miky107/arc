@@ -1,0 +1,50 @@
+{
+ "id": "lights-cpu-us",
+ "version": 1,
+ "outcome": "The ARGB fans show the winter-arc Direct effect while the lighting stack uses as little CPU and memory on arc as possible.",
+ "workload": {
+  "description": "The lighting stack (all its processes) drives the Aura controller for 70 s; first 10 s warmup discarded; each following 1 s window is one item (60 items).",
+  "arrival": {
+   "kind": "independent"
+  }
+ },
+ "correctness": "The stack keeps the controller in Direct mode and writes the effect without errors for the whole window (counter errors = 0); the owner confirms the look on the fans.",
+ "latency_unit": "us",
+ "conditions": [
+  "host arc",
+  "Aura USB controller 0b05:1aa6 on /dev/hidraw4",
+  "panel and lights services stopped during the sample",
+  "4 zones x 40 LEDs"
+ ],
+ "measures": [
+  {
+   "id": "cpu_ms_per_s",
+   "statistic": {
+    "kind": "mean"
+   },
+   "population": "succeeded"
+  }
+ ],
+ "criteria": [
+  {
+   "id": "no-errors",
+   "kind": "count",
+   "counter": "errors",
+   "at_most": 0
+  }
+ ],
+ "objective": {
+  "kind": "speed",
+  "measure": "cpu_ms_per_s"
+ },
+ "method": {
+  "source": "user_approved",
+  "description": "Each item's value is the summed CPU time (utime+stime, us) of every process of the stack in that 1 s window; peak RSS is the sum of VmHWM, counter peak_rss_kb. Sampled over SSH by a shell loop on arc. Rough estimate: agent-executed on physical hardware. Values are integer microseconds because Haydn latencies are integers; this supersedes the ms comparison of the same name, whose integer ms would round the candidate's few-ms windows to 0-3."
+ },
+ "tuning": {
+  "baseline": "Run as the systemd user service would run it on arc; no profiler; page cache warm.",
+  "candidate": "Run as the systemd user service would run it on arc; no profiler; page cache warm."
+ },
+ "rough_estimate": true,
+ "changed_share_bp": 10000
+}

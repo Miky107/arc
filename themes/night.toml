@@ -1,0 +1,9 @@
+# night: the winter panel dimmed, fans off. Example for schedules.
+extends = "winter.toml"
+name = "night"
+
+[panel]
+brightness = 30
+
+[lights]
+kind = "off"

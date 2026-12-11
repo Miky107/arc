@@ -1,0 +1,51 @@
+{
+ "id": "panel-cpu-us",
+ "version": 1,
+ "outcome": "The HONGTAI panel shows the winter layout (animation half + stats half, English labels) at 12 fps while using as little CPU and memory on arc as possible.",
+ "workload": {
+  "description": "The panel program streams to the real panel on arc for 70 s; the first 10 s are warmup and discarded; each following 1 s window is one item (60 items).",
+  "arrival": {
+   "kind": "independent"
+  }
+ },
+ "correctness": "Frames written to the panel in the 60 s window (counter frames_sent) must be at least 684 (95% of 12 fps), the process must not exit or log an error, and the owner confirms the layout on the physical panel.",
+ "latency_unit": "us",
+ "conditions": [
+  "host arc (Ryzen 9 9950X3D2, Ubuntu 26.10)",
+  "same panel /dev/ttyACM1 at fw 3.4",
+  "panel service and lights services stopped during the sample",
+  "same 204 animation frames",
+  "cpu governor and load as found; load recorded per set"
+ ],
+ "measures": [
+  {
+   "id": "cpu_ms_per_s",
+   "statistic": {
+    "kind": "mean"
+   },
+   "population": "succeeded"
+  }
+ ],
+ "criteria": [
+  {
+   "id": "frames",
+   "kind": "count",
+   "counter": "frames_sent",
+   "at_least": 684
+  }
+ ],
+ "objective": {
+  "kind": "speed",
+  "measure": "cpu_ms_per_s"
+ },
+ "method": {
+  "source": "user_approved",
+  "description": "Each item's value is the process CPU time (utime+stime from /proc/PID/stat, in microseconds) consumed in that 1 s window; peak RSS is VmHWM from /proc/PID/status at the end, recorded as counter peak_rss_kb. Sampled over SSH by a shell loop on arc. Rough estimate: agent-executed on physical hardware that the Haydn runner cannot reach. Values are integer microseconds because Haydn latencies are integers; this supersedes the ms comparison of the same name, whose integer ms would round the candidate's few-ms windows to 0-3."
+ },
+ "tuning": {
+  "baseline": "Run as the systemd user service would run it on arc; no profiler; page cache warm.",
+  "candidate": "Run as the systemd user service would run it on arc; no profiler; page cache warm."
+ },
+ "rough_estimate": true,
+ "changed_share_bp": 10000
+}

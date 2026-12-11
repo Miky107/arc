@@ -1,0 +1,264 @@
+# winter: night-blue Steamboat Willie (1928, public domain) + stats, deep-navy fans.
+# Coordinates are in the landscape view (2400x1080); region x/width on 16-px steps.
+# Paths are relative to this file. Colours are #rrggbb.
+
+name = "winter"
+
+[panel]
+fps = 12
+brightness = 70
+quality = 85
+size = [2400, 1080]
+font_dir = "../fonts"
+
+[panel.fonts]
+title = { file = "DejaVuSans-Bold.ttf", size = 46 }
+clock = { file = "DejaVuSans.ttf", size = 150 }
+date = { file = "DejaVuSans.ttf", size = 34 }
+big = { file = "DejaVuSans-Bold.ttf", size = 58 }
+label = { file = "DejaVuSans.ttf", size = 28 }
+row = { file = "DejaVuSansMono.ttf", size = 34 }
+
+[[panel.regions]]
+kind = "video"
+x = 0
+width = 1200
+source = "../media/steamboat-willie-1928-720p.webm"
+start = 21.5
+duration = 17
+# ffmpeg -vf chain after fps=; must output width x 1080 RGB
+filter = "crop=800:720:32:0,scale=1200:1080:flags=lanczos,format=gray,format=rgb24,lutrgb=r='3+val*0.38':g='6+val*0.48':b='13+val*0.64',vignette=PI/5"
+intermediate_q = 4
+
+[[panel.regions]]
+kind = "stats"
+x = 1200
+width = 1200
+gradient = ["#060a16", "#0c1326"]
+
+# Baked into the stats background, in this order.
+[[panel.static]]
+region = 1
+kind = "text"
+text = "A R C"
+font = "title"
+at = [80, 70]
+anchor = "la"
+color = "#80b0e8"
+
+[[panel.static]]
+region = 1
+kind = "line"
+from = [80, 140]
+to = [1120, 140]
+width = 2
+color = "#1a243c"
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "CPU"
+font = "label"
+at = [250, 647]
+anchor = "mm"
+color = "#687896"
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "TEMP"
+font = "label"
+at = [600, 647]
+anchor = "mm"
+color = "#687896"
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "RAM"
+font = "label"
+at = [950, 647]
+anchor = "mm"
+color = "#687896"
+
+[[panel.static]]
+region = 1
+kind = "line"
+from = [80, 800]
+to = [1120, 800]
+width = 2
+color = "#1a243c"
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "net ↓"
+font = "label"
+at = [90, 850]
+anchor = "la"
+color = "#687896"
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "net ↑"
+font = "label"
+at = [90, 912]
+anchor = "la"
+color = "#687896"
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "disk"
+font = "label"
+at = [90, 974]
+anchor = "la"
+color = "#687896"
+
+# Live widgets. metric: cpu temp ram disk net_down net_up uptime_h clock date.
+# text format: printf with one %d or %f for numbers, strftime for clock/date.
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "uptime_h"
+format = "up %d h"
+font = "label"
+at = [1120, 70]
+anchor = "ra"
+color = "#687896"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "clock"
+format = "%H:%M"
+font = "clock"
+at = [600, 255]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "date"
+format = "%a %-d %b"
+font = "date"
+at = [600, 360]
+anchor = "mm"
+color = "#687896"
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "cpu"
+center = [250, 595]
+radius = 140
+width = 16
+track = "#1a243c"
+colors = ["#80b0e8", "#d6e4f8"]
+ramp = [40, 95]
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "temp"
+center = [600, 595]
+radius = 140
+width = 16
+track = "#1a243c"
+colors = ["#80b0e8", "#d6e4f8"]
+ramp = [40, 95]
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "ram"
+center = [950, 595]
+radius = 140
+width = 16
+track = "#1a243c"
+colors = ["#80b0e8", "#d6e4f8"]
+ramp = [40, 95]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "cpu"
+format = "%d%%"
+font = "big"
+at = [250, 589]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "temp"
+format = "%d°"
+missing = "--"
+font = "big"
+at = [600, 589]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "ram"
+format = "%d%%"
+font = "big"
+at = [950, 589]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "net_down"
+format = "%7.1f Mb/s"
+font = "row"
+at = [1110, 850]
+anchor = "ra"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "net_up"
+format = "%7.1f Mb/s"
+font = "row"
+at = [1110, 912]
+anchor = "ra"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "disk"
+format = "%7d %%"
+font = "row"
+at = [1110, 974]
+anchor = "ra"
+color = "#d6e4f8"
+
+[lights]
+kind = "baked"
+effect = "aurora"
+fps = 25
+loop_seconds = 240
+zones = 4
+leds = 40
+level = 1.0
+seed = 1
+
+[lights.params]
+night = "#030612"
+steel = "#101e46"
+ice = "#304e87"
+glint = "#6e87be"
+# wave periods in seconds; snapped so a whole number fits in loop_seconds
+wave1 = { cycles_per_led_span = 1.3, period = -17.0, phase_per_zone = 1.7 }
+wave2 = { cycles_per_led_span = 0.7, period = 29.0, phase_per_zone = 0.9 }
+breath = { period = 23.0, depth = 0.15 }
+glints = { mean_interval = 4.0, duration = 2.0 }

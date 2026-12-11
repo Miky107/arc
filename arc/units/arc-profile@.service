@@ -1,0 +1,6 @@
+[Unit]
+Description=arc display: switch to profile %i
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/arctl use %i

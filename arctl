@@ -1,0 +1,52 @@
+#!/bin/sh
+# arctl (Mac side): build themes into profiles and ship them to arc.
+#   ./arctl bin                      compile arc-panel / arc-lights for linux/amd64
+#   ./arctl build themes/X.toml      build profile X into build/profiles/X
+#   ./arctl deploy [HOST]            copy players, arctl, units and all built profiles to HOST (default arc)
+# On arc, `arctl use|list|status|schedule` (arc/arctl) switches profiles.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+# bin: compile arc-panel and arc-lights for linux/amd64 (arc runs Ubuntu, glibc 2.44;
+# building on Ubuntu 24.04 / glibc 2.39 keeps the binaries forward compatible).
+# Docker here cannot mount this directory, so sources go in and binaries come
+# out as tar streams. Both players are fully static: arc needs no -dev package,
+# and no shared libc pages count against their RSS.
+build_bin() {
+  img=arc-build:24.04
+  if ! docker image inspect "$img" >/dev/null 2>&1; then
+    printf 'FROM --platform=linux/amd64 ubuntu:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev libjpeg-turbo8-dev >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
+      | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
+  fi
+  mkdir -p "$here/out/bin"
+  tar -C "$here" -cf - panel/arc-panel.c lights/arc-lights.c |
+  docker run --rm -i --platform linux/amd64 "$img" sh -euc '
+    mkdir -p /w/out && cd /w && tar -xf -
+    CFLAGS="-O2 -pipe -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -fno-plt -D_FORTIFY_SOURCE=2"
+    gcc $CFLAGS -static -o out/arc-panel panel/arc-panel.c -l:libjpeg.a -lm 1>&2
+    gcc $CFLAGS -static -o out/arc-lights lights/arc-lights.c 1>&2
+    strip out/arc-panel out/arc-lights
+    tar -C /w/out -cf - arc-panel arc-lights
+  ' | tar -C "$here/out/bin" -xf -
+  ls -la "$here/out/bin"
+}
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case $cmd in
+  bin) build_bin ;;
+  build)
+    [ -x "$here/out/bin/arc-panel" ] || build_bin
+    exec uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tools/arctl_build.py" "$@" ;;
+  deploy)
+    host=${1:-arc}
+    ssh "$host" 'mkdir -p ~/.local/bin ~/.local/share/arc/profiles ~/.config/systemd/user'
+    scp -q "$here/out/bin/arc-panel" "$here/out/bin/arc-lights" "$here/arc/arctl" "$host:.local/bin/"
+    scp -q "$here/arc/units/"*.service "$host:.config/systemd/user/"
+    for p in "$here"/build/profiles/*/; do
+      n=$(basename "$p")
+      ssh "$host" "rm -rf ~/.local/share/arc/profiles/.$n.new && mkdir -p ~/.local/share/arc/profiles/.$n.new"
+      scp -q -r "$p". "$host:.local/share/arc/profiles/.$n.new/"
+      # swap in place so a running player never sees a half-copied profile
+      ssh "$host" "cd ~/.local/share/arc/profiles && { [ -e $n ] && mv $n .$n.old || true; } && mv .$n.new $n && rm -rf .$n.old"
+    done
+    ssh "$host" 'systemctl --user daemon-reload' ;;
+  *) sed -n '2,7p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,15 @@
+[Unit]
+Description=arc display: Aura ARGB player (profile in ~/.local/share/arc/current)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/arc-lights
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+Nice=5
+MemoryMax=16M
+
+[Install]
+WantedBy=default.target

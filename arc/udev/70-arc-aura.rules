@@ -1,0 +1,5 @@
+# arc: let the plugdev group drive the ASUS Aura USB controller (0b05:1aa6)
+# without OpenRGB's rules or a seat session, so the
+# user services work under linger. Install:
+#   sudo install -m 644 70-arc-aura.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1aa6", MODE="0660", GROUP="plugdev"

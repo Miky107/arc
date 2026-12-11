@@ -1,0 +1,16 @@
+[Unit]
+Description=arc display: HONGTAI panel player (profile in ~/.local/share/arc/current)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=TZ=America/Bogota
+ExecStart=%h/.local/bin/arc-panel run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+Nice=5
+MemoryMax=48M
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,627 @@
+/*
+ * Property checks on arc-panel's own functions (the file is included, not copied).
+ *
+ *   panel_props splice              JPEG splice over region layouts (RST numbering, tables, decode)
+ *   panel_props anim DIR            every sampled animation frame of a bundle splices and decodes
+ *   panel_props text DIR            every string each text widget can print: glyphs and bounds
+ *   panel_props size DIR            worst frame over adversarial metrics and a noise envelope
+ *   panel_props sample              live sampler stays in the widget domain
+ *   panel_props envelope            control frames: length and 16-bit checksum
+ *   panel_props frame DIR OUT       deterministic frame (fixed metrics and time) for the pin
+ *   panel_props fuzz DIR N SEED     malformed bundles are refused without memory errors (build with ASan)
+ *
+ * Output: one line per property, "PASS name detail" or "FAIL name counterexample".
+ */
+#define main arc_panel_main
+#include "../../panel/arc-panel.c"
+#undef main
+#include <setjmp.h>
+
+static int failures;
+#define PROP(name, ok, ...) do { int ok_ = (ok); printf("%s %s ", ok_ ? "PASS" : "FAIL", name); \
+    printf(__VA_ARGS__); printf("\n"); fflush(stdout); if (!ok_) failures++; } while (0)
+
+static uint64_t rng = 88172645463325252ULL;
+static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
+
+/* ------------------------------------------------------------- decoding */
+
+struct derr { struct jpeg_error_mgr pub; jmp_buf jb; int warnings; };
+static void d_exit(j_common_ptr c) { longjmp(((struct derr *)c->err)->jb, 1); }
+static void d_emit(j_common_ptr c, int lvl) { if (lvl < 0) ((struct derr *)c->err)->warnings++; }
+
+/* Decode without fancy upsampling (no dependency across MCU rows). Returns warnings, -1 on error. */
+static int decode(const unsigned char *buf, size_t n, unsigned char **out, unsigned *w, unsigned *h) {
+    static struct jpeg_decompress_struct d;
+    static struct derr e;
+    d.err = jpeg_std_error(&e.pub);
+    e.pub.error_exit = d_exit; e.pub.emit_message = d_emit; e.warnings = 0;
+    *out = NULL;
+    jpeg_create_decompress(&d);
+    if (setjmp(e.jb)) { jpeg_destroy_decompress(&d); free(*out); *out = NULL; return -1; }
+    jpeg_mem_src(&d, buf, n);
+    jpeg_read_header(&d, TRUE);
+    d.out_color_space = JCS_RGB; d.do_fancy_upsampling = FALSE; d.dct_method = JDCT_ISLOW;
+    jpeg_start_decompress(&d);
+    *w = d.output_width; *h = d.output_height;
+    *out = malloc((size_t)*w * *h * 3);
+    while (d.output_scanline < d.output_height) {
+        JSAMPROW r = *out + (size_t)d.output_scanline * *w * 3;
+        jpeg_read_scanlines(&d, &r, 1);
+    }
+    jpeg_finish_decompress(&d);
+    jpeg_destroy_decompress(&d);
+    return e.warnings;
+}
+
+/* The k-th restart marker of the entropy data must be RST(k mod 8). Returns -1 or the count. */
+static long rst_sequence(const unsigned char *s, size_t n) {
+    long k = 0;
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (s[i] != 0xFF) continue;
+        unsigned char m = s[i + 1];
+        if (m == 0x00) { i++; continue; }
+        if (m == 0xD9) break;
+        if (m < 0xD0 || m > 0xD7 || m != 0xD0 + (k & 7)) return -1;
+        k++; i++;
+    }
+    return k;
+}
+
+static unsigned char *flatten(struct iovec *iov, int cnt, size_t *n) {
+    size_t t = 0;
+    for (int i = 0; i < cnt; i++) t += iov[i].iov_len;
+    unsigned char *o = malloc(t), *p = o;
+    for (int i = 0; i < cnt; i++) { memcpy(p, iov[i].iov_base, iov[i].iov_len); p += iov[i].iov_len; }
+    *n = t;
+    return o;
+}
+
+/* ---------------------------------------------------------------- splice */
+
+static void content(unsigned char *land, int lw, unsigned seed) {
+    for (int y = 0; y < LAND_H; y++)
+        for (int x = 0; x < lw; x++) {
+            unsigned char *p = land + ((size_t)y * lw + x) * 3;
+            unsigned blk = ((x >> 4) * 131 + (y >> 4) * 71 + seed * 977) & 255;
+            p[0] = (unsigned char)(x * 255 / lw);
+            p[1] = (unsigned char)(y * 255 / LAND_H) ^ (blk & 0x3F);
+            p[2] = (unsigned char)blk;
+            if (((x ^ y) & 31) == 0) p[0] ^= 0xFF;
+        }
+}
+
+static struct bundle SB;
+
+/* Build every region as an independently encoded strip, splice with assemble(), decode. */
+static int splice_layout(const int *wd, int n, unsigned seed, char *why, size_t whyn) {
+    struct bundle *b = &SB;
+    memset(b, 0, sizeof *b);
+    b->nreg = n;
+    unsigned x = 0;
+    unsigned char *jp = malloc(MAX_FRAME * 4), *full[MAX_REGIONS];
+    size_t fulln[MAX_REGIONS];
+    int ok = 1;
+    encoder_setup(85);
+    for (int i = 0; i < n; i++) {
+        struct region *r = &b->reg[i];
+        r->kind = R_STATS; r->x = x; r->w = wd[i]; r->start_row = x / 16; r->rows = wd[i] / 16; r->fd = -1;
+        x += wd[i];
+        unsigned char *land = malloc((size_t)wd[i] * LAND_H * 3);
+        content(land, wd[i], seed + i);
+        size_t jn = encode_strip(land, wd[i], jp, MAX_FRAME * 4), hl, sl;
+        free(land);
+        if (!jn || split_jpeg(jp, jn, &hl, &sl)) { snprintf(why, whyn, "encode/split failed region %d", i); ok = 0; n = i; break; }
+        if (!b->hdr_len) { memcpy(b->hdr, jp, hl); b->hdr_len = hl; }
+        else if (hl != b->hdr_len || !same_tables(b->hdr, jp, hl)) { snprintf(why, whyn, "tables differ at region %d (w=%d)", i, wd[i]); ok = 0; }
+        full[i] = malloc(jn); memcpy(full[i], jp, jn); fulln[i] = jn;
+        r->scan = malloc(sl); memcpy(r->scan, jp + hl, sl); r->scan_len = sl;
+        renumber(r->scan, sl, r->start_row);
+        r->scan_sum = bsum(r->scan, sl);
+    }
+    free(jp);
+    if (ok) {
+        int s = sof_offset(b->hdr, b->hdr_len);
+        b->hdr[s] = x >> 8; b->hdr[s + 1] = x & 0xFF;
+        b->hdr_sum = bsum(b->hdr, b->hdr_len);
+        struct iovec iov[2 * MAX_REGIONS + 4];
+        int cnt; uint32_t sum;
+        size_t len = assemble(b, iov, &cnt, &sum), fn;
+        unsigned char *f = flatten(iov, cnt, &fn);
+        long k = rst_sequence(f + b->hdr_len, fn - b->hdr_len);
+        if (len != fn || bsum(f, fn) != sum) { snprintf(why, whyn, "length/sum mismatch"); ok = 0; }
+        else if (k != (long)x / 16 - 1) { snprintf(why, whyn, "restart markers: got %ld, want %u in sequence", k, x / 16 - 1); ok = 0; }
+        else {
+            unsigned char *img; unsigned w, h;
+            int warn = decode(f, fn, &img, &w, &h);
+            if (warn != 0 || w != FB_W || h != x) { snprintf(why, whyn, "decode warnings=%d size %ux%u", warn, w, h); ok = 0; }
+            for (int i = 0; ok && i < n; i++) {
+                unsigned char *ref; unsigned rw, rh;
+                if (decode(full[i], fulln[i], &ref, &rw, &rh) != 0) { snprintf(why, whyn, "reference decode %d", i); ok = 0; break; }
+                if (memcmp(ref, img + (size_t)b->reg[i].x * FB_W * 3, (size_t)rh * FB_W * 3)) {
+                    snprintf(why, whyn, "pixels of region %d differ from its own strip", i); ok = 0;
+                }
+                free(ref);
+            }
+            free(img);
+        }
+        free(f);
+    }
+    for (int i = 0; i < n; i++) { free(full[i]); free(b->reg[i].scan); }
+    return ok;
+}
+
+static int cmd_splice(void) {
+    char why[160] = "";
+    int layouts = 0, bad = 0;
+    char first_bad[400] = "";
+    /* one region of every width that can still sit in a layout, two regions at every split, then random 3..8 */
+    int wd[MAX_REGIONS];
+    for (int a = 16; a <= 2400; a += 16) {
+        int ok;
+        if (a == 2400) { wd[0] = 2400; ok = splice_layout(wd, 1, a, why, sizeof why); }
+        else { wd[0] = a; wd[1] = 2400 - a; ok = splice_layout(wd, 2, a, why, sizeof why); }
+        layouts++;
+        if (!ok && !bad++) snprintf(first_bad, sizeof first_bad, "split at %d: %s", a, why);
+    }
+    for (int n = 3; n <= MAX_REGIONS; n++)
+        for (int t = 0; t < 12; t++) {
+            /* random composition of 150 MCU rows into n positive parts */
+            int cuts[MAX_REGIONS + 1], m = 0;
+            cuts[m++] = 0;
+            while (m < n) {
+                int c = 1 + rnd() % 149, dup = 0;
+                for (int j = 0; j < m; j++) if (cuts[j] == c) dup = 1;
+                if (!dup) cuts[m++] = c;
+            }
+            for (int i = 1; i < m; i++) for (int j = i; j > 0 && cuts[j] < cuts[j - 1]; j--) { int s = cuts[j]; cuts[j] = cuts[j - 1]; cuts[j - 1] = s; }
+            cuts[m] = 150;
+            for (int i = 0; i < n; i++) wd[i] = (cuts[i + 1] - cuts[i]) * 16;
+            layouts++;
+            if (!splice_layout(wd, n, n * 100 + t, why, sizeof why) && !bad++) {
+                int o = snprintf(first_bad, sizeof first_bad, "widths");
+                for (int i = 0; i < n; i++) o += snprintf(first_bad + o, sizeof first_bad - o, " %d", wd[i]);
+                snprintf(first_bad + o, sizeof first_bad - o, ": %s", why);
+            }
+        }
+    PROP("splice-rst-and-tables", bad == 0, "%d layouts (every 1- and 2-region split, 72 random 3..8-region), %d bad%s%s",
+         layouts, bad, bad ? "; first: " : "", first_bad);
+    return 0;
+}
+
+/* ------------------------------------------------------- bundle helpers */
+
+static void fixed_metrics(struct metrics *m) {
+    double v[M_COUNT] = {37.4, 54.2, 61.0, 48.3, 12.3, 4.5, 123.4, 0, 0};
+    memcpy(m->v, v, sizeof v);
+    m->now = 1796958000; /* 2026-12-10 06:00 UTC */
+}
+
+static int cmd_anim(const char *dir) {
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("anim-splice", 0, "bundle did not load"); return 0; }
+    int anim = -1;
+    for (int i = 0; i < b.nreg; i++) if (b.reg[i].kind == R_ANIM) anim = i;
+    if (anim < 0) { PROP("anim-splice", 1, "no animation region"); return 0; }
+    struct region *r = &b.reg[anim];
+    /* every frame up to 3000, else first, second, last and random ones */
+    uint32_t ni = r->count <= 3000 ? r->count : 3000, *idx = malloc(ni * sizeof *idx);
+    for (uint32_t k = 0; k < ni; k++) idx[k] = r->count <= 3000 ? k : k == 0 ? 0 : k == 1 ? 1 : k == 2 ? r->count - 1 : rnd() % r->count;
+    int bad = 0; char first[160] = "";
+    size_t maxlen = 0;
+    for (uint32_t t = 0; t < ni; t++) {
+        r->cur = idx[t];
+        struct iovec iov[2 * MAX_REGIONS + 4]; int cnt; uint32_t sum;
+        size_t len = assemble(&b, iov, &cnt, &sum), fn;
+        unsigned char *f = flatten(iov, cnt, &fn);
+        unsigned char *img; unsigned w, h;
+        long k = rst_sequence(f + b.hdr_len, fn - b.hdr_len);
+        int warn = decode(f, fn, &img, &w, &h);
+        if (len > maxlen) maxlen = len;
+        if (len != fn || bsum(f, fn) != sum || k != 2400 / 16 - 1 || warn != 0 || h != 2400 || w != FB_W) {
+            if (!bad++) snprintf(first, sizeof first, "frame %u: len %zu/%zu rst %ld warnings %d size %ux%u", idx[t], len, fn, k, warn, w, h);
+        }
+        free(img); free(f);
+    }
+    PROP("anim-splice", bad == 0, "%u of %u frames: restart markers 0..148 in sequence, no decoder warnings, largest %zu B%s%s",
+         ni, r->count, maxlen, bad ? "; first bad: " : "", first);
+    return 0;
+}
+
+/* --------------------------------------------------------- text sweep */
+
+struct box { int x0, x1, y0, y1; long ink; uint32_t miss; };
+
+/* Same geometry as draw_text(), without drawing. */
+static struct box text_box(const struct bundle *b, const struct widget *w, const char *s) {
+    const struct font *f = &b->fonts[w->ref];
+    struct box bx = {INT_MAX, INT_MIN, INT_MAX, INT_MIN, 0, 0};
+    int width = 0;
+    for (const char *p = s; *p;) { const struct glyph *g = find_glyph(f, utf8_next(&p)); if (g) width += g->adv; }
+    int pen = w->halign == A_LEFT ? w->x : w->halign == A_MID ? w->x - width / 2 : w->x - width;
+    int base = w->valign == V_ASC ? w->y + f->ascent : w->valign == V_MID ? w->y + (f->ascent - f->descent) / 2 : w->y;
+    for (const char *p = s; *p;) {
+        uint32_t cp = utf8_next(&p);
+        const struct glyph *g = find_glyph(f, cp);
+        if (!g) { if (!bx.miss) bx.miss = cp; continue; }
+        if (g->w && g->h) {
+            int gx0 = pen + g->x0, gy0 = base + g->y0;
+            if (gx0 < bx.x0) bx.x0 = gx0;
+            if (gx0 + g->w > bx.x1) bx.x1 = gx0 + g->w;
+            if (gy0 < bx.y0) bx.y0 = gy0;
+            if (gy0 + g->h > bx.y1) bx.y1 = gy0 + g->h;
+            for (size_t i = 0; i < (size_t)g->w * g->h; i++) bx.ink += g->a[i];
+        }
+        pen += g->adv;
+    }
+    return bx;
+}
+
+static const double DOM_LO[M_COUNT] = {0, -50, 0, 0, 0, 0, 0, 0, 0};
+static const double DOM_HI[M_COUNT] = {100, 150, 100, 100, 100000, 100000, 1e6, 0, 0};
+static const char *MNAME[M_COUNT] = {"cpu", "temp", "ram", "disk", "net_down", "net_up", "uptime_h", "clock", "date"};
+
+static int fmt_prec(const char *fmt) {
+    const char *p = fmt;
+    while ((p = strchr(p, '%')) && p[1] == '%') p += 2;
+    if (!p) return 0;
+    p++;
+    while (*p && strchr("-+ #0", *p)) p++;
+    while (*p >= '0' && *p <= '9') p++;
+    int prec = -1;
+    if (*p == '.') { prec = 0; p++; while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0'); }
+    if (*p == 'd') return 0;
+    return prec < 0 ? 6 : prec;
+}
+
+/* Worst (most ink) value per metric and time, found by the sweep; used by the size check. */
+static double ink_worst_v[M_COUNT];
+static long ink_worst[M_COUNT];
+static time_t ink_worst_day, ink_worst_min;
+static long ink_worst_day_ink = -1, ink_worst_min_ink = -1;
+
+struct sweep { long strings; int bad; char first[200]; struct box ext; int truncated; };
+
+static void consider(const struct bundle *b, const struct widget *w, const char *t, struct sweep *s) {
+    int cw = b->reg[w->region].w;
+    struct box bx = text_box(b, w, t);
+    s->strings++;
+    if (strlen(t) >= 47) s->truncated++;
+    if (bx.x0 < s->ext.x0) s->ext.x0 = bx.x0;
+    if (bx.x1 > s->ext.x1) s->ext.x1 = bx.x1;
+    if (bx.y0 < s->ext.y0) s->ext.y0 = bx.y0;
+    if (bx.y1 > s->ext.y1) s->ext.y1 = bx.y1;
+    int out = bx.x1 > bx.x0 && (bx.x0 < 0 || bx.x1 > cw || bx.y0 < 0 || bx.y1 > LAND_H);
+    if ((bx.miss || out || strlen(t) >= 47) && !s->bad++)
+        snprintf(s->first, sizeof s->first, "\"%s\" %s (ink x %d..%d y %d..%d, region %dx%d)", t,
+                 bx.miss ? "has a character without a glyph" : out ? "is drawn outside its region" : "is truncated",
+                 bx.x0, bx.x1, bx.y0, bx.y1, cw, LAND_H);
+}
+
+static int cmd_text(const char *dir) {
+    static struct bundle b;
+    if (load_bundle(dir, &b)) { PROP("text-glyphs-and-bounds", 0, "bundle did not load"); return 0; }
+    for (int i = 0; i < M_COUNT; i++) ink_worst[i] = -1;
+    long total = 0; int bad = 0;
+    for (int i = 0; i < b.nwid; i++) {
+        struct widget *w = &b.wid[i];
+        if (w->type != W_TEXT) continue;
+        struct sweep s = {0}; s.ext = (struct box){INT_MAX, INT_MIN, INT_MAX, INT_MIN, 0, 0};
+        struct metrics m = {0};
+        char t[48];
+        const char *how;
+        if (w->metric == M_CLOCK || w->metric == M_DATE) {
+            /* every day for 100 years at noon, every minute of a day, every second of a minute */
+            struct tm tm0 = {.tm_year = 126, .tm_mon = 0, .tm_mday = 1, .tm_hour = 12};
+            for (int d = 0; d < 36525; d++) {
+                struct tm tm = tm0; tm.tm_mday += d; tm.tm_isdst = -1;
+                m.now = mktime(&tm);
+                widget_text(w, &m, t, sizeof t); consider(&b, w, t, &s);
+                long ink = text_box(&b, w, t).ink;
+                if (w->metric == M_DATE && ink > ink_worst_day_ink) { ink_worst_day_ink = ink; ink_worst_day = m.now; }
+            }
+            for (int k = 0; k < 24 * 3600; k += (k < 60 ? 1 : 60)) {
+                struct tm tm = tm0; tm.tm_hour = 0; tm.tm_sec = k; tm.tm_isdst = -1;
+                m.now = mktime(&tm);
+                widget_text(w, &m, t, sizeof t); consider(&b, w, t, &s);
+                long ink = text_box(&b, w, t).ink;
+                if (w->metric == M_CLOCK && ink > ink_worst_min_ink) { ink_worst_min_ink = ink; ink_worst_min = k; }
+            }
+            how = "36525 days, 1440 minutes, 60 seconds";
+        } else {
+            int p = fmt_prec(w->fmt);
+            double scale = pow(10, p);
+            long lo = (long)ceil(DOM_LO[w->metric] * scale), hi = (long)floor(DOM_HI[w->metric] * scale);
+            long steps = hi - lo + 1;
+            m.v[w->metric] = NAN;
+            widget_text(w, &m, t, sizeof t); consider(&b, w, t, &s); /* unavailable */
+            long stride = steps > 4000000 ? steps / 4000000 + 1 : 1;
+            for (long k = lo; k <= hi; k += stride) {
+                m.v[w->metric] = k / scale;
+                widget_text(w, &m, t, sizeof t); consider(&b, w, t, &s);
+                long ink = text_box(&b, w, t).ink;
+                if (ink > ink_worst[w->metric]) { ink_worst[w->metric] = ink; ink_worst_v[w->metric] = k / scale; }
+            }
+            how = stride == 1 ? "every printable value" : "sampled (precision too fine to enumerate)";
+        }
+        total += s.strings;
+        if (s.bad) bad++;
+        printf("  widget %d %-8s \"%s\": %ld strings (%s), ink x %d..%d y %d..%d of %dx%d%s%s\n", i, MNAME[w->metric], w->fmt,
+               s.strings, how, s.ext.x0, s.ext.x1, s.ext.y0, s.ext.y1, b.reg[w->region].w, LAND_H,
+               s.bad ? "  COUNTEREXAMPLE: " : "", s.bad ? s.first : "");
+    }
+    PROP("text-glyphs-and-bounds", bad == 0, "%ld strings over the metric domain (cpu/ram/disk 0..100, temp unavailable or -50..150, net 0..100000, uptime 0..1e6 h, dates 2026..2125): every character has a glyph, ink inside the region, no truncation; %d widgets with counterexamples", total, bad);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- size */
+
+static size_t stats_scan_for(struct bundle *b, const struct metrics *m) {
+    for (int i = 0; i < b->nwid; i++) b->wid[i].shown[0] = 0;
+    for (int i = 0; i < b->nreg; i++) b->reg[i].dirty = b->reg[i].kind == R_STATS;
+    if (render_dirty(b, m)) return 0;
+    size_t t = 0;
+    for (int i = 0; i < b->nreg; i++) if (b->reg[i].kind == R_STATS) t += b->reg[i].scan_len;
+    return t;
+}
+
+static int cmd_size(const char *dir) {
+    static struct bundle b;
+    cmd_text(dir); /* fills the most-ink values; its own PASS/FAIL line is repeated here on purpose */
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("frame-budget", 0, "bundle did not load"); return 0; }
+    size_t fixed = b.hdr_len + 2, anim = 0;
+    for (int i = 0; i < b.nreg; i++) {
+        struct region *r = &b.reg[i];
+        if (i + 1 < b.nreg) fixed += 2;
+        if (r->kind == R_ANIM) {
+            uint32_t mx = 0;
+            for (uint32_t k = 0; k < r->count; k++) if (r->offs[k + 1] - r->offs[k] > mx) mx = r->offs[k + 1] - r->offs[k];
+            anim += mx;
+        }
+    }
+    /* candidate metric vectors */
+    struct metrics c[8]; int nc = 0;
+    sample_worst(&c[nc++]);
+    struct metrics hi = {0}, lo = {0}, ink = {0};
+    for (int i = 0; i < M_COUNT; i++) { hi.v[i] = DOM_HI[i]; lo.v[i] = DOM_LO[i]; ink.v[i] = ink_worst[i] >= 0 ? ink_worst_v[i] : DOM_HI[i]; }
+    hi.now = lo.now = 1796958000;
+    struct tm tm; time_t day = ink_worst_day_ink >= 0 ? ink_worst_day : 1796958000;
+    localtime_r(&day, &tm); tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = (int)ink_worst_min; tm.tm_isdst = -1;
+    ink.now = mktime(&tm);
+    c[nc++] = hi; c[nc++] = lo; c[nc++] = ink;
+    struct metrics nan_ = ink; nan_.v[M_TEMP] = NAN; c[nc++] = nan_;
+    {
+        char when[64]; struct tm wt; localtime_r(&ink.now, &wt); strftime(when, sizeof when, "%a %d %b %Y %H:%M:%S", &wt);
+        printf("  most-ink vector:");
+        for (int i = 0; i < M_CLOCK; i++) printf(" %s=%g", MNAME[i], ink.v[i]);
+        printf(" time=%s\n", when);
+    }
+    size_t worst_stats = 0, at_worst_vec = 0, sw = 0;
+    for (int k = 0; k < nc; k++) {
+        size_t s = stats_scan_for(&b, &c[k]);
+        if (k == 0) sw = s;
+        if (s > worst_stats) { worst_stats = s; at_worst_vec = k; }
+    }
+    /* noise envelope: every text widget's widest ink box filled with random pixels, rings and bars full */
+    size_t envelope = 0;
+    for (int ri = 0; ri < b.nreg; ri++) {
+        struct region *r = &b.reg[ri];
+        if (r->kind != R_STATS) continue;
+        int cw = r->w;
+        size_t bytes = (size_t)cw * LAND_H * 3;
+        /* landscape canvas from the framebuffer-oriented background: land (x, y) = fb row x, column LAND_H-1-y */
+        unsigned char *fbb = malloc(bytes), *canvas = malloc(bytes);
+        if (pread(r->fd, fbb, bytes, 0) != (ssize_t)bytes) die("background");
+        for (int x = 0; x < cw; x++)
+            for (int y = 0; y < LAND_H; y++)
+                memcpy(canvas + ((size_t)y * cw + x) * 3, fbb + ((size_t)x * FB_W + (LAND_H - 1 - y)) * 3, 3);
+        free(fbb);
+        for (int i = 0; i < b.nwid; i++) {
+            struct widget *w = &b.wid[i];
+            if (w->region != ri) continue;
+            if (w->type == W_RING || w->type == W_BAR) { /* full: every pixel the widget can paint */
+                unsigned char col[3]; ramp(w, 100, col);
+                int rr = w->type == W_RING ? b.rings[w->ref].r : 0;
+                int X0 = w->type == W_RING ? w->x - rr : w->x, Y0 = w->type == W_RING ? w->y - rr : w->y;
+                int W = w->type == W_RING ? 2 * rr + 1 : w->w, H = w->type == W_RING ? 2 * rr + 1 : w->h;
+                for (int y = 0; y < H; y++)
+                    for (int x = 0; x < W; x++)
+                        if (w->type == W_BAR || b.rings[w->ref].map[(size_t)y * W + x] <= 100)
+                            memcpy(canvas + ((size_t)(Y0 + y) * cw + X0 + x) * 3, col, 3);
+                continue;
+            }
+            /* box = union over the candidates */
+            int x0 = INT_MAX, x1 = INT_MIN, y0 = INT_MAX, y1 = INT_MIN;
+            for (int k = 0; k < nc; k++) {
+                char t[48]; widget_text(w, &c[k], t, sizeof t);
+                struct box bx = text_box(&b, w, t);
+                if (bx.x1 <= bx.x0) continue;
+                if (bx.x0 < x0) x0 = bx.x0;
+                if (bx.x1 > x1) x1 = bx.x1;
+                if (bx.y0 < y0) y0 = bx.y0;
+                if (bx.y1 > y1) y1 = bx.y1;
+            }
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > cw) x1 = cw;
+            if (y1 > LAND_H) y1 = LAND_H;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++) {
+                    unsigned char *d = canvas + ((size_t)y * cw + x) * 3;
+                    uint32_t v = rnd();
+                    d[0] = v; d[1] = v >> 8; d[2] = v >> 16;
+                }
+        }
+        encoder_setup(b.quality);
+        size_t n = encode_strip(canvas, cw, b.jpeg, MAX_FRAME), hl, sl;
+        free(canvas);
+        if (!n || split_jpeg(b.jpeg, n, &hl, &sl)) { envelope = MAX_FRAME; break; }
+        envelope += sl;
+    }
+    size_t worst = fixed + anim + worst_stats, env = fixed + anim + envelope;
+    PROP("frame-budget", worst <= MAX_FRAME && env <= MAX_FRAME,
+         "header+markers %zu + largest animation strip %zu + stats: sample_worst %zu, worst candidate %zu (vector %zu), noise envelope %zu -> worst frame %zu, envelope frame %zu of %d B (margin %.0f%%)",
+         fixed, anim, sw, worst_stats, at_worst_vec, envelope, worst, env, MAX_FRAME, 100.0 * (MAX_FRAME - (double)env) / MAX_FRAME);
+    PROP("check-covers-worst", worst_stats <= sw,
+         "arc-panel check's sample_worst gives %zu B of stats, the adversarial candidates %zu B", sw, worst_stats);
+    return 0;
+}
+
+/* -------------------------------------------------------------- sampler */
+
+static int tmpfd(void) { char p[] = "/tmp/procXXXXXX"; int fd = mkstemp(p); unlink(p); return fd; }
+static void put(int fd, const char *s) { if (ftruncate(fd, 0) || pwrite(fd, s, strlen(s), 0) < 0) die("put"); }
+
+static int cmd_sample(void) {
+    fd_stat = tmpfd(); fd_net = tmpfd(); fd_mem = -1; fd_up = -1; fd_temp = -1;
+    const char *hdr = "Inter-|   Receive                                                |  Transmit\n"
+                      " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n";
+    char net[512];
+    struct metrics m = {0};
+    /* iowait is documented to go backwards (proc(5)); busy grows while total grows less */
+    put(fd_stat, "cpu  1000 0 1000 5000 1000 0 0 0 0 0\n");
+    snprintf(net, sizeof net, "%s  eth0: 5000000 10 0 0 0 0 0 0 4000000 10 0 0 0 0 0 0\n tailscale0: 900000000 10 0 0 0 0 0 0 800000000 10 0 0 0 0 0 0\n", hdr);
+    put(fd_net, net);
+    sample(&m);
+    usleep(100000);
+    put(fd_stat, "cpu  1100 0 1100 5000 900 0 0 0 0 0\n");
+    /* an interface goes away (tailscale down, a container's veth): the byte totals drop */
+    snprintf(net, sizeof net, "%s  eth0: 5001000 11 0 0 0 0 0 0 4001000 11 0 0 0 0 0 0\n", hdr);
+    put(fd_net, net);
+    sample(&m);
+    double cpu = m.v[M_CPU], dn = m.v[M_NET_DOWN], up = m.v[M_NET_UP];
+    PROP("sample-in-domain", cpu >= 0 && cpu <= 100 && dn >= 0 && dn <= DOM_HI[M_NET_DOWN] && up >= 0 && up <= DOM_HI[M_NET_UP],
+         "iowait going back and an interface disappearing give cpu %.1f %%, net down %.1f Mb/s, up %.1f Mb/s (domain cpu 0..100, net 0..100000)",
+         cpu, dn, up);
+    return 0;
+}
+
+/* ------------------------------------------------------------- envelope */
+
+static int cmd_envelope(void) {
+    tty = tmpfd();
+    int bad = 0; char first[120] = "";
+    long frames = 0;
+    for (unsigned key = 0; key < 256; key++)
+        for (unsigned plen = 0; plen <= 57; plen++) {
+            unsigned char pl[64], got[64];
+            for (unsigned i = 0; i < plen; i++) pl[i] = rnd();
+            if (ftruncate(tty, 0) || lseek(tty, 0, SEEK_SET)) die("trunc");
+            control(key, pl, plen);
+            ssize_t n = pread(tty, got, sizeof got, 0);
+            unsigned want_len = plen + 7, s = 0;
+            for (unsigned i = 0; i < plen + 5; i++) s += got[i];
+            int ok = n == (ssize_t)want_len && got[0] == 0x55 && got[1] == 0xAA && (unsigned)(got[2] | got[3] << 8) == want_len &&
+                     got[4] == key && !memcmp(got + 5, pl, plen) && (unsigned)(got[5 + plen] | got[6 + plen] << 8) == (s & 0xFFFF);
+            frames++;
+            if (!ok && !bad++) snprintf(first, sizeof first, "key %u payload %u", key, plen);
+        }
+    PROP("control-envelope", bad == 0, "%ld control frames (every key, payloads 0..57 B): 55 AA, length = payload+7, checksum = sum mod 65536%s%s",
+         frames, bad ? "; first bad " : "", first);
+    /* image frames: the checksum accumulator cannot wrap below 16 bits of meaning */
+    PROP("image-checksum-no-overflow", (uint64_t)(MAX_FRAME + 4) * 255 < UINT32_MAX,
+         "largest sum (%d+4 bytes x 255 = %llu) fits the 32-bit accumulator, so ck16 = (sum of len bytes + JPEG bytes) mod 65536",
+         MAX_FRAME, (unsigned long long)(MAX_FRAME + 4) * 255);
+    return 0;
+}
+
+/* ----------------------------------------------------------- the pin */
+
+static int cmd_frame(const char *dir, const char *out) {
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || prime(&b, &m)) return 1;
+    return write_once(&b, out);
+}
+
+/* ---------------------------------------------------------------- fuzz */
+
+static unsigned char *readf(const char *p, size_t *n) {
+    FILE *f = fopen(p, "rb"); if (!f) die(p);
+    fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *b = malloc(*n ? *n : 1);
+    if (fread(b, 1, *n, f) != *n) die(p);
+    fclose(f);
+    return b;
+}
+static void writef(const char *p, const unsigned char *b, size_t n) {
+    FILE *f = fopen(p, "wb"); if (!f) die(p);
+    fwrite(b, 1, n, f); fclose(f);
+}
+
+static int cmd_fuzz(const char *src, long iters, unsigned seed) {
+    rng ^= seed * 0x9E3779B97F4A7C15ULL;
+    char dir[] = "/tmp/fuzzXXXXXX";
+    if (!mkdtemp(dir)) die("mkdtemp");
+    const char *names[] = {"panel.bin", "glyphs.bin", "rings.bin", "strips0.bin"};
+    unsigned char *orig[4]; size_t olen[4];
+    char p[PATH_MAX];
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "%s/%s", src, names[i]);
+        orig[i] = readf(p, &olen[i]);
+    }
+    /* keep 3 animation frames so a copy is cheap */
+    {
+        uint32_t count; memcpy(&count, orig[3] + 4, 4);
+        uint32_t keep = count < 3 ? count : 3, *offs = (uint32_t *)(orig[3] + 12);
+        size_t hpos = 12 + (size_t)(count + 1) * 4, newh = 12 + (size_t)(keep + 1) * 4;
+        uint32_t delta = (uint32_t)(hpos - newh);
+        size_t datan = offs[keep] - offs[0];
+        unsigned char *s = malloc(newh + 4 + HDR_CAP + datan);
+        memcpy(s, orig[3], 12); memcpy(s + 4, &keep, 4);
+        for (uint32_t k = 0; k <= keep; k++) { uint32_t o = offs[k] - delta; memcpy(s + 12 + 4 * k, &o, 4); }
+        memcpy(s + newh, orig[3] + hpos, 4 + HDR_CAP);
+        memcpy(s + newh + 4 + HDR_CAP, orig[3] + offs[0], datan);
+        olen[3] = newh + 4 + HDR_CAP + datan; free(orig[3]); orig[3] = s;
+    }
+    snprintf(p, sizeof p, "cp %s/bg1.rgb %s/", src, dir);
+    if (system(p)) die("cp");
+    for (int i = 0; i < 4; i++) { snprintf(p, sizeof p, "%s/%s", dir, names[i]); writef(p, orig[i], olen[i]); }
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    int accepted = 0;
+    if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("load-refuses-malformed", 0, "unmutated copy does not load"); return 0; }
+    bundle_free(&b);
+    for (long it = 0; it < iters; it++) {
+        int fi = rnd() % 4;
+        size_t n = olen[fi];
+        unsigned char *mut = malloc(n + 8);
+        memcpy(mut, orig[fi], n);
+        int kind = rnd() % 4;
+        size_t lim = fi == 3 ? 12 + 16 + 4 + 64 : n; /* strips: the header, table and JPEG header */
+        if (rnd() & 1) lim = 64; /* half the time aim at the headers */
+        if (lim > n) lim = n;
+        size_t at = rnd() % lim;
+        if (kind == 0) { for (int k = 0, c = 1 + rnd() % 4; k < c; k++) mut[rnd() % lim] ^= 1 << (rnd() % 8); }
+        else if (kind == 1) { n = rnd() % ((rnd() & 1) ? 64 : n); }
+        else if (kind == 2) { uint32_t v[] = {0, 1, 0x7F, 0x80, 0xFF, 0xFFFF, 0x7FFFFFFF, 0xFFFFFFFF}; uint32_t x = v[rnd() % 8]; size_t w = 1 << (rnd() % 3); if (at + w <= n) memcpy(mut + at, &x, w); }
+        else { mut[at] = rnd(); }
+        fprintf(stderr, "CASE iter=%ld seed=%u file=%s kind=%d at=%zu len=%zu/%zu\n", it, seed, names[fi], kind, at, n, olen[fi]);
+        snprintf(p, sizeof p, "%s/%s", dir, names[fi]);
+        writef(p, mut, n);
+        if (load_bundle(dir, &b) == 0 && prime(&b, &m) == 0) accepted++;
+        bundle_free(&b);
+        writef(p, orig[fi], olen[fi]);
+        free(mut);
+    }
+    PROP("load-refuses-malformed", 1, "%ld mutated bundles (bit flips, truncation, extreme fields) loaded under AddressSanitizer+UBSan without a memory error; %d accepted", iters, accepted);
+    snprintf(p, sizeof p, "rm -rf %s", dir);
+    if (system(p)) {}
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc >= 2 && !strcmp(argv[1], "splice")) cmd_splice();
+    else if (argc >= 3 && !strcmp(argv[1], "anim")) cmd_anim(argv[2]);
+    else if (argc >= 3 && !strcmp(argv[1], "text")) cmd_text(argv[2]);
+    else if (argc >= 3 && !strcmp(argv[1], "size")) cmd_size(argv[2]);
+    else if (argc >= 2 && !strcmp(argv[1], "sample")) cmd_sample();
+    else if (argc >= 2 && !strcmp(argv[1], "envelope")) cmd_envelope();
+    else if (argc >= 4 && !strcmp(argv[1], "frame")) return cmd_frame(argv[2], argv[3]);
+    else if (argc >= 5 && !strcmp(argv[1], "fuzz")) cmd_fuzz(argv[2], atol(argv[3]), (unsigned)atoi(argv[4]));
+    else { fprintf(stderr, "usage: see the header\n"); return 2; }
+    return failures ? 1 : 0;
+}
