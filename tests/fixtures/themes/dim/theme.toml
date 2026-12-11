@@ -1,0 +1,9 @@
+# Test fixture: extends full (the panel dimmed) with the fans off. Exercises
+# extends and lights kind = "off"; the reload invariants switch between full and dim.
+extends = "../full/theme.toml"
+
+[panel]
+brightness = 30
+
+[lights]
+kind = "off"

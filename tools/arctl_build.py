@@ -619,9 +619,9 @@ def layer_frames(L: dict, specs: list) -> tuple:
 
 
 def aurora(p: dict, seed: int) -> list[dict]:
-    """The winter effect as layers: deep-navy swells of two waves, a slow breath, frost glints.
+    """The aurora effect as layers: swells of two waves, a slow breath, glints.
 
-    themes/winter writes this stack out; the preset keeps effect = "aurora" + [lights.params] themes building.
+    A theme can write this stack out; the preset keeps effect = "aurora" + [lights.params] themes building.
     """
     try:
         w, br, gl = (p["wave1"], p["wave2"]), p["breath"], p["glints"]

@@ -2,6 +2,12 @@
 
 Status: Shape A approved by the owner (2026-12-10) and built as arctl.
 
+A design record, kept as written. The names it uses are historical:
+winterpanel, winterlights and winterctl are today's arc-panel, arc-lights and
+arctl, and `~/.local/share/winter` is `~/.local/share/arc`. The "winter" and
+"night" profiles are examples of the owner's themes, which now live in their own
+repository (arc-themes); arc itself depends on no particular theme.
+
 ## Problem
 
 winterpanel and winterlights hard-code one look (layout, colours, text, effect).

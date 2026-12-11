@@ -1,12 +1,14 @@
 """arc-panel against a pseudo-terminal standing in for the HONGTAI panel (run as root in the test container).
 
-    python3 panel_tty.py ARC_PANEL SHARE_DIR
+    python3 panel_tty.py ARC_PANEL SHARE_DIR [ARC_PANEL_ASAN [PROFILE_A PROFILE_B]]
 
-SHARE_DIR holds profiles/{winter,night} and a `current` link. Prints one PASS/FAIL line per property.
+SHARE_DIR holds profiles/{PROFILE_A,PROFILE_B} (default: the fixtures full and dim, which
+differ in brightness) and a `current` link. Prints one PASS/FAIL line per property.
 """
 import os, pty, signal, struct, subprocess, sys, termios, threading, time, tty
 
 BIN, SHARE = sys.argv[1], sys.argv[2]
+A, B = sys.argv[4:6] if len(sys.argv) > 5 else ("full", "dim")
 failures = 0
 
 
@@ -219,7 +221,7 @@ prop("hup-during-start", got and alive and restarts == 0 and bool(sent),
 
 # ---------------------------------------------------------------- keepalive cadence under reload churn
 p = Panel()
-use("winter")
+use(A)
 proc = start(p.path)
 p.wait_for(lambda p: images(p) >= 1, 15)
 t_end = time.monotonic() + 12
@@ -227,10 +229,10 @@ flip = 0
 while time.monotonic() < t_end:
     time.sleep(0.35)
     flip ^= 1
-    use("night" if flip else "winter")
+    use(B if flip else A)
     proc.send_signal(signal.SIGHUP)
 time.sleep(1)
-use("winter")
+use(A)
 rc = stop(proc)
 p.finish()
 ka = [t for t, k, d in p.events if k == "ctl" and d[0] == 0x11]
@@ -246,11 +248,11 @@ if len(sys.argv) > 3:
     os.makedirs(f"{SHARE}/profiles/broken/panel", exist_ok=True)
     open(f"{SHARE}/profiles/broken/panel/panel.bin", "wb").write(b"ARCPxx")
     p = Panel()
-    use("winter")
+    use(A)
     proc = subprocess.Popen([BIN, "run", "--bundle", f"{SHARE}/current/panel", "--port", p.path],
                             stderr=subprocess.PIPE, text=True, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
     p.wait_for(lambda p: images(p) >= 1, 20)
-    order = ["night", "broken", "winter", "broken", "broken", "night", "winter"]
+    order = [B, "broken", A, "broken", "broken", B, A]
     t_end = time.monotonic() + 10
     k = 0
     while time.monotonic() < t_end:
@@ -272,11 +274,14 @@ if len(sys.argv) > 3:
          and "AddressSanitizer" not in err,
          f"{k} reloads in 10 s ({reloaded} applied, {refused} refused and kept the old bundle), frames kept flowing after a refusal: "
          f"{images(p) > n_before}, {bad} bad checksums, ASan reports: {err.count('AddressSanitizer')}, exit {rc}")
-    # each applied reload sets the new profile's brightness (winter 70, night 30); refused ones send nothing
-    want = [30 if "/night/" in l else 70 for l in err.splitlines() if l.startswith("reloaded ")]
+    # each applied reload sets the new profile's brightness (panel.bin byte 8: ARCP, version, fps, brightness);
+    # refused ones send nothing
+    level = {n: open(f"{SHARE}/profiles/{n}/panel/panel.bin", "rb").read()[8] for n in (A, B)}
+    want = [level[B] if f"/{B}/" in l else level[A] for l in err.splitlines() if l.startswith("reloaded ")]
     got = [d[1][0] for _, k_, d in p.events if k_ == "ctl" and d[0] == 0x03][1:]
-    prop("reload-sets-brightness", got == want and len(want) > 0,
-         f"brightness after each applied reload {got[:8]}{'...' if len(got) > 8 else ''} matches the profiles loaded: {got == want}")
-    use("winter")
+    prop("reload-sets-brightness", got == want and len(want) > 0 and level[A] != level[B],
+         f"brightness after each applied reload {got[:8]}{'...' if len(got) > 8 else ''} matches the profiles loaded: {got == want}; "
+         f"{A} {level[A]}, {B} {level[B]} (must differ: {level[A] != level[B]})")
+    use(A)
 
 sys.exit(1 if failures else 0)

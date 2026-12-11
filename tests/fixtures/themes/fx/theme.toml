@@ -1,0 +1,7 @@
+# Test fixture: asks for effect.py without run_effect_py = true, so the build must
+# refuse it before running any of its code (tests/inv/layers_props.py). Not built
+# by tests/run.sh.
+extends = "../full/theme.toml"
+
+[lights]
+effect = "effect.py"

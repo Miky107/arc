@@ -9,7 +9,8 @@ and a theme builder that runs on another machine.
   changes. About 2.3 MB RSS.
 - `lights/arc-lights.c`: plays a baked colour loop on the Aura controller
   through hidraw. About 0.8 MB RSS.
-- `tools/arctl_build.py`: compiles a theme folder (`themes/<name>/theme.toml`) into a profile.
+- `tools/arctl_build.py`: compiles a theme folder (`<dir>/theme.toml`, kept
+  anywhere) into a profile.
 - `arc/arctl`: on the server, `arctl use|list|status|schedule`.
 
 ## Build and deploy (from the build machine)
@@ -17,21 +18,46 @@ and a theme builder that runs on another machine.
 Needs Docker (linux/amd64), `uv` and `ffmpeg`.
 
 ```sh
-make                        # static players, then one profile per theme folder
-make THEMES=~/my-themes     # themes can live anywhere
-make test                   # invariants and the byte-for-byte pin
+make                        # static players, then one profile per theme folder in ../arc-themes
+make THEMES=~/my-themes     # or any folder of theme folders
+make test                   # invariants and the byte-for-byte pin (on test fixtures)
 make deploy HOST=arc        # players, units and profiles (only changed files travel)
-ssh arc 'arctl use winter'
+ssh arc 'arctl list'        # the deployed profiles; then: arctl use PROFILE
 ```
+
+`make` stops with an error if `THEMES` holds no folder with a `theme.toml`.
+From a themes checkout: `make -C ../arc THEMES=$PWD` and
+`make -C ../arc deploy THEMES=$PWD`.
 
 ## Themes
 
+arc is the engine; it ships no themes and depends on none. Themes are an
+input, kept in their own repository (the owner's collection is the private
+`arc-themes`, checked out next to this one) or anywhere else.
+
 A theme is a folder with a `theme.toml` and the assets it names (fonts,
-images); the profile takes the folder's name. Paths are relative to the file
-that names them, and a remote source is `{ url, sha256 }`, fetched once into
-the build cache and checked. `extends = "../winter/theme.toml"` inherits a
-theme and overrides parts of it (see `themes/night`). A theme can live
-anywhere: `./arctl build path/to/theme --out build/profiles`.
+images, video); the profile takes the folder's name. Paths are relative to the
+file that names them, and a remote source is `{ url, sha256 }`, fetched once
+into the build cache and checked. `extends = "../base/theme.toml"` inherits a
+sibling theme and overrides parts of it. Build one folder with
+`./arctl build path/to/theme --out build/profiles`, or a folder of them with
+`make THEMES=path/to/themes`.
+
+The schema, by example: `tests/fixtures/themes/full/theme.toml` uses every
+region, static, widget and layer kind (`dim` and `aurora` show `extends`,
+lights off and the aurora preset).
+
+```toml
+[panel]                # fps, brightness 0..100, JPEG quality, size = [2400, 1080], font_dir
+[panel.fonts]          # name = { file, size, weight?, tabular? }
+[[panel.regions]]      # left to right on 16-px steps: kind = "video" (source, start,
+                       # duration, ffmpeg filter) or "stats" (gradient = [top, bottom])
+[[panel.static]]       # baked into a stats region: text, line, rect, image
+[[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar;
+                       # metric: cpu temp ram disk net_down net_up uptime_h clock date
+[lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
+[[lights.layers]]      # docs/lights.md
+```
 
 Fonts take `file` and `size`, plus `weight` (a variable font's weight axis)
 and `tabular = true` (every digit as wide as the widest, so changing numbers
@@ -41,15 +67,18 @@ that a static text or a widget can print.
 
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the
-loop; winter's aurora is three of them and `themes/glacier` is a small example.
+loop; the `aurora` preset is three of them.
 A theme may instead ship `effect.py`, which runs on the build machine only with
 `run_effect_py = true` in its own theme.toml. Schema and the trust boundary:
 `docs/lights.md`.
 
 ## Checks
 
-- `tests/run.sh`: builds everything, runs the invariants (`docs/invariants.md`)
-  and compares the bundles and a deterministic frame against `tests/pin.sha256`.
+- `tests/run.sh`: builds the players and the fixture themes in
+  `tests/fixtures/themes` (no real theme, no network: the test video is made
+  with ffmpeg), runs the invariants (`docs/invariants.md`) and compares the
+  bundles and a deterministic frame against `tests/pin.sha256`. Test outputs go
+  to `build/test/`, never to the deployed `build/profiles`.
 - `bench/short.sh`: a 2-minute campaign on the host. It alternates baseline and
   candidate players, measuring panel and lights in parallel, with
   `bench/measure.sh`.

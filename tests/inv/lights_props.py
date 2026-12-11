@@ -1,13 +1,14 @@
 """arc-lights properties: packets replayed onto a model of the Aura controller (test container).
 
-    python3 lights_props.py ARC_LIGHTS WINTER_LIGHTS_BIN SIGSUSPEND_SHIM.so [MORE_LIGHTS_BIN ...]
+    python3 lights_props.py ARC_LIGHTS MAIN_LIGHTS_BIN SIGSUSPEND_SHIM.so [MORE_LIGHTS_BIN ...]
 
 Prints one PASS/FAIL line per property. The table properties (packets, seamless
-loop) also run on each MORE_LIGHTS_BIN, named after its profile.
+loop) run on MAIN_LIGHTS_BIN (a baked table; tests/invariants.sh passes the full
+fixture) and on each MORE_LIGHTS_BIN, suffixed with its profile's name.
 """
 import os, pty, signal, struct, subprocess, sys, tempfile, time, tty
 
-BIN, WINTER, SHIM, MORE = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+BIN, MAIN, SHIM, MORE = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 failures = 0
 work = tempfile.mkdtemp()
 
@@ -55,8 +56,8 @@ class Model:
 hdr = struct.Struct("<HHBBHI")
 
 
-def table_props(path, tag):
-    suffix = "" if tag == "winter" else f"[{tag}]"
+def table_props(path, tag, main):
+    suffix = "" if main else f"[{tag}]"
     lb = open(path, "rb").read()
     fps, zones, off, leds, frames = hdr.unpack_from(lb, 4)[1:]
     fb = zones * leds * 3
@@ -108,8 +109,8 @@ def table_props(path, tag):
     prop("lights-seamless-loop" + suffix, seam <= step, f"last->first frame step {seam} <= largest step inside the loop {step} (per channel, 0..255)")
 
 
-for path in [WINTER] + MORE:
-    table_props(path, os.path.basename(os.path.dirname(os.path.dirname(path))))
+for path in [MAIN] + MORE:
+    table_props(path, os.path.basename(os.path.dirname(os.path.dirname(path))), path == MAIN)
 
 # ---------------------------------------------------------------- 8-bit offsets: largest accepted strip, and refusal above it
 big = bundle("big", 1, 120, [bytes([1, 2, 3]) * 120])

@@ -1,14 +1,16 @@
 # Build machine entry points. The work lives in ./arctl, the builder and tests/;
-# make only decides what is out of date.
+# make only decides what is out of date. Themes are an input: arc ships none.
 #
 #   make                         players, then a profile per theme folder in $(THEMES)
 #   make THEMES=~/my-themes      themes kept anywhere: each folder with a theme.toml
-#   make test                    invariants and the byte-for-byte pin
+#   make test                    invariants and the byte-for-byte pin (test fixtures)
 #   make deploy [HOST=arc]       players, units and profiles to the host
+#
+# THEMES defaults to ../arc-themes, a checkout next to this one.
 #
 # The builder records every file a profile read (theme chain, fonts, images,
 # video) in $(OUT)/.<name>.d, so a profile is rebuilt only when one changes.
-THEMES ?= themes
+THEMES ?= ../arc-themes
 OUT ?= build/profiles
 HOST ?= arc
 
@@ -16,10 +18,15 @@ BIN := out/bin/arc-panel out/bin/arc-lights
 NAMES := $(notdir $(patsubst %/theme.toml,%,$(wildcard $(THEMES)/*/theme.toml)))
 PROFILES := $(NAMES:%=$(OUT)/%/manifest.json)
 
-.PHONY: all bin profiles test deploy clean
-all: bin profiles
+.PHONY: all bin profiles themes test deploy clean
+all: themes bin profiles
 bin: $(BIN)
-profiles: $(PROFILES)
+profiles: themes $(PROFILES)
+
+# stop before any work when THEMES holds no theme folder
+themes:
+	@[ -n "$(NAMES)" ] || { echo "make: no theme folders (DIR/theme.toml) in THEMES=$(THEMES);" \
+	  "clone your themes next to arc (../arc-themes) or pass THEMES=DIR" >&2; exit 1; }
 
 # one Docker run builds both players (no grouped targets: macOS ships make 3.81)
 out/bin/arc-panel: panel/arc-panel.c lights/arc-lights.c

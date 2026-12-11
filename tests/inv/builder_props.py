@@ -50,4 +50,30 @@ for fmt in ["%d%%", "%d°", "%7.1f Mb/s", "%7d %%", "up %d h", "%+.2f", "%5.0f"]
                 break
 prop("builder-printf-glyphs", not bad, f"7 formats over every metric domain; {'; '.join(bad[:2]) or 'every character is in the baked set'}")
 
+# static elements: every kind is baked into the stats background where the theme puts it
+import tempfile  # noqa: E402
+from PIL import Image  # noqa: E402
+work = Path(tempfile.mkdtemp())
+fonts = Path(__file__).resolve().parents[1] / "fixtures" / "fonts"
+Image.new("RGB", (8, 8), (255, 0, 0)).save(work / "dot.png")
+theme = {"panel": {"font_dir": str(fonts), "fonts": {"t": {"file": "DejaVuSans.ttf", "size": 40}},
+                   "regions": [{"kind": "stats", "x": 0, "width": 2400, "gradient": ["#000000", "#000000"]}],
+                   "static": [{"region": 0, "kind": "text", "text": "ARC", "font": "t", "at": [100, 100], "color": "#ffffff"},
+                              {"region": 0, "kind": "line", "from": [100, 300], "to": [400, 300], "width": 3, "color": "#00ff00"},
+                              {"region": 0, "kind": "rect", "at": [100, 400], "size": [50, 30], "radius": 6, "color": "#0000ff"},
+                              {"region": 0, "kind": "image", "file": "dot.png", "at": [500, 500]}]}}
+bad = []
+try:
+    ab.build_panel(theme, work, work / "out", work)
+    raw = (work / "out" / "bg0.rgb").read_bytes()
+    img = Image.frombytes("RGB", (1080, 2400), raw).transpose(Image.Transpose.ROTATE_90)  # back to landscape
+    for name, xy, want in (("line", (250, 300), (0, 255, 0)), ("rect", (125, 415), (0, 0, 255)), ("image", (504, 504), (255, 0, 0))):
+        if img.getpixel(xy) != want:
+            bad.append(f"{name} at {xy} is {img.getpixel(xy)}, want {want}")
+    if not any(img.getpixel((x, y)) != (0, 0, 0) for x in range(100, 200) for y in range(100, 140)):
+        bad.append("text left no ink")
+except Exception as e:  # a crash is a failure of the property, reported like one
+    bad.append(f"{type(e).__name__}: {e}")
+prop("builder-static-kinds", not bad, f"text, line, rect and image baked into the stats background at their positions; {'; '.join(bad) or 'all four'}")
+
 sys.exit(1 if failures else 0)

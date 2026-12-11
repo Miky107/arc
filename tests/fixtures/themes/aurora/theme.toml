@@ -1,0 +1,25 @@
+# Test fixture: extends full with the aurora preset (effect = "aurora" + [lights.params]).
+# These are the parameters of the original aurora effect: the bake is pinned and
+# tests/inv/layers_props.py checks that the same stack written as [[lights.layers]]
+# bakes the same bytes (docs/lights.md, "Aurora as layers").
+extends = "../full/theme.toml"
+
+[lights]
+kind = "baked"
+effect = "aurora"
+fps = 25
+loop_seconds = 240
+zones = 4
+leds = 40
+level = 1.0
+seed = 1
+
+[lights.params]
+night = "#030612"
+steel = "#101e46"
+ice = "#304e87"
+glint = "#6e87be"
+wave1 = { cycles_per_led_span = 1.3, period = -17.0, phase_per_zone = 1.7 }
+wave2 = { cycles_per_led_span = 0.7, period = 29.0, phase_per_zone = 0.9 }
+breath = { period = 23.0, depth = 0.15 }
+glints = { mean_interval = 4.0, duration = 2.0 }

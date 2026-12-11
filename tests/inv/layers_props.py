@@ -2,8 +2,8 @@
 
     uv run --with pillow==13.0.0 python tests/inv/layers_props.py
 
-Prints one PASS/FAIL line per property. The player-side replay of the layered
-example's table is in lights_props.py (run by tests/invariants.sh).
+Prints one PASS/FAIL line per property. Themes come from tests/fixtures/themes. The
+player-side replay of the fixtures' tables is in lights_props.py (run by tests/invariants.sh).
 """
 import hashlib
 import math
@@ -143,20 +143,26 @@ cases = {
 missed = [name for name, specs in cases.items() if refused(lambda s=specs: ab.layer_frames(stack(s), s)) is None]
 prop("layers-refuse-malformed", not missed, f"{len(cases)} malformed stacks refused with a ThemeError; accepted: {missed or 'none'}")
 
-# ---------------------------------------------------------------- aurora: the preset and winter's layers bake the pinned table
-pin = {l.split()[1]: l.split()[0] for l in (REPO / "tests" / "pin.sha256").read_text().splitlines()}["winter/lights/lights.bin"]
-old = {"kind": "baked", "effect": "aurora", "fps": 25, "loop_seconds": 240, "zones": 4, "leds": 40, "level": 1.0, "seed": 1,
-       "params": {"night": "#030612", "steel": "#101e46", "ice": "#304e87", "glint": "#6e87be",
-                  "wave1": {"cycles_per_led_span": 1.3, "period": -17.0, "phase_per_zone": 1.7},
-                  "wave2": {"cycles_per_led_span": 0.7, "period": 29.0, "phase_per_zone": 0.9},
-                  "breath": {"period": 23.0, "depth": 0.15}, "glints": {"mean_interval": 4.0, "duration": 2.0}}}
-ab.build_lights({"lights": old}, work / "aurora", work)
-winter, _ = ab.load_theme(REPO / "themes" / "winter" / "theme.toml")
-ab.build_lights(winter, work / "winter", REPO / "themes" / "winter")
-h_old = hashlib.sha256((work / "aurora" / "lights.bin").read_bytes()).hexdigest()
-h_win = hashlib.sha256((work / "winter" / "lights.bin").read_bytes()).hexdigest()
-prop("layers-aurora-exact", h_old == pin == h_win,
-     f"effect = \"aurora\" with the old params {h_old[:12]}, winter's [[lights.layers]] {h_win[:12]}, pin {pin[:12]}")
+# ---------------------------------------------------------------- aurora: the preset and the same stack as layers bake the pinned table
+# tests/fixtures/themes/aurora uses the preset with the original aurora's parameters. Its table must be
+# the one the pre-layer builder baked: sha256 below, pinned (as the first theme's lights.bin) from before
+# light layers until the themes left this repo. The stack written out as [[lights.layers]] must match.
+FIX = REPO / "tests" / "fixtures" / "themes"
+pin = "da029f9451ac1c39cd2ffcf8ffeec34a38e94025845cdb2e707289a92b7f268a"
+fixture, _ = ab.load_theme(FIX / "aurora" / "theme.toml")
+ab.build_lights(fixture, work / "aurora", FIX / "aurora")
+L = fixture["lights"]
+written = {**{k: v for k, v in L.items() if k not in ("effect", "params", "layers")}, "effect": "layers", "layers": [
+    {"kind": "wave", "range": "positive",
+     "components": [{"cycles": 1.3, "period": -17.0, "phase_per_zone": 1.7}, {"cycles": 0.7, "period": 29.0, "phase_per_zone": 0.9}],
+     "palette": [[0.0, "#030612"], [0.7142857142857143, "#101e46"], [0.75, "#101e46"], [1.0, "#304e87"]]},
+    {"kind": "breath", "period": 23.0, "depth": 0.15},
+    {"kind": "glints", "mean_interval": 4.0, "duration": 2.0, "palette": ["#6e87be"]}]}
+ab.build_lights({"lights": written}, work / "layers", work)
+h_pre = hashlib.sha256((work / "aurora" / "lights.bin").read_bytes()).hexdigest()
+h_lay = hashlib.sha256((work / "layers" / "lights.bin").read_bytes()).hexdigest()
+prop("layers-aurora-exact", h_pre == pin == h_lay,
+     f"effect = \"aurora\" (fixture aurora) {h_pre[:12]}, the same stack as [[lights.layers]] {h_lay[:12]}, pre-layer table {pin[:12]}")
 
 # ---------------------------------------------------------------- effect.py runs only with the theme's own opt-in
 EFFECT = '''import math, pathlib
@@ -210,23 +216,36 @@ for name, src, why in (("short", "def frame(t, ctx):\n    return [(0, 0, 0)]\n",
         bad.append(f"{name}: {m}")
 prop("effect-py-checked", not bad, f"wrong LED count, a loop that does not close, and no frame() are refused; {bad[0] if bad else 'all three'}")
 
-# ---------------------------------------------------------------- the layered example builds a valid ARCL table that loops
-glacier, _ = ab.load_theme(REPO / "themes" / "glacier" / "theme.toml")
-L = glacier["lights"]
-info = ab.build_lights(glacier, work / "glacier", REPO / "themes" / "glacier")
-data = (work / "glacier" / "lights.bin").read_bytes()
+# ---------------------------------------------------------------- a real theme folder asking for effect.py without the opt-in
+# tests/fixtures/themes/fx extends full and sets effect = "effect.py"; its effect.py leaves a marker if it runs.
+import shutil  # noqa: E402
+shutil.copytree(FIX, work / "fixtures")
+fxd = work / "fixtures" / "fx"
+fx, _ = ab.load_theme(fxd / "theme.toml")
+msg = refused(lambda: ab.build_lights(fx, work / "fx.out", fxd))
+prop("effect-py-fixture-refused", bool(msg) and "run_effect_py" in msg and not (fxd / "ran").exists() and not (work / "fx.out" / "lights.bin").exists(),
+     f"fixture fx (extends full, effect.py present, no opt-in): refused {bool(msg)} naming run_effect_py {bool(msg) and 'run_effect_py' in msg}; "
+     f"effect.py ran {(fxd / 'ran').exists()}; table written {(work / 'fx.out' / 'lights.bin').exists()}")
+
+# ---------------------------------------------------------------- the layered fixture builds a valid ARCL table that loops
+full, _ = ab.load_theme(FIX / "full" / "theme.toml")
+L = full["lights"]
+info = ab.build_lights(full, work / "full", FIX / "full")
+data = (work / "full" / "lights.bin").read_bytes()
 magic, ver, fps, zones, off, leds, frames = data[:4], *struct.unpack_from("<HHBBHI", data, 4)
 fb = zones * leds * 3
 table = [data[16 + k * fb:16 + (k + 1) * fb] for k in range(frames)]
 step = max(max(abs(x - y) for x, y in zip(table[k], table[k + 1])) for k in range(frames - 1))
 seam = max(abs(x - y) for x, y in zip(table[-1], table[0]))
+kinds = {spec["kind"] for spec in L["layers"]}
+blends = {ab.DEFAULTS.get(spec["kind"], {}).get("blend", "over") if "blend" not in spec else spec["blend"] for spec in L["layers"] if spec["kind"] != "off"}
+covers = kinds >= set(ab.LAYER_KEYS) | {"off"} and blends >= set(ab.BLENDS)
 valid = (magic == b"ARCL" and ver == 1 and off == 0 and 1 <= zones <= 8 and 1 <= leds <= 120 and 1 <= fps <= 100
-         and frames == round(L["fps"] * L["loop_seconds"]) and len(data) == 16 + frames * fb
-         and "effect" not in {k for spec in L["layers"] for k in spec})
-again = ab.build_lights(glacier, work / "glacier2", REPO / "themes" / "glacier") and (work / "glacier2" / "lights.bin").read_bytes()
-prop("layers-example-builds", valid and seam <= step and step > 0 and again == data,
-     f"themes/glacier: ARCL v1, {fps} fps, {zones}x{leds}, {frames} frames, {len(data)} B = header + table; "
+         and frames == round(L["fps"] * L["loop_seconds"]) and len(data) == 16 + frames * fb)
+again = ab.build_lights(full, work / "full2", FIX / "full") and (work / "full2" / "lights.bin").read_bytes()
+prop("layers-example-builds", valid and covers and seam <= step and step > 0 and again == data,
+     f"fixture full: ARCL v1, {fps} fps, {zones}x{leds}, {frames} frames, {len(data)} B = header + table; "
      f"last->first step {seam} <= largest step inside {step}; a rebuild is byte-identical {again == data}; "
-     f"layers {[s['kind'] for s in L['layers']]}")
+     f"layer kinds {sorted(kinds)}, blends {sorted(blends)} (every kind and blend: {covers})")
 
 sys.exit(1 if failures else 0)

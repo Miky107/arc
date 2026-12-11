@@ -27,7 +27,8 @@ level = 1.0           # global brightness applied when quantising
 seed = 1              # default seed of glints layers
 ```
 
-The table is `fps × loop_seconds × zones × leds × 3` bytes (winter: 2.9 MB).
+The table is `fps × loop_seconds × zones × leds × 3` bytes (25 fps, 240 s, 4 × 40
+LEDs: 2.9 MB).
 
 ## Layers
 
@@ -96,10 +97,14 @@ colour and `a` its amount:
 The result is quantised once, after the last layer: `floor(x·level + 0.5)`
 clamped to 0..255.
 
-### Example: a slow ice-blue breathing gradient (`themes/glacier`)
+### Example: a slow ice-blue breathing gradient
+
+A theme that extends another (here a sibling folder `base`) and only replaces
+its fans. The test fixture `tests/fixtures/themes/full` has a stack with every
+kind and blend.
 
 ```toml
-extends = "../winter/theme.toml"
+extends = "../base/theme.toml"
 
 [lights]
 loop_seconds = 48
@@ -130,9 +135,9 @@ stack (TOML arrays are not merged); other `[lights]` keys are inherited.
 
 ## Aurora as layers
 
-The winter effect, formerly Python inside the builder, is three layers; the
-`aurora` preset expands `[lights.params]` into exactly these, and
-`themes/winter` writes them out:
+The aurora effect, formerly Python inside the builder, is three layers; the
+`aurora` preset expands `[lights.params]` into exactly these, and a theme can
+write them out as `[[lights.layers]]` instead:
 
 | aurora (old code) | layer |
 |---|---|
@@ -141,9 +146,10 @@ The winter effect, formerly Python inside the builder, is three layers; the
 | `c · ((1 − depth) + depth·sin(2πt/P))` | `breath` (multiply by white, amount = field) |
 | `lerp(c, glint, sin²(π·age/duration))` | `glints`, palette `[glint]`, over, amount = field, seed = `[lights] seed` |
 
-The winter `lights.bin` is byte-identical to the old one (the pin in
-`tests/pin.sha256`, and `layers-aurora-exact` for both the preset and the
-written-out stack). This is exact, not approximate, because every layer
+With the original parameters (the fixture `tests/fixtures/themes/aurora`) the
+`lights.bin` is byte-identical to the one the old code baked (its sha256 is in
+`tests/pin.sha256` and in `layers-aurora-exact`, which checks both the preset
+and the written-out stack). This is exact, not approximate, because every layer
 repeats aurora's floating-point operations in the same order:
 
 - Over black at amount 1 is `0 + (C − 0)·1 = C`.
@@ -152,7 +158,8 @@ repeats aurora's floating-point operations in the same order:
 - In the palette, the segment from 0 to 1/1.4 computes `v · (1/(1/1.4))`, and
   `1/(1/1.4)` is exactly 1.4 in IEEE double. The segment from 0.75 to 1
   computes `(v − 0.75)·4`, exact because 4 is a power of two. That is why
-  winter writes the stop as `0.7142857142857143` (the shortest decimal of 1/1.4).
+  a written-out stack gives the stop as `0.7142857142857143` (the shortest
+  decimal of 1/1.4).
 - Glints draw from the random generator in aurora's order.
 
 ## effect.py: theme code (a trust boundary)
@@ -171,7 +178,7 @@ speed = 2.0
 ```
 
 ```python
-# themes/<name>/effect.py
+# <theme folder>/effect.py
 import math
 
 def frame(t, ctx):

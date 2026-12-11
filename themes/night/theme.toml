@@ -1,8 +1,0 @@
-# night: the winter panel dimmed, fans off. Example for schedules.
-extends = "../winter/theme.toml"
-
-[panel]
-brightness = 30
-
-[lights]
-kind = "off"
