@@ -68,11 +68,16 @@ static long rst_sequence(const unsigned char *s, size_t n) {
     return k;
 }
 
-static unsigned char *flatten(struct iovec *iov, int cnt, size_t *n) {
+/* The bytes a frame's pieces send: memory as is, file ranges read back. */
+static unsigned char *flatten(const struct piece *pc, int cnt, size_t *n) {
     size_t t = 0;
-    for (int i = 0; i < cnt; i++) t += iov[i].iov_len;
-    unsigned char *o = malloc(t), *p = o;
-    for (int i = 0; i < cnt; i++) { memcpy(p, iov[i].iov_base, iov[i].iov_len); p += iov[i].iov_len; }
+    for (int i = 0; i < cnt; i++) t += pc[i].len;
+    unsigned char *o = malloc(t ? t : 1), *p = o;
+    for (int i = 0; i < cnt; i++) {
+        if (pc[i].p) memcpy(p, pc[i].p, pc[i].len);
+        else if (pread(pc[i].fd, p, pc[i].len, pc[i].off) != (ssize_t)pc[i].len) die("flatten");
+        p += pc[i].len;
+    }
     *n = t;
     return o;
 }
@@ -179,7 +184,11 @@ static int cmd_jpeg(const char *dir) {
     PROP("jpeg-scan", bad == 0, "%ld random images (noise, 0/255 extremes, checkerboard, flat, near-flat dark, gradient, busy right edge, ink blobs; quality 1..100; 16..400 rows): jpegenc's entropy-coded scan equals libjpeg's (%ld B compared)%s%s",
          cases, bytes, bad ? "; first: " : "", first);
     /* rendered stats: the player's own strips against libjpeg on the same drawn pixels */
+    for (int gap = 0; gap < 2; gap++) {
     static struct bundle b;
+    bundle_free(&b);
+    splice_gap = gap ? 8192 : 0; /* 0: every growing band takes the move-to-the-end path */
+    unsigned long moves0 = splice_moves;
     struct metrics m; fixed_metrics(&m);
     if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("jpeg-stats", 0, "bundle did not load"); return 0; }
     long renders = 0, bands_total = 0; bad = 0;
@@ -223,8 +232,9 @@ static int cmd_jpeg(const char *dir) {
                 if (!bad++) snprintf(first, sizeof first, "vector %d region %d: %zu vs %zu B", k, ri, r->scan_len, sl);
         }
     }
-    PROP("jpeg-stats", bad == 0, "%ld stats renders over random metric changes (all metrics every 3rd step, else one or two; temp unavailable every 7th): the player's strip, re-encoding only the bands a change touches (%lu of %ld), equals libjpeg's encoding of the whole drawn region%s%s",
-         renders, bands_encoded - enc0, bands_total, bad ? "; first: " : "", first);
+    PROP(gap ? "jpeg-stats" : "jpeg-stats-no-gap", bad == 0, "splice gap %zu B, %lu moves to the end; %ld stats renders over random metric changes (all metrics every 3rd step, else one or two; temp unavailable every 7th): the player's strip, re-encoding only the bands a change touches (%lu of %ld), equals libjpeg's encoding of the whole drawn region%s%s",
+         splice_gap, splice_moves - moves0, renders, bands_encoded - enc0, bands_total, bad ? "; first: " : "", first);
+    }
     free(ref); free(mine); free(fb);
     return 0;
 }
@@ -276,10 +286,10 @@ static int splice_layout(const int *wd, int n, unsigned seed, char *why, size_t 
         int s = sof_offset(b->hdr, b->hdr_len);
         b->hdr[s] = x >> 8; b->hdr[s + 1] = x & 0xFF;
         b->hdr_sum = bsum(b->hdr, b->hdr_len);
-        struct iovec iov[2 * MAX_REGIONS + 4];
+        struct piece pc[MAX_PIECES];
         int cnt; uint32_t sum;
-        size_t len = assemble(b, iov, &cnt, &sum), fn;
-        unsigned char *f = flatten(iov, cnt, &fn);
+        size_t len = assemble(b, pc, &cnt, &sum), fn;
+        unsigned char *f = flatten(pc, cnt, &fn);
         long k = rst_sequence(f + b->hdr_len, fn - b->hdr_len);
         if (len != fn || bsum(f, fn) != sum) { snprintf(why, whyn, "length/sum mismatch"); ok = 0; }
         else if (k != (long)x / 16 - 1) { snprintf(why, whyn, "restart markers: got %ld, want %u in sequence", k, x / 16 - 1); ok = 0; }
@@ -359,9 +369,9 @@ static int cmd_anim(const char *dir) {
     size_t maxlen = 0;
     for (uint32_t t = 0; t < ni; t++) {
         r->cur = idx[t];
-        struct iovec iov[2 * MAX_REGIONS + 4]; int cnt; uint32_t sum;
-        size_t len = assemble(&b, iov, &cnt, &sum), fn;
-        unsigned char *f = flatten(iov, cnt, &fn);
+        struct piece pc[MAX_PIECES]; int cnt; uint32_t sum;
+        size_t len = assemble(&b, pc, &cnt, &sum), fn;
+        unsigned char *f = flatten(pc, cnt, &fn);
         unsigned char *img; unsigned w, h;
         long k = rst_sequence(f + b.hdr_len, fn - b.hdr_len);
         int warn = decode(f, fn, &img, &w, &h);

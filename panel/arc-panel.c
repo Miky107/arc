@@ -9,7 +9,7 @@
  * restart markers already numbered for their position). Stats regions are a
  * baked background plus a widget table, re-encoded only when a shown value
  * changes. A frame is the strips spliced under one header: no image work per
- * frame, one pread per animation region and one writev. Stats strips are
+ * frame; animation strips go from their file to the panel by sendfile. Stats strips are
  * encoded by jpegenc.h, which gives libjpeg-turbo's bytes for this setting.
  *
  *   arc-panel run   [--bundle DIR] [--port P] [--once OUT.jpg]
@@ -35,6 +35,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sendfile.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <termios.h>
@@ -48,11 +49,16 @@
 #define LAND_W_MAX 2400      /* landscape width = framebuffer height */
 #define MAX_FRAME (260 * 1024)
 #define SCAN_CAP (MAX_FRAME + JE_SLACK) /* a stats scan's buffer: the budget plus the encoder's slack */
+#define BAND 16              /* rows of a band: one MCU row */
 #define MAX_REGIONS 8
 #define MAX_WIDGETS 64
 #define MAX_FONTS 16
 #define MAX_RINGS 8
 #define HDR_CAP 1024
+
+/* One band of framebuffer rows: where a stats band is drawn, and a scratch
+ * buffer between renders (strip sums at load, the no-sendfile path). */
+static unsigned char band[BAND * FB_W * 3];
 
 static volatile sig_atomic_t stopping, reload;
 static void on_term(int s) { (void)s; stopping = 1; }
@@ -117,9 +123,8 @@ struct region {
     uint8_t kind;
     uint16_t x, w, start_row, rows;
     int fd;
-    /* anim */
-    uint32_t count, cur, *offs, *sums; /* sums: per-strip byte sums, filled on first play */
-    unsigned char *buf; size_t buf_cap;
+    /* anim: strips are sent from the file (sendfile), never read into memory */
+    uint32_t count, cur, *offs, *sums; /* sums: per-strip byte sums, computed at load */
     /* stats: the scan is one entropy-coded segment per band (MCU row) with RST
      * markers between; bands[k] locates band k's segment, valid when cached */
     unsigned char *scan; size_t scan_len; uint32_t scan_sum; int dirty, cached;
@@ -142,7 +147,7 @@ static void bundle_free(struct bundle *b) {
     for (int i = 0; i < b->nreg; i++) {
         struct region *r = &b->reg[i];
         if (r->fd >= 0) close(r->fd);
-        free(r->offs); free(r->sums); free(r->buf); free(r->scan); free(r->bands);
+        free(r->offs); free(r->sums); free(r->scan); free(r->bands);
     }
     for (int i = 0; i < MAX_FONTS; i++) free(b->fonts[i].g);
     free(b->glyph_blob); free(b->ring_blob);
@@ -246,14 +251,27 @@ static int load_strips(struct bundle *b, struct region *r, const char *name) {
     if (pread(r->fd, &hl, 4, hpos) != 4 || hl > HDR_CAP || pread(r->fd, h, hl, hpos + 4) != (ssize_t)hl) return fail("bad header", p);
     if (!b->hdr_len) { memcpy(b->hdr, h, hl); b->hdr_len = hl; }
     else if (hl != b->hdr_len || !same_tables(b->hdr, h, hl)) return fail("tables differ", p);
-    for (uint32_t i = 0; i < r->count; i++) {
-        uint32_t n = r->offs[i + 1] - r->offs[i];
-        if (r->offs[i + 1] < r->offs[i]) return fail("bad offsets", p);
-        if (n > r->buf_cap) r->buf_cap = n;
-    }
-    r->buf = malloc(r->buf_cap);
-    r->sums = malloc((size_t)r->count * 4);
-    memset(r->sums, 0xFF, (size_t)r->count * 4); /* UINT32_MAX = not yet summed; a real sum is < 2^27 */
+    off_t size = lseek(r->fd, 0, SEEK_END);
+    for (uint32_t i = 0; i < r->count; i++)
+        if (r->offs[i + 1] < r->offs[i] || r->offs[i + 1] - r->offs[i] > MAX_FRAME) return fail("bad offsets", p);
+    if (r->offs[r->count] > size) return fail("strips past the end of the file", p);
+    /* the image checksum needs each strip's byte sum; frames are sent without being
+     * read, so sum them once here, streaming through a small buffer */
+    r->sums = calloc(r->count, 4);
+    unsigned char *chunk = band; /* not in use while loading; a stack chunk would stay resident */
+    off_t at = r->offs[0];
+    size_t have = 0, used = 0;
+    for (uint32_t i = 0; i < r->count; i++)
+        for (uint32_t left = r->offs[i + 1] - r->offs[i]; left;) {
+            if (used == have) {
+                ssize_t got = pread(r->fd, chunk, sizeof band, at);
+                if (got <= 0) return fail("cannot read strips", p);
+                at += got; have = (size_t)got; used = 0;
+            }
+            size_t n = have - used < left ? have - used : left;
+            r->sums[i] += bsum(chunk + used, n);
+            used += n; left -= (uint32_t)n;
+        }
     return 0;
 }
 
@@ -483,8 +501,6 @@ static void ramp(const struct widget *w, int pct, unsigned char col[3]) {
  * pread; widgets are placed in landscape coordinates (px, py), which land at
  * band row px - y0, column LAND_H-1-py. Each pixel gets the same writes, in the
  * same order, as drawing the whole landscape image first would give it. */
-#define BAND 16
-static unsigned char band[BAND * FB_W * 3];
 
 /* A widget resolved once per render: text laid out, value and colour fixed. */
 struct placed {
@@ -593,12 +609,16 @@ static void detect_changes(struct bundle *b, const struct metrics *m) {
  * widget whose shown key changed touched it before or touches it now. Band k is
  * framebuffer MCU row start_row + k; the marker after it is RST((start_row + k) mod 8).
  *
- * Splice in place: the bytes from the first changed band on move to the end of
- * the buffer, then each band is copied back or re-encoded in order. The write
- * position w never passes the start of the next band still to be copied: a band
- * is encoded with room up to there minus the marker and the encoder's slack, and
- * the buffer is the budget plus that slack, so a scan that fits the budget never
- * fails for lack of room (and one that does not is refused, as before). */
+ * Splice in place: the bytes from the first changed band on move up by a gap,
+ * then each band is copied back or re-encoded in order. The write position w
+ * never passes the start of the next band still to be copied: a band is encoded
+ * with room up to there minus the marker and the encoder's slack. A band that
+ * does not fit pushes the rest of the scan to the end of the buffer and is
+ * encoded again; the buffer is the budget plus that slack, so a scan that fits
+ * the budget never fails for lack of room (one that does not is refused, as
+ * before). The gap keeps the pages touched to about the scan's own size. */
+static size_t splice_gap = 8192;   /* the tests also run it at 0, which takes the move-to-the-end path */
+static unsigned long splice_moves; /* times that path was taken */
 static unsigned long bands_encoded; /* for the tests and the benchmark */
 
 static int render_region(struct bundle *b, int ri, const struct metrics *m) {
@@ -623,12 +643,13 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     while (k0 < nb && !dirty[k0]) k0++;
     if (k0 == nb) { r->dirty = 0; return 0; }
     je_setup(&enc, b->quality);
-    /* room_end[k]: where the next band still to be copied sits once the tail has moved */
-    size_t start = r->cached ? r->bands[k0].off : 0, delta = SCAN_CAP - (r->cached ? r->scan_len : 0);
-    if (r->cached) memmove(r->scan + start + delta, r->scan + start, r->scan_len - start);
+    /* old band j now sits at bands[j].off + delta; nextc[k]: the first band after k still to be copied */
+    size_t old_len = r->cached ? r->scan_len : 0, start = r->cached ? r->bands[k0].off : 0;
+    size_t delta = SCAN_CAP - old_len < splice_gap ? SCAN_CAP - old_len : splice_gap;
+    if (r->cached) memmove(r->scan + start + delta, r->scan + start, old_len - start);
     r->cached = 0; /* until every band is back in place */
-    size_t room_end[LAND_W_MAX / BAND], next = SCAN_CAP;
-    for (int k = nb - 1; k >= k0; k--) { room_end[k] = next; if (!dirty[k]) next = r->bands[k].off + delta; }
+    int nextc[LAND_W_MAX / BAND], next = nb;
+    for (int k = nb - 1; k >= k0; k--) { nextc[k] = next; if (!dirty[k]) next = k; }
     size_t w = start;
     for (int k = k0; k < nb; k++) {
         int y0 = k * BAND;
@@ -644,7 +665,18 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
                 else if (wd->type == W_RING) draw_ring(b, y0, wd, p);
                 else draw_bar(y0, wd, p);
             }
-            size_t n = room_end[k] >= w + JE_SLACK + 2 ? je_band(&enc, band, r->scan + w, room_end[k] - w - JE_SLACK - 2) : 0;
+            size_t n = 0;
+            for (;;) {
+                int c = nextc[k];
+                size_t room_end = c < nb ? r->bands[c].off + delta : SCAN_CAP;
+                if (room_end >= w + JE_SLACK + 2) n = je_band(&enc, band, r->scan + w, room_end - w - JE_SLACK - 2);
+                if (n || c == nb || delta == SCAN_CAP - old_len) break;
+                /* no room before the next band to keep: move the rest to the end and retry */
+                size_t from = r->bands[c].off, nd = SCAN_CAP - old_len;
+                memmove(r->scan + from + nd, r->scan + from + delta, old_len - from);
+                delta = nd;
+                splice_moves++;
+            }
             if (!n) return fail("stats encode", "over the frame budget");
             r->bands[k].len = (uint32_t)n;
             bands_encoded++;
@@ -694,38 +726,41 @@ static int prime(struct bundle *b, const struct metrics *m) {
     return 0;
 }
 
-/* Assemble one frame into iovecs; returns the JPEG length (0 on error). */
+/* A frame is a list of pieces: bytes in memory, or a range of an animation
+ * strips file that goes to the panel by sendfile without passing through here. */
+struct piece { const unsigned char *p; size_t len; int fd; off_t off; }; /* p NULL: len bytes of fd at off */
+#define MAX_PIECES (2 * MAX_REGIONS + 4)
+
+/* Assemble one frame; returns the JPEG length (0 on error). */
 static unsigned char sep[MAX_REGIONS][2];
 static unsigned char eoi[2] = {0xFF, 0xD9};
 
-static size_t assemble(struct bundle *b, struct iovec *iov, int *cnt, uint32_t *sum) {
+static size_t assemble(struct bundle *b, struct piece *pc, int *cnt, uint32_t *sum) {
     size_t len = b->hdr_len;
     uint32_t s = b->hdr_sum;
     int k = 0;
-    iov[k++] = (struct iovec){b->hdr, b->hdr_len};
+    pc[k++] = (struct piece){b->hdr, b->hdr_len, -1, 0};
     for (int i = 0; i < b->nreg; i++) {
         struct region *r = &b->reg[i];
         if (r->kind == R_ANIM) {
             uint32_t n = r->offs[r->cur + 1] - r->offs[r->cur];
-            if (pread(r->fd, r->buf, n, r->offs[r->cur]) != (ssize_t)n) return 0;
-            iov[k++] = (struct iovec){r->buf, n};
-            if (r->sums[r->cur] == UINT32_MAX) r->sums[r->cur] = bsum(r->buf, n);
+            pc[k++] = (struct piece){NULL, n, r->fd, r->offs[r->cur]};
             s += r->sums[r->cur];
             len += n;
         } else {
-            iov[k++] = (struct iovec){r->scan, r->scan_len};
+            pc[k++] = (struct piece){r->scan, r->scan_len, -1, 0};
             s += r->scan_sum;
             len += r->scan_len;
         }
         if (i + 1 < b->nreg) {
             unsigned idx = (r->start_row + r->rows - 1) & 7;
             sep[i][0] = 0xFF; sep[i][1] = 0xD0 + idx;
-            iov[k++] = (struct iovec){sep[i], 2};
+            pc[k++] = (struct piece){sep[i], 2, -1, 0};
             s += 0xFF + sep[i][1];
             len += 2;
         }
     }
-    iov[k++] = (struct iovec){eoi, 2};
+    pc[k++] = (struct piece){eoi, 2, -1, 0};
     s += 0xFF + 0xD9;
     len += 2;
     *cnt = k; *sum = s;
@@ -750,12 +785,44 @@ static void write_all(const void *p, size_t n) {
     }
 }
 
-static void writev_all(struct iovec *iov, int cnt) {
+static void writev_all(int out, struct iovec *iov, int cnt) {
     while (cnt) {
-        ssize_t w = writev(tty, iov, cnt);
+        ssize_t w = writev(out, iov, cnt);
         if (w < 0) { if (errno == EINTR) continue; die("writev"); }
         while (cnt && (size_t)w >= iov->iov_len) { w -= iov->iov_len; iov++; cnt--; }
         if (cnt) { iov->iov_base = (char *)iov->iov_base + w; iov->iov_len -= w; }
+    }
+}
+
+/* len bytes of fd at off to out: sendfile (tty splice_write, Linux >= 5.10), or,
+ * where the kernel refuses that, through a small buffer. */
+static int no_sendfile;
+static void send_range(int out, int fd, off_t off, size_t len) {
+    while (len && !no_sendfile) {
+        ssize_t w = sendfile(out, fd, &off, len);
+        if (w > 0) { len -= (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EINVAL || errno == ENOSYS)) { no_sendfile = 1; break; }
+        die("sendfile");
+    }
+    unsigned char *chunk = band; /* between renders the band buffer is free */
+    while (len) {
+        ssize_t n = pread(fd, chunk, len < sizeof band ? len : sizeof band, off);
+        if (n <= 0) die("strips read");
+        struct iovec v = {chunk, (size_t)n};
+        writev_all(out, &v, 1);
+        off += n; len -= (size_t)n;
+    }
+}
+
+/* Write pieces in order: runs of memory pieces with one writev, file pieces by send_range. */
+static void emit(int out, const struct piece *pc, int cnt) {
+    struct iovec iov[MAX_PIECES + 2];
+    int n = 0;
+    for (int i = 0; i <= cnt; i++) {
+        if (i < cnt && pc[i].p) { iov[n++] = (struct iovec){(void *)pc[i].p, pc[i].len}; continue; }
+        if (n) { writev_all(out, iov, n); n = 0; }
+        if (i < cnt) send_range(out, pc[i].fd, pc[i].off, pc[i].len);
     }
 }
 
@@ -936,14 +1003,14 @@ static double since(const struct timespec *a, const struct timespec *b) {
 }
 
 static int write_once(struct bundle *b, const char *out) {
-    struct iovec iov[2 * MAX_REGIONS + 4];
+    struct piece pc[MAX_PIECES];
     int cnt; uint32_t s;
-    size_t len = assemble(b, iov, &cnt, &s);
+    size_t len = assemble(b, pc, &cnt, &s);
     if (!len) return 1;
-    FILE *f = fopen(out, "wb");
-    if (!f) die(out);
-    for (int i = 0; i < cnt; i++) fwrite(iov[i].iov_base, 1, iov[i].iov_len, f);
-    fclose(f);
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) die(out);
+    emit(fd, pc, cnt);
+    close(fd);
     printf("{\"bytes\":%zu}\n", len);
     return 0;
 }
@@ -1021,7 +1088,7 @@ static int run(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &next);
     last_ka = last_sample = next;
     unsigned long long frames = 0;
-    struct iovec iov[2 * MAX_REGIONS + 4 + 2];
+    struct piece pc[MAX_PIECES + 2];
     unsigned char lenb[4], ck[2];
 
     while (!stopping) {
@@ -1038,15 +1105,15 @@ static int run(int argc, char **argv) {
             }
         }
         int cnt; uint32_t s;
-        size_t jlen = assemble(b, iov + 1, &cnt, &s);
+        size_t jlen = assemble(b, pc + 1, &cnt, &s);
         if (!jlen || jlen > MAX_FRAME) { fprintf(stderr, "frame error (%zu bytes)\n", jlen); return 1; }
         uint32_t jl = (uint32_t)jlen;
         memcpy(lenb, &jl, 4);
         s += lenb[0] + lenb[1] + lenb[2] + lenb[3];
         ck[0] = s & 0xFF; ck[1] = (s >> 8) & 0xFF;
-        iov[0] = (struct iovec){lenb, 4};
-        iov[cnt + 1] = (struct iovec){ck, 2};
-        writev_all(iov, cnt + 2);
+        pc[0] = (struct piece){lenb, 4, -1, 0};
+        pc[cnt + 1] = (struct piece){ck, 2, -1, 0};
+        emit(tty, pc, cnt + 2);
         frames++;
         advance(b);
 
