@@ -14,20 +14,21 @@ fi
 for p in full dim aurora; do [ -f "$here/build/test/profiles/$p/panel/panel.bin" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel/arc-panel.c lights/arc-lights.c arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
-  gcc $F -o arc-panel panel/arc-panel.c -l:libjpeg.a -lm
+  gcc $F -o arc-panel panel/arc-panel.c -lm
   gcc $F -o arc-lights lights/arc-lights.c
   gcc $F -w -o pp tests/inv/panel_props.c -l:libjpeg.a -lm
   gcc -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -o ppa tests/inv/panel_props.c -l:libjpeg.a -lm
-  gcc -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -o arc-panel-asan panel/arc-panel.c -l:libjpeg.a -lm
+  gcc -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -o arc-panel-asan panel/arc-panel.c -lm
   gcc -shared -fPIC -o late.so tests/inv/late_signal.c -ldl
   chmod +x arc/arctl
   W=build/test/profiles/full/panel
   S=/w/share; mkdir -p $S/profiles; cp -R build/test/profiles/full build/test/profiles/dim $S/profiles/; ln -sfn profiles/full $S/current
   run() { "$@" 2>/dev/null | grep -E "^(PASS|FAIL)" || true; }
+  run ./pp jpeg $W
   run ./pp splice
   run ./pp anim $W
   ./pp size $W 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true

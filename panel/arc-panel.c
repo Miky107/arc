@@ -9,7 +9,8 @@
  * restart markers already numbered for their position). Stats regions are a
  * baked background plus a widget table, re-encoded only when a shown value
  * changes. A frame is the strips spliced under one header: no image work per
- * frame, one pread per animation region and one writev.
+ * frame, one pread per animation region and one writev. Stats strips are
+ * encoded by jpegenc.h, which gives libjpeg-turbo's bytes for this setting.
  *
  *   arc-panel run   [--bundle DIR] [--port P] [--once OUT.jpg]
  *   arc-panel check  DIR            worst-case frame size against the 260 KB budget
@@ -40,7 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <jpeglib.h>
+#include "jpegenc.h"
 
 #define FB_W 1080            /* framebuffer width = landscape height */
 #define LAND_H 1080
@@ -60,86 +61,9 @@ static int fail(const char *what, const char *detail) { fprintf(stderr, "bundle:
 
 /* ------------------------------ JPEG encoding ------------------------------ */
 
-struct fixed_dest { struct jpeg_destination_mgr pub; unsigned char *buf; size_t cap, len; int overflow; };
-static unsigned char spill[4096];
-static void d_init(j_compress_ptr c) {
-    struct fixed_dest *d = (struct fixed_dest *)c->dest;
-    d->pub.next_output_byte = d->buf; d->pub.free_in_buffer = d->cap; d->overflow = 0;
-}
-static boolean d_empty(j_compress_ptr c) {
-    struct fixed_dest *d = (struct fixed_dest *)c->dest;
-    d->overflow = 1; /* keep libjpeg going into a scratch area; caller rejects the result */
-    d->pub.next_output_byte = spill; d->pub.free_in_buffer = sizeof spill;
-    return TRUE;
-}
-static void d_term(j_compress_ptr c) {
-    struct fixed_dest *d = (struct fixed_dest *)c->dest;
-    d->len = d->overflow ? 0 : d->cap - d->pub.free_in_buffer;
-}
-
-static struct jpeg_compress_struct enc;
-static struct jpeg_error_mgr enc_err;
-static struct fixed_dest enc_dest;
-static unsigned char row[FB_W * 3];
-static int enc_quality = -1;
-
-static void encoder_setup(int quality) {
-    if (enc_quality < 0) {
-        enc.err = jpeg_std_error(&enc_err);
-        jpeg_create_compress(&enc);
-        enc_dest.pub.init_destination = d_init;
-        enc_dest.pub.empty_output_buffer = d_empty;
-        enc_dest.pub.term_destination = d_term;
-        enc.dest = &enc_dest.pub;
-        enc.image_width = FB_W;
-        enc.image_height = 16;
-        enc.input_components = 3;
-        enc.in_color_space = JCS_RGB;
-        jpeg_set_defaults(&enc);
-    }
-    if (quality != enc_quality) {
-        jpeg_set_quality(&enc, quality, TRUE);
-        enc.restart_in_rows = 1;
-        enc.optimize_coding = FALSE;
-        enc.dct_method = JDCT_ISLOW;
-        enc_quality = quality;
-    }
-}
-
-/* Encode a landscape (lw x LAND_H) RGB image as a strip of lw framebuffer rows:
- * framebuffer (x', y') = landscape (y', LAND_H-1-x'). Returns bytes or 0 on overflow. */
-static size_t encode_strip(const unsigned char *land, int lw, unsigned char *out, size_t cap) {
-    enc_dest.buf = out; enc_dest.cap = cap;
-    enc.image_height = lw;
-    jpeg_start_compress(&enc, TRUE);
-    while (enc.next_scanline < (unsigned)lw) {
-        unsigned y = enc.next_scanline;
-        for (unsigned x = 0; x < FB_W; x++) {
-            const unsigned char *p = land + ((size_t)(LAND_H - 1 - x) * lw + y) * 3;
-            row[x * 3] = p[0]; row[x * 3 + 1] = p[1]; row[x * 3 + 2] = p[2];
-        }
-        JSAMPROW r = row;
-        jpeg_write_scanlines(&enc, &r, 1);
-    }
-    jpeg_finish_compress(&enc);
-    return enc_dest.len;
-}
-
-/* Header = SOI..end of SOS; scan = entropy data up to (not including) EOI. */
-static int split_jpeg(const unsigned char *j, size_t n, size_t *hl, size_t *sl) {
-    size_t i = 2;
-    while (i + 4 <= n) {
-        if (j[i] != 0xFF) return -1;
-        unsigned m = j[i + 1], len = (j[i + 2] << 8) | j[i + 3];
-        i += 2 + len;
-        if (m == 0xDA) {
-            if (n < 2 || j[n - 2] != 0xFF || j[n - 1] != 0xD9 || i > n - 2) return -1;
-            *hl = i; *sl = n - 2 - i;
-            return 0;
-        }
-    }
-    return -1;
-}
+/* Stats strips are encoded by jpegenc.h, byte-identical to libjpeg-turbo for
+ * this setting (the strips baked by arc-bake with libjpeg splice with them). */
+static struct je enc;
 
 static int sof_offset(const unsigned char *h, size_t n) {
     for (size_t i = 2; i + 8 < n;) {
@@ -155,17 +79,6 @@ static int same_tables(const unsigned char *a, const unsigned char *b, size_t n)
     int s = sof_offset(a, n);
     if (s < 0 || sof_offset(b, n) != s) return 0;
     return !memcmp(a, b, s) && !memcmp(a + s + 2, b + s + 2, n - s - 2);
-}
-
-/* Give the k-th restart marker of a scan the global index first+k (mod 8). */
-static void renumber(unsigned char *s, size_t n, unsigned first) {
-    unsigned k = first;
-    for (size_t i = 0; i + 1 < n; i++) {
-        if (s[i] != 0xFF) continue;
-        unsigned char m = s[i + 1];
-        if (m >= 0xD0 && m <= 0xD7) { s[i + 1] = 0xD0 + (k++ & 7); i++; }
-        else if (m == 0x00) i++;
-    }
 }
 
 static uint32_t bsum(const unsigned char *p, size_t n) {
@@ -217,7 +130,6 @@ struct bundle {
     struct ringmap rings[MAX_RINGS];
     unsigned char *glyph_blob, *ring_blob;
     unsigned char hdr[HDR_CAP]; size_t hdr_len; uint32_t hdr_sum;
-    unsigned char *jpeg; /* stats encode scratch */
 };
 
 static void bundle_free(struct bundle *b) {
@@ -227,7 +139,7 @@ static void bundle_free(struct bundle *b) {
         free(r->offs); free(r->sums); free(r->buf); free(r->scan);
     }
     for (int i = 0; i < MAX_FONTS; i++) free(b->fonts[i].g);
-    free(b->glyph_blob); free(b->ring_blob); free(b->jpeg);
+    free(b->glyph_blob); free(b->ring_blob);
     memset(b, 0, sizeof *b);
 }
 
@@ -369,7 +281,6 @@ static int load_bundle(const char *path, struct bundle *b) {
     if (lh != LAND_H || nr < 1 || nr > MAX_REGIONS || nw > MAX_WIDGETS || !b->fps || b->fps > 60) { fail("bad geometry", NULL); goto out; }
     b->nreg = nr; b->nwid = nw;
     unsigned expect_x = 0;
-    encoder_setup(b->quality);
     for (int i = 0; i < nr; i++) {
         struct region *r = &b->reg[i];
         char file[64];
@@ -416,7 +327,7 @@ static int load_bundle(const char *path, struct bundle *b) {
         } else { fail("unknown widget", NULL); goto out; }
     }
     for (int i = 0; i < nr; i++)
-        if (b->reg[i].kind == R_STATS) { b->reg[i].scan = malloc(MAX_FRAME); if (!b->jpeg) b->jpeg = malloc(MAX_FRAME); }
+        if (b->reg[i].kind == R_STATS) b->reg[i].scan = malloc(MAX_FRAME + JE_SLACK);
     rc = 0;
 out:
     free(pb);
@@ -661,17 +572,18 @@ static void detect_changes(struct bundle *b, const struct metrics *m) {
     }
 }
 
+/* Draw and encode a stats region band by band straight into its scan: band k
+ * is framebuffer MCU row start_row + k, so the marker after it is
+ * RST((start_row + k) mod 8), already in its place in the spliced frame. */
 static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     struct region *r = &b->reg[ri];
     int cw = r->w;
     for (int i = 0; i < b->nwid; i++)
         if (b->wid[i].region == ri) place(b, &b->wid[i], m, &placed[i]);
-    encoder_setup(b->quality); /* a refused reload may have left another quality set */
-    enc_dest.buf = b->jpeg; enc_dest.cap = MAX_FRAME;
-    enc.image_height = cw;
-    jpeg_start_compress(&enc, TRUE);
+    je_setup(&enc, b->quality);
+    size_t len = 0;
     for (int y0 = 0; y0 < cw; y0 += BAND) {
-        if (pread(r->fd, band, sizeof band, (off_t)y0 * FB_W * 3) != (ssize_t)sizeof band) { jpeg_abort_compress(&enc); return fail("background read", NULL); }
+        if (pread(r->fd, band, sizeof band, (off_t)y0 * FB_W * 3) != (ssize_t)sizeof band) return fail("background read", NULL);
         for (int i = 0; i < b->nwid; i++) {
             const struct widget *w = &b->wid[i];
             const struct placed *p = &placed[i];
@@ -680,19 +592,16 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
             else if (w->type == W_RING) draw_ring(b, y0, w, p);
             else draw_bar(y0, w, p);
         }
-        JSAMPROW rows[BAND];
-        for (int k = 0; k < BAND; k++) rows[k] = band + (size_t)k * FB_W * 3;
-        for (unsigned done = 0; done < BAND;) done += jpeg_write_scanlines(&enc, rows + done, BAND - done);
+        size_t n = je_band(&enc, band, r->scan + len, MAX_FRAME - len);
+        if (!n) return fail("stats encode", "over the frame budget");
+        len += n;
+        if (y0 + BAND < cw) {
+            r->scan[len++] = 0xFF;
+            r->scan[len++] = 0xD0 + ((r->start_row + y0 / BAND) & 7);
+        }
     }
-    jpeg_finish_compress(&enc);
-    size_t n = enc_dest.len, hl, sl;
-    if (!n || split_jpeg(b->jpeg, n, &hl, &sl)) return fail("stats encode", NULL);
-    if (!b->hdr_len) { memcpy(b->hdr, b->jpeg, hl); b->hdr_len = hl; }
-    else if (hl != b->hdr_len || !same_tables(b->hdr, b->jpeg, hl)) return fail("stats tables differ from strips", NULL);
-    memcpy(r->scan, b->jpeg + hl, sl);
-    r->scan_len = sl;
-    renumber(r->scan, sl, r->start_row);
-    r->scan_sum = bsum(r->scan, sl);
+    r->scan_len = len;
+    r->scan_sum = bsum(r->scan, len);
     r->dirty = 0;
     return 0;
 }
@@ -703,8 +612,18 @@ static int render_dirty(struct bundle *b, const struct metrics *m) {
     return 0;
 }
 
-/* Finish a bundle after load: first render, frame header with the full height. */
+/* Finish a bundle after load: the header stats strips need (strips must carry the
+ * same tables), first render, frame header with the full height. */
 static int prime(struct bundle *b, const struct metrics *m) {
+    int stats = 0;
+    for (int i = 0; i < b->nreg; i++) stats |= b->reg[i].kind == R_STATS;
+    if (stats) {
+        unsigned char h[HDR_CAP];
+        je_setup(&enc, b->quality);
+        size_t hl = je_header(&enc, h, 16);
+        if (!b->hdr_len) { memcpy(b->hdr, h, hl); b->hdr_len = hl; }
+        else if (hl != b->hdr_len || !same_tables(b->hdr, h, hl)) return fail("stats tables differ from strips", NULL);
+    }
     for (int i = 0; i < b->nwid; i++) b->wid[i].shown[0] = 0;
     detect_changes(b, m);
     for (int i = 0; i < b->nreg; i++) b->reg[i].dirty |= b->reg[i].kind == R_STATS;

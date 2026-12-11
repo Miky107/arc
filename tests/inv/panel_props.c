@@ -1,6 +1,7 @@
 /*
  * Property checks on arc-panel's own functions (the file is included, not copied).
  *
+ *   panel_props jpeg DIR            jpegenc.h gives libjpeg's bytes: headers, random images, rendered stats
  *   panel_props splice              JPEG splice over region layouts (RST numbering, tables, decode)
  *   panel_props anim DIR            every sampled animation frame of a bundle splices and decodes
  *   panel_props text DIR            every string each text widget can print: glyphs and bounds
@@ -12,9 +13,8 @@
  *
  * Output: one line per property, "PASS name detail" or "FAIL name counterexample".
  */
-#define main arc_panel_main
-#include "../../panel/arc-panel.c"
-#undef main
+#define ARC_BAKE_NO_MAIN
+#include "../../panel/arc-bake.c" /* the player and libjpeg's encoder, the reference */
 #include <setjmp.h>
 
 static int failures;
@@ -75,6 +75,151 @@ static unsigned char *flatten(struct iovec *iov, int cnt, size_t *n) {
     for (int i = 0; i < cnt; i++) { memcpy(p, iov[i].iov_base, iov[i].iov_len); p += iov[i].iov_len; }
     *n = t;
     return o;
+}
+
+/* Encode `rows` framebuffer rows (FB_W RGB pixels each) as one JPEG. Returns bytes or 0 on overflow. */
+static size_t encode_fb(const unsigned char *fb, int rows, unsigned char *out, size_t cap) {
+    enc_dest.buf = out; enc_dest.cap = cap;
+    lenc.image_height = rows;
+    jpeg_start_compress(&lenc, TRUE);
+    while (lenc.next_scanline < (unsigned)rows) {
+        JSAMPROW r = (JSAMPROW)(fb + (size_t)lenc.next_scanline * FB_W * 3);
+        jpeg_write_scanlines(&lenc, &r, 1);
+    }
+    jpeg_finish_compress(&lenc);
+    return enc_dest.len;
+}
+
+/* ------------------------------------------------------------------ jpeg */
+
+static void fixed_metrics(struct metrics *m) {
+    double v[M_COUNT] = {37.4, 54.2, 61.0, 48.3, 12.3, 4.5, 123.4, 0, 0};
+    memcpy(m->v, v, sizeof v);
+    m->now = 1796958000; /* 2026-12-10 06:00 UTC */
+}
+
+
+/* Test images for the encoder, framebuffer rows of FB_W RGB pixels. */
+static void image(unsigned char *fb, int rows, int kind) {
+    size_t n = (size_t)rows * FB_W * 3;
+    unsigned char c0[3] = {rnd(), rnd(), rnd()};
+    for (size_t i = 0; i < n; i++) {
+        size_t px = i / 3, x = px % FB_W, y = px / FB_W;
+        int ch = i % 3, v;
+        switch (kind) {
+        case 0: v = rnd() & 255; break;                                   /* noise */
+        case 1: v = (rnd() & 1) * 255; break;                             /* extremes: largest coefficients */
+        case 2: v = ((x ^ y) & 1) * 255; break;                           /* checkerboard: highest frequency */
+        case 3: v = c0[ch]; break;                                        /* flat */
+        case 4: v = c0[ch] / 8 + (rnd() % 3); break;                      /* dark, nearly flat, like a background */
+        case 5: v = (int)((x * 255 / FB_W + y * 3 + ch * 40) & 255); break; /* gradient */
+        default: v = x >= FB_W - 9 ? (int)(rnd() & 255) : (int)(y * 7 + x / 16) & 255; /* busy right edge (padding) */
+        }
+        fb[i] = (unsigned char)v;
+    }
+    if (kind == 7) /* anti-aliased ink blobs on a dark field */
+        for (int k = 0; k < 40; k++) {
+            int cx = rnd() % FB_W, cy = rnd() % rows, r = 2 + rnd() % 20;
+            for (int y = cy - r; y <= cy + r; y++)
+                for (int x = cx - r; x <= cx + r; x++) {
+                    if (x < 0 || y < 0 || x >= FB_W || y >= rows) continue;
+                    int d = (x - cx) * (x - cx) + (y - cy) * (y - cy), a = d >= r * r ? 0 : 255 - 255 * d / (r * r);
+                    unsigned char *p = fb + ((size_t)y * FB_W + x) * 3;
+                    for (int c = 0; c < 3; c++) p[c] = p[c] + ((c0[c] - p[c]) * a + 127) / 255;
+                }
+        }
+}
+
+/* jpegenc's scan for `rows` framebuffer rows: bands with RST(k mod 8) between them, as render_region writes. */
+static size_t je_scan(const unsigned char *fb, int rows, unsigned char *out, size_t cap) {
+    size_t len = 0;
+    for (int k = 0; k < rows / 16; k++) {
+        size_t n = je_band(&enc, fb + (size_t)k * 16 * FB_W * 3, out + len, cap - len);
+        if (!n) return 0;
+        len += n;
+        if (k + 1 < rows / 16) { out[len++] = 0xFF; out[len++] = 0xD0 + (k & 7); }
+    }
+    return len;
+}
+
+static int cmd_jpeg(const char *dir) {
+    unsigned char *ref = malloc(4 * MAX_FRAME), *mine = malloc(4 * MAX_FRAME + JE_SLACK), *fb = malloc((size_t)400 * FB_W * 3);
+    int bad = 0; char first[200] = "";
+    /* headers: every quality, as the player compares them with the strips' */
+    for (int q = 1; q <= 100; q++) {
+        size_t hl, sl, n;
+        image(fb, 16, 3);
+        encoder_setup(q); je_setup(&enc, q);
+        n = encode_fb(fb, 16, ref, 4 * MAX_FRAME);
+        unsigned char h[HDR_CAP];
+        size_t mh = je_header(&enc, h, 16);
+        if (!n || split_jpeg(ref, n, &hl, &sl) || hl != mh || memcmp(ref, h, hl)) {
+            if (!bad++) snprintf(first, sizeof first, "header at quality %d (%zu vs %zu B)", q, mh, hl);
+        }
+    }
+    PROP("jpeg-header", bad == 0, "quality 1..100: je_header() equals libjpeg's header byte for byte%s%s", bad ? "; first: " : "", first);
+    /* scans: 8 kinds of image x 11 qualities x 3 sizes, random content each time */
+    static const int qs[] = {1, 5, 10, 25, 50, 75, 85, 90, 95, 99, 100};
+    long cases = 0, bytes = 0; bad = 0;
+    for (int kind = 0; kind < 8; kind++)
+        for (unsigned qi = 0; qi < sizeof qs / sizeof *qs; qi++)
+            for (int t = 0; t < 3; t++) {
+                int rows = 16 * (1 + (int)(rnd() % (t == 2 ? 25 : 4)));
+                image(fb, rows, kind);
+                encoder_setup(qs[qi]); je_setup(&enc, qs[qi]);
+                size_t n = encode_fb(fb, rows, ref, 4 * MAX_FRAME), hl, sl;
+                size_t m = je_scan(fb, rows, mine, 4 * MAX_FRAME);
+                cases++;
+                if (!n || split_jpeg(ref, n, &hl, &sl) || m != sl || memcmp(ref + hl, mine, sl)) {
+                    size_t at = 0;
+                    while (n && at < sl && at < m && ref[hl + at] == mine[at]) at++;
+                    if (!bad++) snprintf(first, sizeof first, "kind %d quality %d rows %d: %zu vs %zu B, first difference at byte %zu", kind, qs[qi], rows, m, sl, at);
+                } else bytes += sl;
+            }
+    PROP("jpeg-scan", bad == 0, "%ld random images (noise, 0/255 extremes, checkerboard, flat, near-flat dark, gradient, busy right edge, ink blobs; quality 1..100; 16..400 rows): jpegenc's entropy-coded scan equals libjpeg's (%ld B compared)%s%s",
+         cases, bytes, bad ? "; first: " : "", first);
+    /* rendered stats: the player's own strips against libjpeg on the same drawn pixels */
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("jpeg-stats", 0, "bundle did not load"); return 0; }
+    long renders = 0; bad = 0;
+    for (int k = 0; k < 200; k++) {
+        m.v[M_CPU] = rnd() % 101; m.v[M_RAM] = (rnd() % 1001) / 10.0; m.v[M_DISK] = rnd() % 101;
+        m.v[M_TEMP] = k % 7 == 0 ? NAN : -50 + (int)(rnd() % 2001) / 10.0;
+        m.v[M_NET_DOWN] = (rnd() % 1000001) / 10.0; m.v[M_NET_UP] = (rnd() % 100001) / 10.0;
+        m.v[M_UPTIME_H] = rnd() % 1000000; m.now = 1796958000 + (time_t)(rnd() % 3153600000u);
+        for (int ri = 0; ri < b.nreg; ri++) {
+            struct region *r = &b.reg[ri];
+            if (r->kind != R_STATS) continue;
+            if (render_region(&b, ri, &m)) { if (!bad++) snprintf(first, sizeof first, "render failed"); continue; }
+            /* the same drawing, whole region into fb, then libjpeg */
+            unsigned char *canvas = malloc((size_t)r->w * FB_W * 3);
+            for (int y0 = 0; y0 < r->w; y0 += BAND) {
+                if (pread(r->fd, band, sizeof band, (off_t)y0 * FB_W * 3) != (ssize_t)sizeof band) die("bg");
+                for (int i = 0; i < b.nwid; i++) {
+                    const struct widget *w = &b.wid[i];
+                    const struct placed *p = &placed[i];
+                    if (w->region != ri || p->hi <= y0 || p->lo >= y0 + BAND) continue;
+                    if (w->type == W_TEXT) draw_text(&b, r->w, y0, w, p);
+                    else if (w->type == W_RING) draw_ring(&b, y0, w, p);
+                    else draw_bar(y0, w, p);
+                }
+                memcpy(canvas + (size_t)y0 * FB_W * 3, band, sizeof band);
+            }
+            encoder_setup(b.quality);
+            size_t n = encode_fb(canvas, r->w, ref, 4 * MAX_FRAME), hl, sl;
+            free(canvas);
+            renders++;
+            if (!n || split_jpeg(ref, n, &hl, &sl)) { if (!bad++) snprintf(first, sizeof first, "libjpeg failed"); continue; }
+            renumber(ref + hl, sl, r->start_row);
+            if (sl != r->scan_len || memcmp(ref + hl, r->scan, sl))
+                if (!bad++) snprintf(first, sizeof first, "vector %d region %d: %zu vs %zu B", k, ri, r->scan_len, sl);
+        }
+    }
+    PROP("jpeg-stats", bad == 0, "%ld stats renders over random metric vectors (temp unavailable every 7th): the player's strip equals libjpeg's encoding of the same pixels%s%s",
+         renders, bad ? "; first: " : "", first);
+    free(ref); free(mine); free(fb);
+    return 0;
 }
 
 /* ---------------------------------------------------------------- splice */
@@ -191,11 +336,6 @@ static int cmd_splice(void) {
 
 /* ------------------------------------------------------- bundle helpers */
 
-static void fixed_metrics(struct metrics *m) {
-    double v[M_COUNT] = {37.4, 54.2, 61.0, 48.3, 12.3, 4.5, 123.4, 0, 0};
-    memcpy(m->v, v, sizeof v);
-    m->now = 1796958000; /* 2026-12-10 06:00 UTC */
-}
 
 static int cmd_anim(const char *dir) {
     static struct bundle b;
@@ -455,9 +595,12 @@ static int cmd_size(const char *dir) {
                 }
         }
         encoder_setup(b.quality);
-        size_t n = encode_strip(canvas, cw, b.jpeg, MAX_FRAME), hl, sl;
+        unsigned char *jp = malloc(MAX_FRAME);
+        size_t n = encode_strip(canvas, cw, jp, MAX_FRAME), hl, sl;
         free(canvas);
-        if (!n || split_jpeg(b.jpeg, n, &hl, &sl)) { envelope = MAX_FRAME; break; }
+        int split_bad = !n || split_jpeg(jp, n, &hl, &sl);
+        free(jp);
+        if (split_bad) { envelope = MAX_FRAME; break; }
         envelope += sl;
     }
     size_t worst = fixed + anim + worst_stats, env = fixed + anim + envelope;
@@ -614,7 +757,8 @@ static int cmd_fuzz(const char *src, long iters, unsigned seed) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc >= 2 && !strcmp(argv[1], "splice")) cmd_splice();
+    if (argc >= 3 && !strcmp(argv[1], "jpeg")) cmd_jpeg(argv[2]);
+    else if (argc >= 2 && !strcmp(argv[1], "splice")) cmd_splice();
     else if (argc >= 3 && !strcmp(argv[1], "anim")) cmd_anim(argv[2]);
     else if (argc >= 3 && !strcmp(argv[1], "text")) cmd_text(argv[2]);
     else if (argc >= 3 && !strcmp(argv[1], "size")) cmd_size(argv[2]);
