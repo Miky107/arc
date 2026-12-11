@@ -58,16 +58,7 @@ region = 1
 kind = "text"
 text = "CPU"
 font = "label"
-at = [250, 647]
-anchor = "mm"
-color = "#687896"
-
-[[panel.static]]
-region = 1
-kind = "text"
-text = "TEMP"
-font = "label"
-at = [600, 647]
+at = [350, 647]
 anchor = "mm"
 color = "#687896"
 
@@ -76,7 +67,7 @@ region = 1
 kind = "text"
 text = "RAM"
 font = "label"
-at = [950, 647]
+at = [850, 647]
 anchor = "mm"
 color = "#687896"
 
@@ -91,7 +82,7 @@ color = "#1a243c"
 [[panel.static]]
 region = 1
 kind = "text"
-text = "net ↓"
+text = "net"
 font = "label"
 at = [90, 850]
 anchor = "la"
@@ -100,7 +91,7 @@ color = "#687896"
 [[panel.static]]
 region = 1
 kind = "text"
-text = "net ↑"
+text = "temp"
 font = "label"
 at = [90, 912]
 anchor = "la"
@@ -116,6 +107,7 @@ anchor = "la"
 color = "#687896"
 
 # Live widgets. metric: cpu temp ram disk net_down net_up uptime_h clock date.
+# Two rings (CPU, RAM); temperature, network (down and up on one row) and disk in the list below.
 # text format: printf with one %d or %f for numbers, strftime for clock/date.
 [[panel.widgets]]
 region = 1
@@ -151,18 +143,7 @@ color = "#687896"
 region = 1
 kind = "ring"
 metric = "cpu"
-center = [250, 595]
-radius = 140
-width = 16
-track = "#1a243c"
-colors = ["#80b0e8", "#d6e4f8"]
-ramp = [40, 95]
-
-[[panel.widgets]]
-region = 1
-kind = "ring"
-metric = "temp"
-center = [600, 595]
+center = [350, 595]
 radius = 140
 width = 16
 track = "#1a243c"
@@ -173,7 +154,7 @@ ramp = [40, 95]
 region = 1
 kind = "ring"
 metric = "ram"
-center = [950, 595]
+center = [850, 595]
 radius = 140
 width = 16
 track = "#1a243c"
@@ -186,18 +167,7 @@ kind = "text"
 metric = "cpu"
 format = "%d%%"
 font = "big"
-at = [250, 589]
-anchor = "mm"
-color = "#d6e4f8"
-
-[[panel.widgets]]
-region = 1
-kind = "text"
-metric = "temp"
-format = "%d°"
-missing = "--"
-font = "big"
-at = [600, 589]
+at = [350, 589]
 anchor = "mm"
 color = "#d6e4f8"
 
@@ -207,7 +177,7 @@ kind = "text"
 metric = "ram"
 format = "%d%%"
 font = "big"
-at = [950, 589]
+at = [850, 589]
 anchor = "mm"
 color = "#d6e4f8"
 
@@ -215,7 +185,17 @@ color = "#d6e4f8"
 region = 1
 kind = "text"
 metric = "net_down"
-format = "%7.1f Mb/s"
+format = "↓ %6.1f"
+font = "row"
+at = [700, 850]
+anchor = "ra"
+color = "#d6e4f8"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "net_up"
+format = "↑ %6.1f Mb/s"
 font = "row"
 at = [1110, 850]
 anchor = "ra"
@@ -224,8 +204,9 @@ color = "#d6e4f8"
 [[panel.widgets]]
 region = 1
 kind = "text"
-metric = "net_up"
-format = "%7.1f Mb/s"
+metric = "temp"
+format = "%7d °C"
+missing = "--"
 font = "row"
 at = [1110, 912]
 anchor = "ra"
