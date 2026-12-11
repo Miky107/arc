@@ -45,7 +45,9 @@
 
 #define FB_W 1080            /* framebuffer width = landscape height */
 #define LAND_H 1080
+#define LAND_W_MAX 2400      /* landscape width = framebuffer height */
 #define MAX_FRAME (260 * 1024)
+#define SCAN_CAP (MAX_FRAME + JE_SLACK) /* a stats scan's buffer: the budget plus the encoder's slack */
 #define MAX_REGIONS 8
 #define MAX_WIDGETS 64
 #define MAX_FONTS 16
@@ -106,7 +108,9 @@ struct widget {
     int16_t lo, hi;
     char fmt[32], missing[8];
     char conv;            /* printf conversion of fmt: 'd' or 'f' (or 0 for strftime metrics) */
-    char shown[48];       /* last rendered text, or value as text, for change detection */
+    char shown[48];       /* last sampled text, or value as text, for change detection */
+    char drawn[48];       /* the same, as encoded in the region's cached bands */
+    int32_t dlo, dhi;     /* landscape x range it touched there */
 };
 
 struct region {
@@ -116,8 +120,10 @@ struct region {
     /* anim */
     uint32_t count, cur, *offs, *sums; /* sums: per-strip byte sums, filled on first play */
     unsigned char *buf; size_t buf_cap;
-    /* stats */
-    unsigned char *scan; size_t scan_len; uint32_t scan_sum; int dirty;
+    /* stats: the scan is one entropy-coded segment per band (MCU row) with RST
+     * markers between; bands[k] locates band k's segment, valid when cached */
+    unsigned char *scan; size_t scan_len; uint32_t scan_sum; int dirty, cached;
+    struct { uint32_t off, len; } *bands;
 };
 
 struct bundle {
@@ -136,7 +142,7 @@ static void bundle_free(struct bundle *b) {
     for (int i = 0; i < b->nreg; i++) {
         struct region *r = &b->reg[i];
         if (r->fd >= 0) close(r->fd);
-        free(r->offs); free(r->sums); free(r->buf); free(r->scan);
+        free(r->offs); free(r->sums); free(r->buf); free(r->scan); free(r->bands);
     }
     for (int i = 0; i < MAX_FONTS; i++) free(b->fonts[i].g);
     free(b->glyph_blob); free(b->ring_blob);
@@ -278,7 +284,7 @@ static int load_bundle(const char *path, struct bundle *b) {
     if (ver != 2) { fail("unsupported version", NULL); goto out; }
     RD(b->fps, q, 2); RD(b->brightness, q, 1); RD(b->quality, q, 1);
     uint8_t nr, nw; RD(nr, q, 1); RD(nw, q, 1); RD(lw, q, 2); RD(lh, q, 2);
-    if (lh != LAND_H || nr < 1 || nr > MAX_REGIONS || nw > MAX_WIDGETS || !b->fps || b->fps > 60) { fail("bad geometry", NULL); goto out; }
+    if (lh != LAND_H || lw > LAND_W_MAX || nr < 1 || nr > MAX_REGIONS || nw > MAX_WIDGETS || !b->fps || b->fps > 60) { fail("bad geometry", NULL); goto out; }
     b->nreg = nr; b->nwid = nw;
     unsigned expect_x = 0;
     for (int i = 0; i < nr; i++) {
@@ -327,7 +333,10 @@ static int load_bundle(const char *path, struct bundle *b) {
         } else { fail("unknown widget", NULL); goto out; }
     }
     for (int i = 0; i < nr; i++)
-        if (b->reg[i].kind == R_STATS) b->reg[i].scan = malloc(MAX_FRAME + JE_SLACK);
+        if (b->reg[i].kind == R_STATS) {
+            b->reg[i].scan = malloc(SCAN_CAP);
+            b->reg[i].bands = calloc(b->reg[i].rows, sizeof *b->reg[i].bands);
+        }
     rc = 0;
 out:
     free(pb);
@@ -561,47 +570,95 @@ static void draw_bar(int y0, const struct widget *w, const struct placed *p) {
         for (int px = lo; px < hi; px++) { unsigned char *d = at(y0, px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
 }
 
+/* What a widget shows, as text: its string, or its percentage. Equal keys draw equal pixels. */
+static void widget_key(const struct widget *w, const struct metrics *m, char *t, size_t n) {
+    if (w->type == W_TEXT) widget_text(w, m, t, n);
+    else snprintf(t, n, "%d", widget_pct(w, m));
+}
+
 /* Mark regions whose widgets would show something different. */
 static void detect_changes(struct bundle *b, const struct metrics *m) {
     char t[48];
     for (int i = 0; i < b->nwid; i++) {
         struct widget *w = &b->wid[i];
-        if (w->type == W_TEXT) widget_text(w, m, t, sizeof t);
-        else snprintf(t, sizeof t, "%d", widget_pct(w, m));
+        widget_key(w, m, t, sizeof t);
         if (strcmp(t, w->shown)) { memcpy(w->shown, t, sizeof w->shown); b->reg[w->region].dirty = 1; }
     }
 }
 
-/* Draw and encode a stats region band by band straight into its scan: band k
- * is framebuffer MCU row start_row + k, so the marker after it is
- * RST((start_row + k) mod 8), already in its place in the spliced frame. */
+/* Draw and encode the bands of a stats region whose pixels change, straight into
+ * its scan. With one restart interval per MCU row every band is an independent
+ * entropy-coded segment, so unchanged bands keep their bytes: a band's pixels are
+ * its background plus the widgets whose x range meets it, so it is redrawn when a
+ * widget whose shown key changed touched it before or touches it now. Band k is
+ * framebuffer MCU row start_row + k; the marker after it is RST((start_row + k) mod 8).
+ *
+ * Splice in place: the bytes from the first changed band on move to the end of
+ * the buffer, then each band is copied back or re-encoded in order. The write
+ * position w never passes the start of the next band still to be copied: a band
+ * is encoded with room up to there minus the marker and the encoder's slack, and
+ * the buffer is the budget plus that slack, so a scan that fits the budget never
+ * fails for lack of room (and one that does not is refused, as before). */
+static unsigned long bands_encoded; /* for the tests and the benchmark */
+
 static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     struct region *r = &b->reg[ri];
-    int cw = r->w;
-    for (int i = 0; i < b->nwid; i++)
-        if (b->wid[i].region == ri) place(b, &b->wid[i], m, &placed[i]);
+    int cw = r->w, nb = r->rows;
+    uint8_t dirty[LAND_W_MAX / BAND];
+    memset(dirty, !r->cached, (size_t)nb);
+    char t[48];
+    for (int i = 0; i < b->nwid; i++) {
+        struct widget *w = &b->wid[i];
+        if (w->region != ri) continue;
+        place(b, w, m, &placed[i]);
+        widget_key(w, m, t, sizeof t);
+        if (r->cached && !strcmp(t, w->drawn)) continue;
+        int lo[2] = {w->dlo, placed[i].lo}, hi[2] = {w->dhi, placed[i].hi};
+        for (int k = 0; k < 2; k++)
+            for (int y = lo[k] < 0 ? 0 : lo[k] / BAND; y < nb && y * BAND < hi[k]; y++) dirty[y] = 1;
+        memcpy(w->drawn, t, sizeof w->drawn);
+        w->dlo = placed[i].lo; w->dhi = placed[i].hi;
+    }
+    int k0 = 0;
+    while (k0 < nb && !dirty[k0]) k0++;
+    if (k0 == nb) { r->dirty = 0; return 0; }
     je_setup(&enc, b->quality);
-    size_t len = 0;
-    for (int y0 = 0; y0 < cw; y0 += BAND) {
-        if (pread(r->fd, band, sizeof band, (off_t)y0 * FB_W * 3) != (ssize_t)sizeof band) return fail("background read", NULL);
-        for (int i = 0; i < b->nwid; i++) {
-            const struct widget *w = &b->wid[i];
-            const struct placed *p = &placed[i];
-            if (w->region != ri || p->hi <= y0 || p->lo >= y0 + BAND) continue;
-            if (w->type == W_TEXT) draw_text(b, cw, y0, w, p);
-            else if (w->type == W_RING) draw_ring(b, y0, w, p);
-            else draw_bar(y0, w, p);
+    /* room_end[k]: where the next band still to be copied sits once the tail has moved */
+    size_t start = r->cached ? r->bands[k0].off : 0, delta = SCAN_CAP - (r->cached ? r->scan_len : 0);
+    if (r->cached) memmove(r->scan + start + delta, r->scan + start, r->scan_len - start);
+    r->cached = 0; /* until every band is back in place */
+    size_t room_end[LAND_W_MAX / BAND], next = SCAN_CAP;
+    for (int k = nb - 1; k >= k0; k--) { room_end[k] = next; if (!dirty[k]) next = r->bands[k].off + delta; }
+    size_t w = start;
+    for (int k = k0; k < nb; k++) {
+        int y0 = k * BAND;
+        if (!dirty[k]) {
+            memmove(r->scan + w, r->scan + r->bands[k].off + delta, r->bands[k].len);
+        } else {
+            if (pread(r->fd, band, sizeof band, (off_t)y0 * FB_W * 3) != (ssize_t)sizeof band) return fail("background read", NULL);
+            for (int i = 0; i < b->nwid; i++) {
+                const struct widget *wd = &b->wid[i];
+                const struct placed *p = &placed[i];
+                if (wd->region != ri || p->hi <= y0 || p->lo >= y0 + BAND) continue;
+                if (wd->type == W_TEXT) draw_text(b, cw, y0, wd, p);
+                else if (wd->type == W_RING) draw_ring(b, y0, wd, p);
+                else draw_bar(y0, wd, p);
+            }
+            size_t n = room_end[k] >= w + JE_SLACK + 2 ? je_band(&enc, band, r->scan + w, room_end[k] - w - JE_SLACK - 2) : 0;
+            if (!n) return fail("stats encode", "over the frame budget");
+            r->bands[k].len = (uint32_t)n;
+            bands_encoded++;
         }
-        size_t n = je_band(&enc, band, r->scan + len, MAX_FRAME - len);
-        if (!n) return fail("stats encode", "over the frame budget");
-        len += n;
-        if (y0 + BAND < cw) {
-            r->scan[len++] = 0xFF;
-            r->scan[len++] = 0xD0 + ((r->start_row + y0 / BAND) & 7);
+        r->bands[k].off = (uint32_t)w;
+        w += r->bands[k].len;
+        if (k + 1 < nb) {
+            r->scan[w++] = 0xFF;
+            r->scan[w++] = 0xD0 + ((r->start_row + k) & 7);
         }
     }
-    r->scan_len = len;
-    r->scan_sum = bsum(r->scan, len);
+    r->scan_len = w;
+    r->scan_sum = bsum(r->scan, w);
+    r->cached = 1;
     r->dirty = 0;
     return 0;
 }

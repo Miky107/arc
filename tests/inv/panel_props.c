@@ -182,16 +182,23 @@ static int cmd_jpeg(const char *dir) {
     static struct bundle b;
     struct metrics m; fixed_metrics(&m);
     if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("jpeg-stats", 0, "bundle did not load"); return 0; }
-    long renders = 0; bad = 0;
-    for (int k = 0; k < 200; k++) {
-        m.v[M_CPU] = rnd() % 101; m.v[M_RAM] = (rnd() % 1001) / 10.0; m.v[M_DISK] = rnd() % 101;
-        m.v[M_TEMP] = k % 7 == 0 ? NAN : -50 + (int)(rnd() % 2001) / 10.0;
-        m.v[M_NET_DOWN] = (rnd() % 1000001) / 10.0; m.v[M_NET_UP] = (rnd() % 100001) / 10.0;
-        m.v[M_UPTIME_H] = rnd() % 1000000; m.now = 1796958000 + (time_t)(rnd() % 3153600000u);
+    long renders = 0, bands_total = 0; bad = 0;
+    unsigned long enc0 = bands_encoded;
+    for (int k = 0; k < 300; k++) {
+        /* every 3rd step moves every metric; the others one or two, so most bands keep their cached bytes */
+        int all = k % 3 == 0, pick = rnd() % 8, pick2 = rnd() % 8;
+#define MOVE(i, expr) do { if (all || pick == (i) || pick2 == (i)) m.v[i] = (expr); } while (0)
+        MOVE(M_CPU, rnd() % 101); MOVE(M_RAM, (rnd() % 1001) / 10.0); MOVE(M_DISK, rnd() % 101);
+        MOVE(M_TEMP, k % 7 == 0 ? NAN : -50 + (int)(rnd() % 2001) / 10.0);
+        MOVE(M_NET_DOWN, (rnd() % 1000001) / 10.0); MOVE(M_NET_UP, (rnd() % 100001) / 10.0);
+        MOVE(M_UPTIME_H, rnd() % 1000000);
+        if (all || pick == 7) m.now = 1796958000 + (time_t)(rnd() % 3153600000u);
+#undef MOVE
         for (int ri = 0; ri < b.nreg; ri++) {
             struct region *r = &b.reg[ri];
             if (r->kind != R_STATS) continue;
             if (render_region(&b, ri, &m)) { if (!bad++) snprintf(first, sizeof first, "render failed"); continue; }
+            bands_total += r->rows;
             /* the same drawing, whole region into fb, then libjpeg */
             unsigned char *canvas = malloc((size_t)r->w * FB_W * 3);
             for (int y0 = 0; y0 < r->w; y0 += BAND) {
@@ -216,8 +223,8 @@ static int cmd_jpeg(const char *dir) {
                 if (!bad++) snprintf(first, sizeof first, "vector %d region %d: %zu vs %zu B", k, ri, r->scan_len, sl);
         }
     }
-    PROP("jpeg-stats", bad == 0, "%ld stats renders over random metric vectors (temp unavailable every 7th): the player's strip equals libjpeg's encoding of the same pixels%s%s",
-         renders, bad ? "; first: " : "", first);
+    PROP("jpeg-stats", bad == 0, "%ld stats renders over random metric changes (all metrics every 3rd step, else one or two; temp unavailable every 7th): the player's strip, re-encoding only the bands a change touches (%lu of %ld), equals libjpeg's encoding of the whole drawn region%s%s",
+         renders, bands_encoded - enc0, bands_total, bad ? "; first: " : "", first);
     free(ref); free(mine); free(fb);
     return 0;
 }
