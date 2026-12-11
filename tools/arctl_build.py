@@ -15,6 +15,7 @@ ffmpeg, and Docker for the linux/amd64 arc-panel used to bake and check strips.
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime as dt
 import hashlib
 import io
@@ -28,6 +29,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import types
 import urllib.request
 from pathlib import Path
 
@@ -382,64 +384,315 @@ def check_panel(dest: Path, preview: Path) -> dict:
 
 
 # ------------------------------------------------------------------- lights
+#
+# A baked effect is a stack of layers declared in the theme ([[lights.layers]],
+# docs/lights.md). Every frame, each layer computes a field v per LED (its
+# shape), its palette turns v into a colour and its blend lays that colour over
+# the layers below. The stack is sampled at fps over loop_seconds into the ARCL
+# table arc-lights plays. A theme may instead ship effect.py (opt-in, runs
+# theme code on this machine). Both go through bake(), which refuses a loop
+# that does not close.
 
-def aurora(L: dict, p: dict) -> tuple[bytes, dict]:
-    """Deep-navy swells with frost glints (the winter effect), baked to a seamless loop."""
-    fps, loop, zones, leds, level = L["fps"], L["loop_seconds"], L["zones"], L["leds"], L.get("level", 1.0)
-    night, steel, ice, glint = (colour(p[k]) for k in ("night", "steel", "ice", "glint"))
+PLAYER_LIMITS = {"zones": (1, 8), "leds": (1, 120), "fps": (1, 100)}  # what arc-lights loads
+BLENDS = ("over", "add", "multiply", "max")
+COMMON_KEYS = {"kind", "palette", "blend", "amount"}
+LAYER_KEYS = {
+    "solid": set(),
+    "gradient": {"axis", "period"},
+    "wave": {"components", "cycles", "period", "phase_per_zone", "range"},
+    "breath": {"period", "depth"},
+    "glints": {"mean_interval", "duration", "seed"},
+}
+WAVE_KEYS = {"cycles", "period", "phase_per_zone"}
+# per-kind defaults: a breath dims what is below by its field; a glint fades in and out
+DEFAULTS = {"breath": {"palette": ["#ffffff"], "blend": "multiply", "amount": "field"}, "glints": {"amount": "field"}}
 
-    def snap(period: float) -> float:  # a whole number of cycles per loop, sign kept
-        k = max(1, round(loop / abs(period)))
-        return math.copysign(loop / k, period)
 
-    w1, w2, br, gl = p["wave1"], p["wave2"], p["breath"], p["glints"]
-    P1, P2, PB = snap(w1["period"]), snap(w2["period"]), snap(br["period"])
+def snap(period: float, loop: float) -> float:
+    """The period nearest `period` with a whole number of cycles per loop, sign kept; 0 stays 0 (still)."""
+    if period == 0:
+        return 0.0
+    k = max(1, round(loop / abs(period)))
+    return math.copysign(loop / k, period)
+
+
+def number(spec: dict, key: str, where: str, default=None) -> float:
+    v = spec.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ThemeError(f"{where}: {key} must be a number" + ("" if key in spec else " (missing)"))
+    return v
+
+
+class Palette:
+    """Colour stops over v: ["#a", "#b", ...] evenly spaced over 0..1, or [[position, "#a"], ...].
+
+    Between two stops the colour is a + (b - a) * f with f = (v - pa) * (1 / (pb - pa)); below the
+    first stop and above the last the end colours hold. A cyclic palette returns to its first colour
+    at v = 1 (a scrolling gradient), so it has no seam.
+    """
+
+    def __init__(self, spec, where: str, cyclic: bool = False):
+        if not isinstance(spec, list) or not spec:
+            raise ThemeError(f"{where}: palette needs at least one colour")
+        if all(isinstance(s, str) for s in spec):
+            cols = [colour(s) for s in spec]
+            n = len(cols)
+            pos = [i / n for i in range(n)] if cyclic else [i / (n - 1) for i in range(n)] if n > 1 else [0.0]
+        elif all(isinstance(s, list) and len(s) == 2 and isinstance(s[1], str) for s in spec):
+            pos = [number({"position": p}, "position", where) for p, _ in spec]
+            cols = [colour(c) for _, c in spec]
+            if any(b < a for a, b in zip(pos, pos[1:])) or pos[0] < 0 or pos[-1] > 1:
+                raise ThemeError(f"{where}: palette positions must rise from 0..1")
+            if cyclic and pos[0] != 0:
+                raise ThemeError(f"{where}: a scrolling palette starts at position 0")
+        else:
+            raise ThemeError(f'{where}: palette entries are all "#rrggbb" or all [position, "#rrggbb"]')
+        if cyclic and pos[-1] < 1:
+            pos, cols = pos + [1.0], cols + [cols[0]]
+        self.pos, self.cols = pos, cols
+        self.inv = [1 / (b - a) if b > a else 0.0 for a, b in zip(pos, pos[1:])]
+
+    def __call__(self, v: float) -> tuple:
+        pos, cols = self.pos, self.cols
+        if v <= pos[0]:
+            return cols[0]
+        if v >= pos[-1]:
+            return cols[-1]
+        i = bisect.bisect_right(pos, v) - 1
+        a, b, f = cols[i], cols[i + 1], (v - pos[i]) * self.inv[i]
+        return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f)
+
+
+def layer_field(spec: dict, where: str, L: dict, zones: int, leds: int):
+    """(field(t) -> one v per LED in zone-major order, snapped periods, cyclic palette?) for one layer."""
+    kind, loop, n = spec["kind"], L["loop_seconds"], zones * leds
+    if kind == "solid":
+        ones = [1.0] * n
+        return (lambda t: ones), [], False
+    if kind == "gradient":
+        axis = spec.get("axis", "leds")
+        P = snap(number(spec, "period", where, 0), loop)
+        moving = P != 0  # a scrolling gradient wraps around the strip, so its denominators are n, not n - 1
+        if axis == "leds":
+            base = [l / (leds if moving else max(1, leds - 1)) for z in range(zones) for l in range(leds)]
+        elif axis == "zones":
+            base = [z / (zones if moving else max(1, zones - 1)) for z in range(zones) for l in range(leds)]
+        elif axis == "both":
+            base = [k / (n if moving else max(1, n - 1)) for k in range(n)]
+        else:
+            raise ThemeError(f"{where}: axis is leds, zones or both, not {axis!r}")
+        if not moving:
+            return (lambda t: base), [], False
+        return (lambda t: [(p + t / P) % 1.0 for p in base]), [P], True
+    if kind == "wave":
+        if "components" in spec:
+            comps = spec["components"]
+            if WAVE_KEYS & spec.keys() or not isinstance(comps, list) or not comps:
+                raise ThemeError(f"{where}: give either components = [{{...}}, ...] or cycles/period/phase_per_zone")
+        else:
+            comps = [{k: spec[k] for k in WAVE_KEYS if k in spec}]
+        cs = []
+        for c in comps:
+            if not isinstance(c, dict) or c.keys() - WAVE_KEYS:
+                raise ThemeError(f"{where}: a wave component has only {sorted(WAVE_KEYS)}")
+            cs.append((number(c, "cycles", where, 1.0), snap(number(c, "period", where), loop),
+                       number(c, "phase_per_zone", where, 0.0)))
+        rng_ = spec.get("range", "full")
+        if rng_ not in ("full", "positive"):
+            raise ThemeError(f"{where}: range is full or positive, not {rng_!r}")
+        positive, m = rng_ == "positive", len(cs)
+        pts = [(z, l / leds) for z in range(zones) for l in range(leds)]
+
+        def wave(t: float) -> list[float]:
+            out = []
+            for z, u in pts:
+                s = 0.0
+                for k, P, ph in cs:
+                    s += math.sin(2 * math.pi * (u * k + (t / P if P else 0.0)) + z * ph)
+                s = s / m
+                out.append(max(0.0, s) if positive else (s + 1) / 2)
+            return out
+        return wave, [P for _, P, _ in cs], False
+    if kind == "breath":
+        if "period" not in spec:
+            raise ThemeError(f"{where}: breath needs a period")
+        P = snap(number(spec, "period", where), loop)
+        d = number(spec, "depth", where, 0.25)
+        if P == 0 or not 0 <= d <= 0.5:
+            raise ThemeError(f"{where}: breath needs a period other than 0 and 0 <= depth <= 0.5")
+        return (lambda t: [(1 - d) + d * math.sin(2 * math.pi * t / P)] * n), [P], False
+    if kind == "glints":
+        fps, mi, dur = L["fps"], number(spec, "mean_interval", where), number(spec, "duration", where)
+        seed = spec.get("seed", L.get("seed", 1))
+        if mi <= 0 or not 0 < dur < loop:
+            raise ThemeError(f"{where}: glints need mean_interval > 0 and 0 < duration < loop_seconds")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ThemeError(f"{where}: seed must be an integer")
+        dt_, rng = 1.0 / fps, random.Random(seed)
+        births: list[list[list[float]]] = [[[] for _ in range(leds)] for _ in range(zones)]
+        for f in range(int(round(fps * loop))):  # per frame, per strip: a glint is born with p = dt / mean_interval
+            for z in range(zones):
+                if rng.random() < dt_ / mi:
+                    births[z][int(rng.random() * leds)].append(f * dt_)
+        cells = [births[z][l] for z in range(zones) for l in range(leds)]
+
+        def glint(t: float) -> list[float]:
+            out = []
+            for bs in cells:
+                ages = [g for g in ((t - bt) % loop for bt in bs) if g < dur]
+                if ages:
+                    s = math.sin(math.pi * min(ages) / dur)
+                    out.append(s * s)
+                else:
+                    out.append(0.0)
+            return out
+        return glint, [], False
+    raise ThemeError(f"{where}: unknown kind {kind!r} (solid, gradient, wave, breath, glints, off)")
+
+
+def layer_frames(L: dict, specs: list) -> tuple:
+    """frame(t) -> zones*leds*3 floats for a stack of layer specs, and the snapped periods."""
+    zones, leds = L.get("zones", 4), L.get("leds", 40)
+    if not isinstance(specs, list) or not specs:
+        raise ThemeError("lights: effect = \"layers\" needs at least one [[lights.layers]]")
+    layers, periods = [], []
+    for i, raw in enumerate(specs):
+        where = f"lights layer {i}"
+        if not isinstance(raw, dict) or "kind" not in raw:
+            raise ThemeError(f"{where}: a layer is a table with a kind")
+        if raw["kind"] == "off":  # a switched-off layer: skipped, its other keys unread
+            continue
+        if raw["kind"] not in LAYER_KEYS:
+            raise ThemeError(f"{where}: unknown kind {raw['kind']!r} (solid, gradient, wave, breath, glints, off)")
+        spec = {**DEFAULTS.get(raw["kind"], {}), **raw}
+        extra = spec.keys() - COMMON_KEYS - LAYER_KEYS[spec["kind"]]
+        if extra:
+            raise ThemeError(f"{where}: unknown keys {sorted(extra)} for a {spec['kind']} layer")
+        field, ps, cyclic = layer_field(spec, where, L, zones, leds)
+        palette = Palette(spec.get("palette"), where, cyclic)
+        if spec["kind"] == "solid" and len(palette.cols) != 1:
+            raise ThemeError(f"{where}: a solid layer has one colour")
+        blend = spec.get("blend", "over")
+        if blend not in BLENDS:
+            raise ThemeError(f"{where}: blend is one of {', '.join(BLENDS)}, not {blend!r}")
+        amount = spec.get("amount", 1.0)
+        if amount != "field" and (isinstance(amount, bool) or not isinstance(amount, (int, float)) or not 0 <= amount <= 1):
+            raise ThemeError(f"{where}: amount is a number in 0..1 or \"field\"")
+        layers.append((field, palette, BLENDS.index(blend), None if amount == "field" else amount))
+        periods += ps
+    n = zones * leds
+
+    def frame(t: float) -> list[float]:
+        acc = [0.0] * (3 * n)
+        for field, palette, blend, amount in layers:
+            for k, v in enumerate(field(t)):
+                C, a, j = palette(v), v if amount is None else amount, 3 * k
+                for c in range(3):
+                    x = acc[j + c]
+                    if blend == 0:    # over: a is coverage
+                        acc[j + c] = x + (C[c] - x) * a
+                    elif blend == 1:  # add
+                        acc[j + c] = x + C[c] * a
+                    elif blend == 2:  # multiply: white keeps what is below, a scales the factor
+                        acc[j + c] = x * (C[c] / 255) * a
+                    else:             # max
+                        acc[j + c] = max(x, C[c] * a)
+        return acc
+    return frame, periods
+
+
+def aurora(p: dict, seed: int) -> list[dict]:
+    """The winter effect as layers: deep-navy swells of two waves, a slow breath, frost glints.
+
+    themes/winter writes this stack out; the preset keeps effect = "aurora" + [lights.params] themes building.
+    """
+    try:
+        w, br, gl = (p["wave1"], p["wave2"]), p["breath"], p["glints"]
+        return [
+            {"kind": "wave", "range": "positive",
+             "components": [{"cycles": x["cycles_per_led_span"], "period": x["period"], "phase_per_zone": x["phase_per_zone"]}
+                            for x in w],
+             # steel is reached at 1/1.4 of a crest and holds to 0.75, then turns to ice at the top
+             "palette": [[0.0, p["night"]], [1 / 1.4, p["steel"]], [0.75, p["steel"]], [1.0, p["ice"]]]},
+            {"kind": "breath", "period": br["period"], "depth": br["depth"]},
+            {"kind": "glints", "mean_interval": gl["mean_interval"], "duration": gl["duration"], "seed": seed,
+             "palette": [p["glint"]]},
+        ]
+    except KeyError as e:
+        raise ThemeError(f"lights: effect = \"aurora\" needs [lights.params] {e.args[0]}") from None
+
+
+PRESETS = {"aurora": aurora}
+
+
+def effect_py(L: dict, folder: Path):
+    """frame(t) from the theme's own effect.py: theme code run on the build machine, only with its opt-in.
+
+    effect.py defines frame(t, ctx) -> zones*leds (r, g, b) values in 0..255, zone by zone. ctx has
+    fps, loop_seconds, zones, leds, frames, seed, params ([lights.params]) and snap(period).
+    """
+    toml = folder / "theme.toml"
+    own = tomllib.loads(toml.read_text()).get("lights", {}) if toml.is_file() else {}
+    if own.get("run_effect_py") is not True:
+        raise ThemeError(f'{folder.name}: effect = "effect.py" runs Python from the theme folder on this machine; '
+                         f"read {folder / 'effect.py'}, then set run_effect_py = true under [lights] in {toml} "
+                         "(the theme's own file; an extended theme's key does not count)")
+    path = folder / "effect.py"
+    if not path.is_file():
+        raise ThemeError(f"{path} not found")
+    mod = types.ModuleType("arc_theme_effect")
+    mod.__file__ = str(path)
+    try:  # exec, not import: no __pycache__ is written into the theme
+        exec(compile(used(path).read_text(), str(path), "exec"), mod.__dict__)
+    except Exception as e:
+        raise ThemeError(f"{path}: {type(e).__name__}: {e}") from e
+    fn = getattr(mod, "frame", None)
+    if not callable(fn):
+        raise ThemeError(f"{path} defines no frame(t, ctx)")
+    zones, leds, fps, loop = L.get("zones", 4), L.get("leds", 40), L["fps"], L["loop_seconds"]
+    ctx = types.SimpleNamespace(fps=fps, loop_seconds=loop, zones=zones, leds=leds, frames=int(round(fps * loop)),
+                                seed=L.get("seed", 1), params=dict(L.get("params", {})), snap=lambda p: snap(p, loop))
+
+    def frame(t: float) -> list[float]:
+        try:
+            out = [float(x) for rgb in fn(t, ctx) for x in _triple(rgb)]
+        except ThemeError:
+            raise
+        except Exception as e:
+            raise ThemeError(f"{path}: frame({t}) raised {type(e).__name__}: {e}") from e
+        if len(out) != 3 * zones * leds:
+            raise ThemeError(f"{path}: frame({t}) returned {len(out) // 3} colours, need zones*leds = {zones * leds}")
+        return out
+    return frame
+
+
+def _triple(rgb) -> tuple:
+    if len(rgb) != 3:
+        raise ThemeError(f"effect.py: a colour is (r, g, b), got {rgb!r}")
+    return rgb
+
+
+def bake(L: dict, frame) -> tuple[bytes, dict]:
+    """Sample frame(t) at fps over the loop into table bytes; frame(loop) must equal frame 0 within 1 LSB."""
+    fps, loop, level = L["fps"], L["loop_seconds"], L.get("level", 1.0)
     n = int(round(fps * loop))
     dt_ = 1.0 / fps
-    rng = random.Random(L.get("seed", 1))
-    births: list[list[list[float]]] = [[[] for _ in range(leds)] for _ in range(zones)]
-    for f in range(n):  # same process as the old live loop: per frame, per strip
-        for z in range(zones):
-            if rng.random() < dt_ / gl["mean_interval"]:
-                births[z][int(rng.random() * leds)].append(f * dt_)
 
-    def lerp(c, d, t):
-        return tuple(x + (y - x) * t for x, y in zip(c, d))
+    def quantise(acc: list[float]) -> bytes:
+        return bytes(max(0, min(255, math.floor(x * level + 0.5))) for x in acc)
 
-    def frame(t: float) -> bytes:
-        out = bytearray()
-        breath = (1 - br["depth"]) + br["depth"] * math.sin(2 * math.pi * t / PB)
-        for z in range(zones):
-            for l in range(leds):
-                u = l / leds
-                a = math.sin(2 * math.pi * (u * w1["cycles_per_led_span"] + t / P1) + z * w1["phase_per_zone"])
-                b = math.sin(2 * math.pi * (u * w2["cycles_per_led_span"] + t / P2) + z * w2["phase_per_zone"])
-                v = max(0.0, (a + b) / 2)
-                c = lerp(night, steel, min(1.0, v * 1.4))
-                if v > 0.75:
-                    c = lerp(c, ice, (v - 0.75) / 0.25)
-                c = tuple(x * breath for x in c)
-                ages = [(t - bt) % loop for bt in births[z][l]]
-                ages = [g for g in ages if g < gl["duration"]]
-                if ages:
-                    s = math.sin(math.pi * min(ages) / gl["duration"])
-                    c = lerp(c, glint, s * s)
-                out += bytes(max(0, min(255, math.floor(x * level + 0.5))) for x in c)
-        return bytes(out)
-
-    frames = [frame(f * dt_) for f in range(n)]
-    wrap = frame(loop)  # must equal frame 0 for a seamless loop
+    frames = [quantise(frame(f * dt_)) for f in range(n)]
+    wrap = quantise(frame(loop))
     seam = max(abs(x - y) for x, y in zip(wrap, frames[0]))
-    step = max(max(abs(x - y) for x, y in zip(frames[f], frames[f + 1])) for f in range(0, n - 1, max(1, n // 200)))
+    step = max((max(abs(x - y) for x, y in zip(frames[f], frames[f + 1])) for f in range(0, n - 1, max(1, n // 200))),
+               default=0)
     if seam > 1:
-        raise ThemeError(f"lights loop is not seamless (seam diff {seam})")
-    return b"".join(frames), {"frames": n, "periods_s": [P1, P2, PB], "seam_max_diff": seam, "typical_step_max": step}
+        raise ThemeError(f"lights loop is not seamless (seam diff {seam}): every period must fit the loop a whole number of times")
+    return b"".join(frames), {"frames": n, "seam_max_diff": seam, "typical_step_max": step}
 
 
-EFFECTS = {"aurora": aurora}
-
-
-def build_lights(theme: dict, dest: Path) -> dict:
+def build_lights(theme: dict, dest: Path, folder: Path) -> dict:
+    """lights.bin for the theme; folder is the theme folder being built (where effect.py would live)."""
     L = theme["lights"]
     zones, leds = L.get("zones", 4), L.get("leds", 40)
     dest.mkdir(parents=True)
@@ -448,11 +701,26 @@ def build_lights(theme: dict, dest: Path) -> dict:
         return {"kind": "off", "zones": zones, "leds": leds}
     if L["kind"] != "baked":
         raise ThemeError(f"lights kind {L['kind']!r}")
-    table, info = EFFECTS[L["effect"]](L, L.get("params", {}))
+    for key, (lo, hi) in PLAYER_LIMITS.items():
+        v = {"zones": zones, "leds": leds, "fps": L.get("fps")}[key]
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise ThemeError(f"lights: {key} must be an integer in {lo}..{hi} (what arc-lights plays), not {v!r}")
+    if number(L, "loop_seconds", "lights") <= 0:
+        raise ThemeError("lights: loop_seconds must be > 0")
+    effect = L.get("effect", "layers")
+    periods: list[float] = []
+    if effect == "effect.py":
+        frame = effect_py(L, folder)
+    elif effect == "layers" or effect in PRESETS:
+        specs = L.get("layers") if effect == "layers" else PRESETS[effect](L.get("params", {}), L.get("seed", 1))
+        frame, periods = layer_frames(L, specs)
+    else:
+        raise ThemeError(f"lights: effect is layers, effect.py or a preset ({', '.join(PRESETS)}), not {effect!r}")
+    table, info = bake(L, frame)
     head = b"ARCL" + struct.pack("<HHBBHI", 1, L["fps"], zones, 0, leds, info["frames"])
     (dest / "lights.bin").write_bytes(head + table)
-    return {"kind": "baked", "effect": L["effect"], "fps": L["fps"], "zones": zones, "leds": leds,
-            "bytes": len(head) + len(table), **info}
+    return {"kind": "baked", "effect": effect, "fps": L["fps"], "zones": zones, "leds": leds,
+            "bytes": len(head) + len(table), "periods_s": periods, **info}
 
 
 # --------------------------------------------------------------------- main
@@ -480,7 +748,7 @@ def main(argv: list[str]) -> int:
     stage.mkdir(parents=True)
     panel = build_panel(theme, base, stage / "panel", cache)
     check = check_panel(stage / "panel", a.out / ".previews" / f"{name}.jpg")
-    lights = build_lights(theme, stage / "lights")
+    lights = build_lights(theme, stage / "lights", tfile.parent)
     manifest = {"name": name, "theme": str(tfile), "built": dt.datetime.now().isoformat(timespec="seconds"),
                 "panel": {**panel, **check}, "lights": lights,
                 "players": {b: hashlib.sha256((BIN / b).read_bytes()).hexdigest()[:16] for b in ("arc-panel", "arc-lights")}}

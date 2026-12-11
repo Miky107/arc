@@ -243,7 +243,7 @@ color = "#d6e4f8"
 
 [lights]
 kind = "baked"
-effect = "aurora"
+effect = "layers"        # the default; layer schema in docs/lights.md
 fps = 25
 loop_seconds = 240
 zones = 4
@@ -251,13 +251,28 @@ leds = 40
 level = 1.0
 seed = 1
 
-[lights.params]
-night = "#030612"
-steel = "#101e46"
-ice = "#304e87"
-glint = "#6e87be"
-# wave periods in seconds; snapped so a whole number fits in loop_seconds
-wave1 = { cycles_per_led_span = 1.3, period = -17.0, phase_per_zone = 1.7 }
-wave2 = { cycles_per_led_span = 0.7, period = 29.0, phase_per_zone = 0.9 }
-breath = { period = 23.0, depth = 0.15 }
-glints = { mean_interval = 4.0, duration = 2.0 }
+# Deep-navy swells: two waves averaged, below zero is night. Periods in seconds
+# are snapped so a whole number fits in loop_seconds (-17 -> -17.14, 29 -> 30).
+[[lights.layers]]
+kind = "wave"
+range = "positive"
+components = [
+  { cycles = 1.3, period = -17.0, phase_per_zone = 1.7 },
+  { cycles = 0.7, period = 29.0, phase_per_zone = 0.9 },
+]
+# night to steel up to 1/1.4 of a crest (written in full so the bake stays
+# byte-identical to the old aurora), steel until 0.75, then ice at the top
+palette = [[0.0, "#030612"], [0.7142857142857143, "#101e46"], [0.75, "#101e46"], [1.0, "#304e87"]]
+
+# the whole fan breathes between 70 % and 100 % (period 23 -> 24 s)
+[[lights.layers]]
+kind = "breath"
+period = 23.0
+depth = 0.15
+
+# frost glints: about one every 4 s per fan, each 2 s long, seeded by [lights] seed
+[[lights.layers]]
+kind = "glints"
+mean_interval = 4.0
+duration = 2.0
+palette = ["#6e87be"]
