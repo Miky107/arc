@@ -56,6 +56,18 @@ named commit fixes it.
 | **schedule-bogota**: `HH:MM` means Bogota wall-clock time | checked | `systemd-analyze calendar` of the generated `OnCalendar=*-*-* 07:30:00 America/Bogota` fires at 12:30 UTC. Bogota is UTC−5 with no DST | — |
 | **arctl-executable**: deploy ships a runnable arctl | fixed | tracked mode | 100644 → `6208c66` |
 
+## Light layers (builder, `tests/inv/layers_props.py`)
+
+| Rule | Status | How | Counterexample → fix |
+|---|---|---|---|
+| **layers-period-snap**: every snapped period fits the loop a whole number of times (the nearest count, sign kept, 0 stays still), so a stack ends where it began | checked | 20 000 random (loop, period) pairs; 200 random wave + gradient + breath stacks on 4×40 equal at t = 0 and t = loop within 1e-6 | — |
+| **layers-palette** / **layers-blend-modes**: palettes and over/add/multiply/max compute what `docs/lights.md` states | checked | Hand-computed values on one LED; over at amount 0, multiply by white and `off` leave the colour below bit-exact; add past 255 bakes 255 | — |
+| **layers-seeded-glints**: the same seed bakes the same table | checked | Two bakes with seed 5 identical, seed 6 differs, a layer without `seed` uses `[lights] seed` | — |
+| **layers-refuse-malformed**: unknown kinds, keys, blends, unsorted stops, missing palettes and out-of-range values fail the build | checked | 10 malformed stacks | — |
+| **layers-aurora-exact**: winter's lights.bin is byte-identical to the pre-layer aurora | proved + checked | Same floating-point operations in the same order (`docs/lights.md`, "Aurora as layers"); the preset and the written-out stack both hash to the pin | — |
+| **effect-py-needs-opt-in**: a theme's effect.py runs only with `run_effect_py = true` in the theme's own theme.toml | checked | Without the key, with it only in the extended theme, and with `"yes"`: refused and the script (which writes a marker when executed) never runs; with it: runs and bakes exactly `frame(t, ctx)`, no `__pycache__` written. A wrong colour count, an unclosed loop and a missing `frame` are refused | — |
+| **layers-example-builds**: the layered example (`themes/glacier`, not pinned) builds a valid ARCL table that loops | checked | Header, size and player limits; last→first step ≤ largest step inside; rebuild byte-identical. In Docker, `lights-packets[glacier]` and `lights-seamless-loop[glacier]` replay it through arc-lights | — |
+
 ## Assumptions and what is not covered
 
 - Nothing here ran on arc or the real panel/controller: the panel is a pty and

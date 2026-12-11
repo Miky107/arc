@@ -44,6 +44,8 @@ and CPU won by moving off Python.
   small fixed set of widget kinds (text with a metric format, ring, bar) from the
   table. **winterlights** becomes a pure player: it preads frame i of the colour
   table and sends only changed strips. Any effect expressible in Python works.
+  (Built: effects are layer stacks declared in the theme, or an opt-in
+  `effect.py`; see `docs/lights.md`.)
 - **Profile** = a directory on arc (`~/.local/share/winter/profiles/<name>/`) with
   a panel bundle, a lights bundle (or `off`) and settings (brightness, level).
   `current` is a symlink; `winterctl use` swaps it atomically and sends SIGHUP;
