@@ -30,11 +30,14 @@ RUN apk add --no-cache gcc musl-dev libjpeg-turbo-dev libjpeg-turbo-static binut
   docker run --rm -i --platform linux/amd64 -e CFLAGS="$CFLAGS" arc-musl:3.20 sh -euc '
     mkdir -p /w/out && cd /w && tar -xf -
     gcc $CFLAGS -static -o out/arc-panel panel/arc-panel.c -lm -Wl,-Map,out/panel.map 1>&2
-    gcc $CFLAGS -static -o out/arc-lights lights/arc-lights.c 1>&2
-    # the panel links no printf, scanf, FILE or glob code (panel/textfmt.h): it would be ~45 kB of text
-    if grep -oE "libc\.a\((vfprintf|vfscanf|fopen|glob)\.lo\)" out/panel.map | sort -u | grep . 1>&2; then
-      echo "arc-panel links stdio again (above)" >&2; exit 1
-    fi
+    gcc $CFLAGS -static -o out/arc-lights lights/arc-lights.c -Wl,-Map,out/lights.map 1>&2
+    # the players link no printf, scanf, FILE or glob code (panel/textfmt.h): in the
+    # panel that was ~45 kB of text, in the lights ~14 kB of its 37 kB
+    for p in panel lights; do
+      if grep -oE "libc\.a\((vfprintf|vfscanf|fopen|fwrite|glob)\.lo\)" out/$p.map | sort -u | grep . 1>&2; then
+        echo "arc-$p links stdio again (above)" >&2; exit 1
+      fi
+    done
     strip out/arc-panel out/arc-lights
     tar -C /w/out -cf - arc-panel arc-lights
   ' | tar -C "$here/out/bin" -xf -

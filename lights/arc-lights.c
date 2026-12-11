@@ -15,6 +15,9 @@
  *   arc-lights [--bundle DIR] [--hidraw PATH] [--frames N]
  * With --hidraw pointing at a regular file, packets are appended to it (test mode).
  * SIGHUP reloads the bundle (normally ~/.local/share/arc/current/lights).
+ *
+ * The player links no stdio: messages are joined strings written with
+ * write(2) (arctl bin fails the build if printf or FILE code comes back).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -23,8 +26,8 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -34,6 +37,39 @@
 #define MAXCH 8
 #define MAXLEDS 120
 #define HDR 16
+
+/* dst = the strings up to NULL, joined and cut to n - 1 bytes. */
+static char *join(char *dst, size_t n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    size_t k = 0;
+    for (const char *s; (s = va_arg(ap, const char *));)
+        while (*s && k + 1 < n) dst[k++] = *s++;
+    va_end(ap);
+    dst[k] = 0;
+    return dst;
+}
+
+/* The strings up to NULL, to stderr in one write. */
+#define say(...) say_(2, __VA_ARGS__, NULL)
+static void say_(int fd, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fd);
+    size_t k = 0;
+    for (const char *s; (s = va_arg(ap, const char *));)
+        while (*s && k < 1024) buf[k++] = *s++;
+    va_end(ap);
+    if (write(fd, buf, k) < 0) { /* nothing to do about a closed stderr */ }
+}
+
+/* Decimal digits of x into the end of buf[24]. */
+static char *num(char *buf, unsigned long long x) {
+    char *p = buf + 23;
+    *p = 0;
+    do *--p = (char)('0' + x % 10); while (x /= 10);
+    return p;
+}
 
 static volatile sig_atomic_t stopping, reload;
 static void on_term(int s) { (void)s; stopping = 1; }
@@ -47,7 +83,7 @@ static void send_report(const unsigned char *b) {
         ssize_t w = write(dev, b, 65);
         if (w == 65) { packets++; return; }
         if (w < 0 && errno == EINTR) continue;
-        perror("hidraw write");
+        say("hidraw write: ", strerror(errno), "\n");
         exit(1);
     }
 }
@@ -57,19 +93,19 @@ struct bundle { int fd; uint16_t fps, leds; uint8_t zones, off; uint32_t frames;
 static int load(const char *path, struct bundle *b) {
     memset(b, 0, sizeof *b);
     b->fd = -1;
-    if (!realpath(path, b->dir)) { fprintf(stderr, "bundle: cannot resolve %s\n", path); return -1; }
+    if (!realpath(path, b->dir)) { say("bundle: cannot resolve ", path, "\n"); return -1; }
     char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s/lights.bin", b->dir);
+    join(p, sizeof p, b->dir, "/lights.bin", NULL);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     unsigned char h[HDR];
-    if (fd < 0 || pread(fd, h, HDR, 0) != HDR || memcmp(h, "ARCL", 4)) { fprintf(stderr, "bundle: bad %s\n", p); if (fd >= 0) close(fd); return -1; }
+    if (fd < 0 || pread(fd, h, HDR, 0) != HDR || memcmp(h, "ARCL", 4)) { say("bundle: bad ", p, "\n"); if (fd >= 0) close(fd); return -1; }
     uint16_t ver;
     memcpy(&ver, h + 4, 2); memcpy(&b->fps, h + 6, 2); b->zones = h[8]; b->off = h[9];
     memcpy(&b->leds, h + 10, 2); memcpy(&b->frames, h + 12, 4);
     off_t want = HDR + (off_t)b->frames * b->zones * b->leds * 3;
     if (ver != 1 || b->zones < 1 || b->zones > MAXCH || b->leds < 1 || b->leds > MAXLEDS ||
         (!b->off && (!b->frames || !b->fps || b->fps > 100)) || lseek(fd, 0, SEEK_END) != want) {
-        fprintf(stderr, "bundle: inconsistent %s\n", p); close(fd); return -1;
+        say("bundle: inconsistent ", p, "\n"); close(fd); return -1;
     }
     b->fd = fd;
     return 0;
@@ -83,14 +119,14 @@ static int find_hidraw(char *out, size_t n) {
     while ((e = readdir(d)) && ok < 0) {
         if (strncmp(e->d_name, "hidraw", 6)) continue;
         char p[PATH_MAX], buf[4096];
-        snprintf(p, sizeof p, "/sys/class/hidraw/%s/device/uevent", e->d_name);
+        join(p, sizeof p, "/sys/class/hidraw/", e->d_name, "/device/uevent", NULL);
         int f = open(p, O_RDONLY | O_CLOEXEC);
         if (f < 0) continue;
         ssize_t r = read(f, buf, sizeof buf - 1);
         close(f);
         if (r <= 0) continue;
         buf[r] = 0;
-        if (strstr(buf, "HID_ID=0003:00000B05:00001AA6")) { snprintf(out, n, "/dev/%s", e->d_name); ok = 0; }
+        if (strstr(buf, "HID_ID=0003:00000B05:00001AA6")) { join(out, n, "/dev/", e->d_name, NULL); ok = 0; }
     }
     closedir(d);
     return ok;
@@ -108,13 +144,14 @@ static void init_controller(int zones) {
         int pr;
         while ((pr = poll(&pfd, 1, 1000)) < 0 && errno == EINTR && !stopping) {} /* SIGHUP: keep waiting */
         if (pr <= 0 || read(dev, cfg, sizeof cfg) < 5 || cfg[1] != 0x30) {
-            fprintf(stderr, "no config table reply\n"); exit(1);
+            say("no config table reply\n"); exit(1);
         }
         argb_headers = cfg[4 + 0x02];
         effect_base = cfg[4 + 0x1B] > 0 ? 1 : 0; /* a fixed mainboard zone takes effect channel 0 */
     }
     if (argb_headers > MAXCH) argb_headers = MAXCH;
-    fprintf(stderr, "%d addressable headers, bundle drives %d\n", argb_headers, zones);
+    char d1[24], d2[24];
+    say(num(d1, argb_headers), " addressable headers, bundle drives ", num(d2, zones), "\n");
     memset(b, 0, sizeof b); b[0] = 0xEC; b[1] = 0x52; b[2] = 0x53; b[4] = 0x01;
     send_report(b);
     for (int ch = 0; ch < argb_headers; ch++) {
@@ -158,11 +195,11 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--bundle") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--hidraw") && i + 1 < argc) path = argv[++i];
-        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) max_frames = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) for (const char *q = argv[++i]; *q >= '0' && *q <= '9'; q++) max_frames = max_frames * 10 + (*q - '0');
     }
     if (!dir) {
         const char *home = getenv("HOME");
-        snprintf(def, sizeof def, "%s/.local/share/arc/current/lights", home ? home : ".");
+        join(def, sizeof def, home ? home : ".", "/.local/share/arc/current/lights", NULL);
         dir = def;
     }
     struct sigaction sa = {0}; /* first: SIGHUP's default action would kill the player during start-up */
@@ -175,13 +212,13 @@ int main(int argc, char **argv) {
     struct bundle bd, nb;
     if (load(dir, &bd)) return 1;
     if (!path) {
-        if (find_hidraw(found, sizeof found)) { fprintf(stderr, "Aura controller not found\n"); return 1; }
+        if (find_hidraw(found, sizeof found)) { say("Aura controller not found\n"); return 1; }
         path = found;
     }
     struct stat st;
     test_mode = stat(path, &st) == 0 && S_ISREG(st.st_mode);
     dev = open(path, (test_mode ? O_WRONLY | O_APPEND : O_RDWR) | O_CLOEXEC);
-    if (dev < 0) { perror(path); return 1; }
+    if (dev < 0) { say(path, ": ", strerror(errno), "\n"); return 1; }
     if (test_mode) argb_headers = bd.zones;
     init_controller(bd.zones);
 
@@ -197,9 +234,9 @@ int main(int argc, char **argv) {
                     memset(cur, 0, (size_t)bd.zones * bd.leds * 3);
                     show(&bd, cur);
                 }
-                close(bd.fd); bd = nb; i = 0; fprintf(stderr, "reloaded %s\n", bd.dir);
+                close(bd.fd); bd = nb; i = 0; say("reloaded ", bd.dir, "\n");
             }
-            else fprintf(stderr, "reload refused; keeping %s\n", bd.dir);
+            else say("reload refused; keeping ", bd.dir, "\n");
             clock_gettime(CLOCK_MONOTONIC, &next);
         }
         size_t fb = (size_t)bd.zones * bd.leds * 3;
@@ -216,7 +253,7 @@ int main(int argc, char **argv) {
             sigprocmask(SIG_SETMASK, &old, NULL);
             continue;
         }
-        if (pread(bd.fd, cur, fb, HDR + (off_t)i * fb) != (ssize_t)fb) { fprintf(stderr, "frame read failed\n"); return 1; }
+        if (pread(bd.fd, cur, fb, HDR + (off_t)i * fb) != (ssize_t)fb) { say("frame read failed\n"); return 1; }
         show(&bd, cur);
         frames++;
         i = (i + 1) % bd.frames;
@@ -228,6 +265,7 @@ int main(int argc, char **argv) {
         if (max_frames) { if (frames >= max_frames) break; continue; } /* --frames: unpaced test run */
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
     }
-    fprintf(stderr, "stopping after %llu frames, %llu packets\n", frames, packets);
+    char d1[24], d2[24];
+    say("stopping after ", num(d1, frames), " frames, ", num(d2, packets), " packets\n");
     return 0;
 }
