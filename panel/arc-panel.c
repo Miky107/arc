@@ -60,10 +60,19 @@
 #define HDR_CAP 1024
 
 /* One band of framebuffer rows: where a stats band is drawn, and a scratch
- * buffer between renders (strip sums at load, the no-sendfile path), used in
- * CHUNK pieces so a narrow screen's player touches no more of it than before. */
-static unsigned char band[BAND * FB_MAX * 3];
-#define CHUNK (BAND * 1080 * 3)
+ * buffer between renders (strip sums at load, the no-sendfile path). On the
+ * heap, sized for the bundle's framebuffer (band_reserve at load): a static
+ * buffer for the widest screen (2400) would be resident whole, and the static
+ * players' data and heap are counted in full by the RSS measure (docs/players-small.md). */
+static unsigned char *band;
+static size_t band_cap;
+static int band_reserve(size_t n) {
+    if (n <= band_cap) return 0;
+    unsigned char *p = realloc(band, n);
+    if (!p) return -1;
+    band = p; band_cap = n;
+    return 0;
+}
 
 static volatile sig_atomic_t stopping, reload;
 static void on_term(int s) { (void)s; stopping = 1; }
@@ -431,7 +440,7 @@ static int load_strips(struct bundle *b, struct region *r, const char *name) {
     for (uint32_t i = 0; i < r->count; i++)
         for (uint32_t left = r->offs[i + 1] - r->offs[i]; left;) {
             if (used == have) {
-                ssize_t got = pread(r->fd, chunk, CHUNK, at);
+                ssize_t got = pread(r->fd, chunk, band_cap, at);
                 if (got <= 0) return fail("cannot read strips", p);
                 at += got; have = (size_t)got; used = 0;
             }
@@ -503,6 +512,7 @@ static int load_bundle(const char *path, struct bundle *b) {
     d->rot270 = rot == 270;
     if (d->port >= N_DISPLAY_PORTS || (rot != 90 && rot != 270) || !d->fb_w || !d->fb_h || d->fb_w > FB_MAX || d->fb_h > FB_MAX
         || lw != d->fb_h || lh != d->fb_w) { fail("bad device (port, rotation 90 or 270, framebuffer up to 2400x2400 matching the landscape)", NULL); goto out; }
+    if (band_reserve((size_t)BAND * d->fb_w * 3)) { fail("out of memory", NULL); goto out; }
     b->lw = lw; b->lh = lh;
     b->nreg = nr; b->nwid = nw;
     unsigned expect_x = 0;
@@ -910,6 +920,7 @@ static void draw_ring(struct bundle *b, int xa, int xb, const struct widget *w, 
     int lo = xa > x0 ? xa : x0, hi = xb < x0 + side ? xb : x0 + side;
     if (lo >= hi) return;
     const unsigned char *q = rm->spans;
+    const unsigned char c0 = p->col[0], c1 = p->col[1], c2 = p->col[2], pct = (unsigned char)p->pct; /* locals, as in draw_bar */
     for (int y = 0; y < side; y++) {
         int py = w->y - rm->r + y, ns = *q++;
         for (int k = 0; k < ns; k++) {
@@ -917,7 +928,7 @@ static void draw_ring(struct bundle *b, int xa, int xb, const struct widget *w, 
             RD(sx, q, 2); RD(sn, q, 2);
             int s0 = x0 + sx, a = lo > s0 ? lo : s0, z = hi < s0 + sn ? hi : s0 + sn;
             for (int px = a; px < z; px++)
-                if (q[px - s0] <= p->pct) { unsigned char *d = at(px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
+                if (q[px - s0] <= pct) { unsigned char *d = at(px, py); d[0] = c0; d[1] = c1; d[2] = c2; }
             q += sn;
         }
     }
@@ -925,8 +936,9 @@ static void draw_ring(struct bundle *b, int xa, int xb, const struct widget *w, 
 
 static void draw_bar(int xa, int xb, const struct widget *w, const struct placed *p) {
     int lo = xa > p->lo ? xa : p->lo, hi = xb < p->hi ? xb : p->hi;
+    const unsigned char c0 = p->col[0], c1 = p->col[1], c2 = p->col[2]; /* locals: a char store may alias p->col, so GCC reloaded it per pixel */
     for (int py = w->y; py < w->y + w->h; py++)
-        for (int px = lo; px < hi; px++) { unsigned char *d = at(px, py); d[0] = p->col[0]; d[1] = p->col[1]; d[2] = p->col[2]; }
+        for (int px = lo; px < hi; px++) { unsigned char *d = at(px, py); d[0] = c0; d[1] = c1; d[2] = c2; }
 }
 
 /* What a widget shows, as text: its string, or its percentage. Equal keys draw equal pixels. */
@@ -1155,7 +1167,7 @@ static void send_range(int out, int fd, off_t off, size_t len) {
     }
     unsigned char *chunk = band; /* between renders the band buffer is free */
     while (len) {
-        ssize_t n = pread(fd, chunk, len < CHUNK ? len : CHUNK, off);
+        ssize_t n = pread(fd, chunk, len < band_cap ? len : band_cap, off);
         if (n <= 0) die("strips read");
         struct iovec v = {chunk, (size_t)n};
         writev_all(out, &v, 1);
@@ -1420,8 +1432,9 @@ static int write_once(struct bundle *b, const char *out) {
  * tests/inv (panel_props size) compares the largest with an adversarial sweep. */
 #define MAX_WORST (2 * N_WORST * METRIC_CANDS)
 static int worst_vectors(const struct bundle *b, struct metrics *c) {
-    static double cand[M_ALL][METRIC_CANDS];
+    double (*cand)[METRIC_CANDS] = malloc(sizeof(double[M_ALL][METRIC_CANDS])); /* check only: not in the player's static data */
     int ncand[M_ALL] = {0}, classes = 1, n = 0;
+    if (!cand) return 0;
     for (int i = 0; i < M_COUNT + b->nsrc; i++) {
         if (i == M_CLOCK || i == M_DATE) continue;
         if ((ncand[i] = metric_candidates(b, i, cand[i])) > classes) classes = ncand[i];
@@ -1434,6 +1447,7 @@ static int worst_vectors(const struct bundle *b, struct metrics *c) {
                 for (int i = all ? 0 : M_COUNT; i < M_COUNT + b->nsrc; i++)
                     if (ncand[i]) c[n].v[i] = cand[i][j < ncand[i] ? j : ncand[i] - 1];
             }
+    free(cand);
     return n;
 }
 
@@ -1474,10 +1488,10 @@ static size_t sweep_time(struct bundle *b, struct metrics *m) {
 /* What check sizes the stats strips at: the largest over worst_vectors(), then
  * the time swept (sweep_time) for the largest, then every vector again at that
  * time. Build time only: run and reload never call it. Returns 0 on an error. */
-static size_t check_stats(struct bundle *b) {
-    static struct metrics c[MAX_WORST];
-    int nc = worst_vectors(b, c), top = 0;
+static size_t check_stats_over(struct bundle *b, struct metrics *c, int nc) {
+    int top = 0;
     size_t stats = 0;
+    if (!nc) return 0;
     for (int k = 0; k < nc; k++) {
         struct metrics m = c[k];
         if (prime(b, &m)) return 0;
@@ -1495,6 +1509,14 @@ static size_t check_stats(struct bundle *b) {
         if (prime(b, &v)) return 0;
         if ((s = stats_bytes(b)) > stats) stats = s;
     }
+    return stats;
+}
+
+static size_t check_stats(struct bundle *b) {
+    struct metrics *c = malloc(MAX_WORST * sizeof *c); /* check only: not in the player's static data */
+    if (!c) return 0;
+    size_t stats = check_stats_over(b, c, worst_vectors(b, c));
+    free(c);
     return stats;
 }
 
