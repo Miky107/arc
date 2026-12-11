@@ -58,7 +58,11 @@ is used only by `run`, to pick the screen its bundle names.
   answers device info like the panel (281 B, 2 ms, `diplay_on` present), and
   still answered `diplay_on: true` after three rounds of step 1. Which later
   step turns it off is for the device to show (`arc-panel off --screen
-  /dev/ttyACM0` names it).
+  /dev/ttyACM0` names it). With all four steps it still answered
+  `diplay_on: true` (fw 3.4, 3f6ada0).
+- **ModemManager** ran on arc. The screens call themselves CDC modems (AT
+  commands), so it would probe each one as it appears; the udev rule sets
+  `ID_MM_DEVICE_IGNORE=1` for the USB id.
 
 ### When a screen is not turned off
 
@@ -175,8 +179,9 @@ everything):
 
 Only on the device:
 
-- which off step turns the strip off (step 1 does not), and whether the
-  panel takes step 1 seconds after it enumerates;
+- whether the strip goes dark at all from the host: none of the four off
+  steps made it answer display off; what it shows meanwhile is not known;
+- whether the panel takes step 1 seconds after it enumerates;
 - that `arc-screen-off@.service` starts early enough at boot, and the ordering
   at a real poweroff (`journalctl -b -1 -u arc-screens-off` shows the step);
 - what the panel shows during the restart after an early off.

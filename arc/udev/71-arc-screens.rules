@@ -1,4 +1,9 @@
-# arc: when a HONGTAI screen's port appears (USB 33c3:7792; add a line per other
+# arc: when a HONGTAI screen's port appears (USB 33c3:7792; add lines per other
 # id), start arc-screen-off@<tty>.service, which turns the screen off unless a
 # player drives it. Installed with the system units by `sudo arctl system install`.
+#
+# The screens call themselves CDC modems (AT commands), so ModemManager would
+# probe them as they appear and write AT commands to them; tell it they are not
+# modems (its rules, 77-mm-*, come after this file).
+ATTRS{idVendor}=="33c3", ATTRS{idProduct}=="7792", ENV{ID_MM_DEVICE_IGNORE}="1"
 SUBSYSTEM=="tty", KERNEL=="ttyACM[0-9]*", ATTRS{idVendor}=="33c3", ATTRS{idProduct}=="7792", TAG+="systemd", ENV{SYSTEMD_WANTS}+="arc-screen-off@%k.service"

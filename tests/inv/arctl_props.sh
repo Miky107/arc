@@ -100,13 +100,14 @@ users=$(grep -h '^User=' "$U"/*.service | sort -u | tr '\n' ' ')
 vd=$T/verify; mkdir -p "$vd"; cp "$U"/arc-screens-off.service "$vd/"; cp "$U/arc-screen-off@.service" "$vd/arc-screen-off@ttyACM0.service"
 (cd "$vd" && systemd-analyze verify --man=no ./arc-screens-off.service ./arc-screen-off@ttyACM0.service) > "$T/verify.out" 2>&1; vrc=$?
 calls=$(tr '\n' ';' < "$HOME/systemctl.log")
-grep -q 'ENV{SYSTEMD_WANTS}+="arc-screen-off@%k.service"' "$R/etc/udev/rules.d/71-arc-screens.rules"; rule=$?
+grep -q 'ENV{SYSTEMD_WANTS}+="arc-screen-off@%k.service"' "$R/etc/udev/rules.d/71-arc-screens.rules" \
+  && grep -q '^ATTRS{idVendor}=="33c3", ATTRS{idProduct}=="7792", ENV{ID_MM_DEVICE_IGNORE}="1"$' "$R/etc/udev/rules.d/71-arc-screens.rules"; rule=$?
 [ -z "$refused" ] && [ "$before" = 1 ] && [ $irc = 0 ] && [ $after = 0 ] && [ "$left" = 0 ] && [ $vrc = 0 ] && [ $rule = 0 ] \
   && [ "$stop_cmd" = "$O/.local/bin/arc-panel off --usb 33c3:7792" ] && [ "$order" = "user@$ouid.service" ] && [ "$users" = "User=arcowner " ] \
   && echo "$calls" | grep -q 'daemon-reload;enable arc-screens-off.service;start arc-screens-off.service' && grep -q 'control --reload' "$T/udevadm.log"
 prop system-install $? "refused:${refused:- none} (want none accepted); check before/after install $before/$after (want 1/0); install exit $irc; \
 placeholders left in $left files; ExecStop '$stop_cmd'; Before=$order (stops after the owner's user manager, uid $ouid); $users; \
-udev rule wants arc-screen-off@%k: $([ $rule = 0 ] && echo yes || echo no); systemd-analyze verify exit $vrc $(tr '\n' ' ' < "$T/verify.out"); systemctl: $calls"
+udev rule wants arc-screen-off@%k and tells ModemManager to ignore the screens: $([ $rule = 0 ] && echo yes || echo no); systemd-analyze verify exit $vrc $(tr '\n' ' ' < "$T/verify.out"); systemctl: $calls"
 
 # ------------------------------------------------ restart-changed: deploy restarts a player only when its binary changed
 # The stub's MainPID comes from $HOME/pid.<unit> (0: not running). A deploy replaces a binary as
