@@ -3,7 +3,9 @@
 #
 #   bench/local.sh BASE_BIN_DIR CAND_BIN_DIR [ROUNDS] [SECS]
 #
-# Each BIN_DIR holds arc-panel and arc-lights. Rounds alternate baseline and
+# Each BIN_DIR holds arc-panel and arc-lights, and optionally its own winter/
+# profile (needed when the two sides read different bundle versions); without
+# one, build/profiles/winter is used. Rounds alternate baseline and
 # candidate; each round runs panel-file, panel-pty and lights-file
 # (bench/local_measure.py) with the winter profile. Prints one JSON line per run,
 # then a median table. CPU is schedstat on-CPU time over a fixed wall window
@@ -16,12 +18,16 @@ base=$1 cand=$2 rounds=${3:-3} secs=${4:-20}
 [ -f "$here/build/profiles/winter/panel/panel.bin" ] || { echo "build/profiles/winter missing: make profiles" >&2; exit 2; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/base" "$tmp/cand"
-cp "$base"/arc-panel "$base"/arc-lights "$tmp/base/"; cp "$cand"/arc-panel "$cand"/arc-lights "$tmp/cand/"
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$tmp" base cand -C "$here" bench/local_measure.py build/profiles/winter |
+for v in base cand; do
+  eval d=\$$v
+  cp "$d"/arc-panel "$d"/arc-lights "$tmp/$v/"
+  if [ -d "$d/winter" ]; then cp -R "$d/winter" "$tmp/$v/winter"; else cp -R "$here/build/profiles/winter" "$tmp/$v/winter"; fi
+done
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$tmp" base cand -C "$here" bench/local_measure.py |
 docker run --rm -i --platform linux/amd64 arc-test:24.04 sh -euc "
   mkdir -p /w && cd /w && tar -xf -
   for r in \$(seq $rounds); do for v in base cand; do for m in panel-file panel-pty lights-file; do
-    python3 bench/local_measure.py \$m /w/\$v build/profiles/winter $secs
+    python3 bench/local_measure.py \$m /w/\$v /w/\$v/winter $secs
   done; done; done" | tee "$tmp/runs.jsonl"
 python3 - "$tmp/runs.jsonl" <<'PY'
 import json, sys, statistics as st
