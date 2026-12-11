@@ -1778,11 +1778,40 @@ static void hongtai_off(int keep_image) {
     else screen_off();
 }
 
-/* Turn off the screen on port unless a player holds it. The screen may have
- * just enumerated (udev starts this as soon as its port appears), so after the
- * off sequence it is asked for device info, and the sequence is sent again (up
- * to three times) while it still answers that its display is on; a screen that
- * answers nothing is taken as off (older firmware, or fw 3.4 after 0x14).
+/* A black w x h frame for a screen with no bundle (the off step): the JPEG is
+ * the encoder's header and one flat band per MCU row with restart markers, as
+ * frames are assembled; then the frame: length, JPEG, 16-bit sum. 0 when it
+ * does not fit. */
+static size_t black_frame(unsigned char *out, size_t cap, unsigned w, unsigned h) {
+    static struct je e;
+    unsigned char *rgb = calloc((size_t)w * 16, 3);
+    if (!rgb || cap < 4 + HDR_CAP + 4 + JE_SLACK) { free(rgb); return 0; }
+    je_setup(&e, 50);
+    size_t k = 4 + je_header(&e, out + 4, w, h);
+    for (unsigned r = 0, rows = (h + 15) / 16; r < rows; r++) {
+        size_t room = cap - k - JE_SLACK - 4, n = je_band(&e, rgb, w, h - 16 * r < 16 ? (int)(h - 16 * r) : 16, out + k, room);
+        if (!n) { free(rgb); return 0; }
+        k += n;
+        if (r + 1 < rows) { out[k++] = 0xFF; out[k++] = (unsigned char)(0xD0 + (r & 7)); }
+    }
+    free(rgb);
+    out[k++] = 0xFF; out[k++] = 0xD9;
+    uint32_t jl = (uint32_t)(k - 4), sum = 0;
+    memcpy(out, &jl, 4);
+    for (size_t i = 0; i < k; i++) sum += out[i];
+    out[k++] = sum & 0xFF; out[k++] = (sum >> 8) & 0xFF;
+    return k;
+}
+
+/* Turn off the screen on port unless a player holds it. 0x14 is proven at the
+ * end of a live stream (the player's stop: frames, abort, 0x14); an idle screen
+ * may ignore it alone (the 428x142 strip on arc, fw 3.4, still answered
+ * display on). So the off step goes up to that path, asking device info after
+ * each step and stopping at the first that answers display off (or nothing):
+ * 0x14 alone; live mode (0x11), then 0x14; live mode and black frames of the
+ * size the screen reports, then 0x14; the same with width and height swapped.
+ * None of these writes a setting. A screen that has just enumerated (udev
+ * starts this as soon as its port appears) gets the same four steps.
  * 0: off; 1: driven by another process, left alone; -1: cannot open, a write
  * failed, or it still answers display on (or an answer without the display state).
  * off_why says which, with the errno or the last answer as it came.
@@ -1793,27 +1822,44 @@ static int hongtai_off_port(const char *port) {
     if (fd == PORT_BUSY) { join(off_why, sizeof off_why, "driven by a player; left alone", NULL); return 1; }
     if (fd < 0) { join(off_why, sizeof off_why, "not turned off: cannot open it (", claim_err, ")", NULL); return -1; }
     tty = fd; fake_port = !isatty(fd); soft_io = 1; io_failed = 0;
-    int off = 0, tries = 0;
+    static const char *steps[] = {"0x14 alone", "live mode, then 0x14", "live mode and black frames, then 0x14", "live mode and black frames (width and height swapped), then 0x14"};
+    int off = 0, step = 0, last = -1, tries = 0, fw = -1, fh = -1;
+    char size[64] = "";
     struct panel_info in = {0, -1, -1, 0, 0};
-    for (; tries < 3 && !off && !io_failed && !stopping; tries++) {
-        write_all(CLEAR, sizeof CLEAR);
-        usleep(300000);
-        drain_input(0);
+    for (; step < 4 && !off && !io_failed && !stopping; step++) {
+        if (step >= 2 && (fw <= 0 || fh <= 0)) continue; /* no size reported: no frame to send */
+        if (step == 0) { write_all(CLEAR, sizeof CLEAR); usleep(300000); drain_input(0); }
+        else {
+            control(0x11, NULL, 0);
+            if (step >= 2) {
+                unsigned w = (unsigned)(step == 2 ? fw : fh), h = (unsigned)(step == 2 ? fh : fw);
+                char a[24], c[24];
+                join(size, sizeof size, " (", tf_u64(a, w), "x", tf_u64(c, h), ")", NULL);
+                size_t cap = 4 + HDR_CAP + 4 + JE_SLACK + (size_t)w * h / 8, n;
+                unsigned char *f = malloc(cap);
+                if (!f || !(n = black_frame(f, cap, w, h))) { free(f); continue; }
+                for (int k = 0; k < 3 && !io_failed; k++) { write_all(f, n); usleep(100000); control(0x11, NULL, 0); drain_input(0); }
+                free(f);
+            } else usleep(300000);
+            drain_input(0);
+        }
         screen_off();
         usleep(300000);
         drain_input(0);
         in = ask_info();
+        last = step; tries++;
+        if (in.w > 0 && in.h > 0) fw = in.w, fh = in.h;
         off = !in.answered || (in.known && !in.on);
     }
     char ans[400], n[24], t[24];
     shown(ans, sizeof ans, info_rep, info_len);
     const char *nb = tf_u64(n, info_len), *nt = tf_u64(t, (uint64_t)tries);
+    const char *how = last >= 0 ? steps[last] : "", *sz = last >= 2 ? size : "";
     if (io_failed) { join(off_why, sizeof off_why, "not turned off: write failed (", strerror(io_errno), ")", NULL); off = 0; }
-    else if (off && !in.answered) join(off_why, sizeof off_why, "screen off (no answer to device info after 0x14)", NULL);
-    else if (off) join(off_why, sizeof off_why, "screen off (answers display off)", NULL);
+    else if (off) join(off_why, sizeof off_why, "screen off (", in.answered ? "answers display off" : "no answer to device info", " after ", how, sz, ")", NULL);
     else if (stopping) join(off_why, sizeof off_why, "not turned off: stopped", NULL);
-    else if (!in.known) join(off_why, sizeof off_why, "not turned off: device info after 0x14 names no display state (", nt, " tries); last answer, ", nb, " B: ", ans, NULL);
-    else join(off_why, sizeof off_why, "not turned off: still answers display on after 0x14 (", nt, " tries); last answer, ", nb, " B: ", ans, NULL);
+    else if (!in.known) join(off_why, sizeof off_why, "not turned off: device info after 0x14 names no display state (", nt, " steps, the last ", how, sz, "); last answer, ", nb, " B: ", ans, NULL);
+    else join(off_why, sizeof off_why, "not turned off: still answers display on (", nt, " steps, the last ", how, sz, "); last answer, ", nb, " B: ", ans, NULL);
     close_tty();
     tty = keep; fake_port = keep_fake; soft_io = 0; io_failed = 0;
     return off ? 0 : -1;

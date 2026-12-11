@@ -24,13 +24,14 @@ class Panel:
     """A fake panel on a pty master: parses what arc-panel writes, optionally answers device info."""
 
     def __init__(self, answer=True, answer_delay=0.0, on_info=None, size=(2400, 1080), on=True, answer_after_restart=True,
-                 ignore_off=False, no_display_key=False):
+                 ignore_off=False, no_display_key=False, off_needs=None):
         self.master, self.slave = pty.openpty()
         tty.setraw(self.slave)
         self.path = os.ttyname(self.slave)
         self.answer, self.answer_delay, self.on_info = answer, answer_delay, on_info
         self.size, self.on, self.answer_after_restart = size, on, answer_after_restart
         self.ignore_off, self.no_display_key = ignore_off, no_display_key  # firmware unlike fw 3.4: 0x14 ignored; info without diplay_on
+        self.off_needs, self.live, self.framed = off_needs, False, False  # off_needs "live" / "frame": 0x14 taken only then
         self.events = []  # (time, kind, detail)
         self.jpegs, self.last_jpeg = [], b""  # the first few images and the latest, for decoding
         self.buf = b""
@@ -71,8 +72,10 @@ class Panel:
                 self.events.append((now, "ctl", (key, bytes(payload), ok)))
                 if key == 0x01:  # restart: fw 3.4 comes back answering, display on
                     self.on, self.answer = True, self.answer_after_restart
-                if key == 0x14 and not self.ignore_off:  # screen off: fw 3.4 then answers device info with the display off
-                    self.on = False
+                if key == 0x11:
+                    self.live = True
+                if key == 0x14 and not self.ignore_off and {"live": self.live, "frame": self.framed}.get(self.off_needs, True):
+                    self.on = False  # screen off: fw 3.4 then answers device info with the display off
                 if key == 0x06:
                     if self.on_info:
                         self.on_info()
@@ -82,6 +85,7 @@ class Panel:
             elif b[:4] == b"\xff\xd9\xff\xd9":
                 if len(b) >= 8 and b[4:8] == b"\0\0\0\0":
                     self.events.append((now, "clear", None)); b = b[8:]
+                    self.live = self.framed = False
                 elif len(b) >= 6 or (eof and len(b) == 4):
                     self.events.append((now, "abort", None)); b = b[4:]
                 else:
@@ -97,6 +101,7 @@ class Panel:
                     break
                 ok = sum(b[:4 + n]) & 0xFFFF == (b[4 + n] | b[5 + n] << 8)
                 self.events.append((now, "img", (n, ok)))
+                self.framed = self.framed or self.live
                 self.last_jpeg = bytes(b[4:4 + n])
                 if len(self.jpegs) < 3:
                     self.jpegs.append(self.last_jpeg)
@@ -486,17 +491,24 @@ def off_case(**kw):
 
 
 cases = {}
-q, rc, err = off_case(); cases["off"] = (rc == 0 and "screen off (answers display off)" in err, rc, err)
-q, rc, err = off_case(answer=False); cases["silent"] = (rc == 0 and "no answer to device info after 0x14" in err, rc, err)
+q, rc, err = off_case()
+cases["off"] = (rc == 0 and "screen off (answers display off after 0x14 alone)" in err and not ctl(q, 0x11) and not images(q), rc, err)
+q, rc, err = off_case(answer=False); cases["silent"] = (rc == 0 and "no answer to device info after 0x14 alone" in err, rc, err)
+q, rc, err = off_case(off_needs="live")
+cases["needs-live"] = (rc == 0 and "answers display off after live mode, then 0x14)" in err and ctl(q, 0x11) and not images(q), rc, err)
+q, rc, err = off_case(off_needs="frame")
+frames = decoded(q.jpegs) if "decoded" in globals() else ["428 142 0"] * 3  # libjpeg, when PP is built
+cases["needs-frame"] = (rc == 0 and "after live mode and black frames, then 0x14 (428x142)" in err and images(q) == 3
+                        and frames == ["428 142 0"] * 3 and all(ok for _, k, (n, ok) in [e for e in q.events if e[1] == "img"]), rc, f"{err} decoded {frames}")
 q, rc, err = off_case(ignore_off=True)
-cases["still-on"] = (rc == 1 and "still answers display on after 0x14 (3 tries)" in err and '"diplay_on":true' in err
-                     and '"width":428' in err and len(ctl(q, 0x14)) == 3, rc, err)
+cases["still-on"] = (rc == 1 and "still answers display on (4 steps, the last live mode and black frames (width and height swapped), then 0x14 (142x428))" in err
+                     and '"diplay_on":true' in err and '"width":428' in err and len(ctl(q, 0x14)) == 4 and images(q) == 6, rc, err)
 q, rc, err = off_case(no_display_key=True)
-cases["no-key"] = (rc == 1 and "names no display state" in err and '"height":142' in err, rc, err)
+cases["no-key"] = (rc == 1 and "names no display state (4 steps" in err and '"height":142' in err, rc, err)
 rc, err = off("--screen", f"{SHARE}/no-such-tty"); err = err.strip()
 cases["no-port"] = (rc == 1 and "cannot open it (open: No such file or directory)" in err, rc, err)
 prop("off-says-why", all(v[0] for v in cases.values()),
-     "; ".join(f"{k}: {'ok' if v[0] else 'WRONG'} rc {v[1]} '{v[2][:160]}'" for k, v in cases.items()))
+     "; ".join(f"{k}: {'ok' if v[0] else 'WRONG'} rc {v[1]} '{v[2] if not v[0] else v[2][:150]}'" for k, v in cases.items()))
 
 q = Panel(size=(428, 142))
 r = subprocess.run([BIN, "info", "--screen", q.path], capture_output=True, text=True, timeout=60)

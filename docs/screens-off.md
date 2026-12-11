@@ -44,11 +44,21 @@ is used only by `run`, to pick the screen its bundle names.
   alone. Without the lock it turned the screen off before the player took it
   back, and the player gave up (pty property `off-waits-for-restart`, control
   run).
-- **The off sequence** for a screen that is not driven: clear, 300 ms, drain,
-  abort, 20 ms, `0x14 [0,0]`, then device info. A screen that still answers
-  `diplay_on: true` (one that has just enumerated may not take the command
-  yet) gets the sequence again, up to three times. A screen that answers
-  nothing, or answers that its display is off, counts as off.
+- **The off sequence** for a screen that is not driven goes up to the path
+  proven on the panel (the player's stop: live mode, frames, abort,
+  `0x14 [0,0]`), asking device info after each step and stopping at the first
+  that answers display off: (1) clear, 300 ms, abort, 20 ms, `0x14`; (2) live
+  mode (`0x11`), 300 ms, abort, `0x14`; (3) live mode and three black frames
+  of the size the screen reports, abort, `0x14`; (4) the same with width and
+  height swapped. None writes a setting. A screen that answers nothing, or
+  answers that its display is off, counts as off; an answer without the
+  display state does not.
+- **Seen on arc** (`arc-panel info`, fw 3.4 on both): the strip
+  (`TXW813-NV3007-2.99inch-hor`, bcdDevice 0200, `angle: 90`) opens and
+  answers device info like the panel (281 B, 2 ms, `diplay_on` present), and
+  still answered `diplay_on: true` after three rounds of step 1. Which later
+  step turns it off is for the device to show (`arc-panel off --screen
+  /dev/ttyACM0` names it).
 
 ### When a screen is not turned off
 
@@ -165,9 +175,8 @@ everything):
 
 Only on the device:
 
-- that `0x14 [0,0]` sent seconds after enumeration turns the screen off (the
-  step retries up to three times while it answers display on);
-- the strip's answer to device info after `0x14` (on or off, silent);
+- which off step turns the strip off (step 1 does not), and whether the
+  panel takes step 1 seconds after it enumerates;
 - that `arc-screen-off@.service` starts early enough at boot, and the ordering
   at a real poweroff (`journalctl -b -1 -u arc-screens-off` shows the step);
 - what the panel shows during the restart after an early off.
