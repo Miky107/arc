@@ -18,7 +18,7 @@ trap 'rm -f "$out"' EXIT
 # show what it showed with this one (lights-same-frames-as-reference).
 mkdir -p "$here/build/test/ref"
 git -C "$here" show 2fc9f8b:lights/arc-lights.c > "$here/build/test/ref/arc-lights.c"
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"

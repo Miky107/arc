@@ -38,6 +38,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../panel/sdnotify.h"
+
 #define MAXCH 8
 #define MAXLEDS 120
 #define HDR 16
@@ -252,6 +254,13 @@ static void blank(const struct bundle *bd) {
 }
 
 int main(int argc, char **argv) {
+    struct sigaction sa = {0}; /* first: SIGHUP's default action would kill the player during start-up */
+    sa.sa_handler = on_term;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_hup;
+    sigaction(SIGHUP, &sa, NULL);
+    sd_ready();  /* the unit is Type=notify: arctl signals it only from here on */
     const char *dir = NULL, *path = NULL;
     char def[PATH_MAX], found[64];
     unsigned long long max_frames = 0; /* test mode: stop after this many frames */
@@ -265,14 +274,8 @@ int main(int argc, char **argv) {
         join(def, sizeof def, home ? home : ".", "/.local/share/arc/current/lights", NULL);
         dir = def;
     }
-    struct sigaction sa = {0}; /* first: SIGHUP's default action would kill the player during start-up */
-    sa.sa_handler = on_term;
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-    sa.sa_handler = on_hup;
-    sigaction(SIGHUP, &sa, NULL);
-
     struct bundle bd, nb;
+    reload = 0;  /* a switch before this load is read by it */
     if (load(dir, &bd)) return 1;
     if (!path) {
         if (lp->find(found, sizeof found)) { say(lp->name, ": controller not found\n"); return 1; }

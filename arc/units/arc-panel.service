@@ -3,8 +3,13 @@ Description=arc display: HONGTAI panel player (profile in ~/.local/share/arc/cur
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# notify: active once the signal handlers are in place (before the bundle loads),
+# so `arctl use` never sends SIGHUP to a player that cannot take it yet
+Type=notify
+NotifyAccess=main
 Environment=TZ=America/Bogota
+# Other HONGTAI screens of the same USB id that no player drives (such as a
+# strip no profile uses) are turned off at start; add --keep-others to leave them.
 ExecStart=%h/.local/bin/arc-panel run
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always

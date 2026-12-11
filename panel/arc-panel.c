@@ -16,7 +16,17 @@
  * encoded by jpegenc.h, which gives libjpeg-turbo's bytes for this setting.
  *
  *   arc-panel run   [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..] [--graphs SEED]]
+ *                   [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE]
  *   arc-panel check  DIR            worst-case frame size against the 260 KB budget
+ *   arc-panel off   [--usb VID:PID]... [--screen P]... [--lock FILE]
+ *                                   screens off, except those a player drives
+ *
+ * Idle screens: once run has its screen, it turns off every other screen of the
+ * same USB id that no player drives (--keep-others leaves them as they are).
+ * A player holds its port with flock(2) (and TIOCEXCL), so off and the idle
+ * step skip a driven screen; FILE (default ~/.local/share/arc/screens.lock)
+ * serialises finding and claiming screens, so a screen a player is restarting
+ * (0x01: it re-enumerates) is not turned off before the player takes it back.
  *
  * Animation strips are baked on the build machine by arc-bake (panel/arc-bake.c),
  * which decodes JPEG frames; the player never links a decoder.
@@ -37,6 +47,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sendfile.h>
@@ -47,6 +58,7 @@
 #include <unistd.h>
 
 #include "jpegenc.h"
+#include "sdnotify.h"
 #include "textfmt.h"
 
 #define FB_MAX JE_W_MAX      /* largest framebuffer width and height (landscape height and width) */
@@ -1447,12 +1459,13 @@ static void advance(struct bundle *b) {
 /* ---------------------------------- panel ---------------------------------- */
 
 static int tty = -1, fake_port; /* fake_port: --port names a regular file (tests) */
+static int soft_io, io_failed;   /* soft_io: a write error marks io_failed instead of ending the player (another screen) */
 
 static void write_all(const void *p, size_t n) {
     const unsigned char *c = p;
-    while (n) {
+    while (n && !io_failed) {
         ssize_t w = write(tty, c, n);
-        if (w < 0) { if (errno == EINTR) continue; die("write"); }
+        if (w < 0) { if (errno == EINTR) continue; if (soft_io) { io_failed = 1; return; } die("write"); }
         c += w; n -= w;
     }
 }
@@ -1559,23 +1572,30 @@ static void raw_tty(int fd) {
     if (tcsetattr(fd, TCSANOW, &t) < 0) die("tcsetattr");
 }
 
-/* Give a port back: drop exclusive mode first, or it outlives this close. */
+/* Give a port back: drop exclusive mode first, or it outlives this close.
+ * Closing the last descriptor also drops the flock. */
 static void close_tty(void) {
     ioctl(tty, TIOCNXCL);
     close(tty);
     tty = -1;
 }
 
-/* Open a port as the panel and ask for device info; tty stays open. */
-static struct panel_info query(const char *port) {
+/* Open a port and hold it: flock(2) LOCK_EX, the mark that a player drives it
+ * (root honours it too), then TIOCEXCL. -2 when another process holds it (a
+ * driven screen), -1 when it cannot be opened. */
+#define PORT_BUSY (-2)
+static int claim_port(const char *port) {
+    int fd = open(port, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) return errno == EBUSY ? PORT_BUSY : -1; /* EBUSY: TIOCEXCL held elsewhere */
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) { int busy = errno == EWOULDBLOCK; close(fd); return busy ? PORT_BUSY : -1; }
+    if (isatty(fd) && ioctl(fd, TIOCEXCL) < 0) { close(fd); return -1; }
+    if (isatty(fd)) raw_tty(fd);
+    return fd;
+}
+
+/* Ask the screen open on tty for device info (0x06) and read the reply. */
+static struct panel_info ask_info(void) {
     struct panel_info in = {0, -1, -1, 0};
-    tty = open(port, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (tty < 0) return in;
-    if (ioctl(tty, TIOCEXCL) < 0) { close(tty); tty = -1; return in; }
-    raw_tty(tty);
-    write_all(CLEAR, sizeof CLEAR);
-    usleep(300000);
-    drain_input(0);
     control(0x06, NULL, 0); /* device info, as the vendor app does before live mode */
     char rep[2048];
     size_t got = 0;
@@ -1597,6 +1617,17 @@ static struct panel_info query(const char *port) {
     in.h = json_int(rep, "\"height\":");
     in.on = !strstr(rep, "\"diplay_on\":false") && !strstr(rep, "\"display_on\":false");
     return in;
+}
+
+/* Open a port as the panel and ask for device info; tty stays open (and held). */
+static struct panel_info query(const char *port) {
+    struct panel_info in = {0, -1, -1, 0};
+    tty = claim_port(port);
+    if (tty < 0) { tty = -1; return in; }
+    write_all(CLEAR, sizeof CLEAR);
+    usleep(300000);
+    drain_input(0);
+    return ask_info();
 }
 
 /* A USB id as sysfs writes it: four lowercase hex digits. */
@@ -1628,8 +1659,9 @@ static void restart_open_screen(void) {
 }
 
 /* Find and open the screen the bundle names: its USB id and the size it
- * reports (device info), turning it on if it is off.
+ * reports (device info), turning it on if it is off. Sets driven to its port.
  * port: an explicit device or a regular file (tests); NULL to search. */
+static char driven[PATH_MAX];
 static void hongtai_open(const struct device *d, const char *port) {
     int w = d->rep_w, h = d->rep_h;
     struct stat st;
@@ -1637,6 +1669,7 @@ static void hongtai_open(const struct device *d, const char *port) {
         fake_port = 1;
         tty = open(port, O_WRONLY | O_TRUNC | O_CLOEXEC);
         if (tty < 0) die(port);
+        join(driven, sizeof driven, port, NULL);
         tf_say(2, "test port ", port, "\n", NULL);
         return;
     }
@@ -1649,7 +1682,11 @@ static void hongtai_open(const struct device *d, const char *port) {
             if (tty < 0) continue;
             if (in.answered && in.w == w && in.h == h) {
                 char a[24], c[24];
-                if (in.on) { tf_say(2, "panel ", ports[i], " (", tf_u64(a, w), "x", tf_u64(c, h), ")\n", NULL); return; }
+                if (in.on) {
+                    join(driven, sizeof driven, ports[i], NULL);
+                    tf_say(2, "panel ", ports[i], " (", tf_u64(a, w), "x", tf_u64(c, h), ")\n", NULL);
+                    return;
+                }
                 if (attempt == 0) { tf_say(2, "panel ", ports[i], " is off; restarting it\n", NULL); restart_open_screen(); restarted = 1; break; }
             }
             if (!in.answered && attempt == 0) { /* older firmware: a blanked screen answers nothing */
@@ -1700,6 +1737,35 @@ static void hongtai_off(int keep_image) {
     else screen_off();
 }
 
+/* Turn off the screen on port unless a player holds it. The screen may have
+ * just enumerated (udev starts this as soon as its port appears), so after the
+ * off sequence it is asked for device info, and the sequence is sent again (up
+ * to three times) while it still answers that its display is on; a screen that
+ * answers nothing is taken as off (older firmware, or fw 3.4 after 0x14).
+ * 0: off; 1: driven by another process, left alone; -1: cannot open, or still on.
+ * The descriptor of a driven screen, if any, is kept aside and restored. */
+static int hongtai_off_port(const char *port) {
+    int keep = tty, keep_fake = fake_port, fd = claim_port(port);
+    if (fd == PORT_BUSY) return 1;
+    if (fd < 0) return -1;
+    tty = fd; fake_port = !isatty(fd); soft_io = 1; io_failed = 0;
+    int off = 0;
+    for (int k = 0; k < 3 && !off && !io_failed && !stopping; k++) {
+        write_all(CLEAR, sizeof CLEAR);
+        usleep(300000);
+        drain_input(0);
+        screen_off();
+        usleep(300000);
+        drain_input(0);
+        struct panel_info in = ask_info();
+        off = !in.answered || !in.on;
+    }
+    off = off && !io_failed;
+    close_tty();
+    tty = keep; fake_port = keep_fake; soft_io = 0; io_failed = 0;
+    return off ? 0 : -1;
+}
+
 /* A display port drives one kind of screen; the bundle names the port and the
  * device (identity, framebuffer, rotation), so the player keeps no device
  * constants. Ports are compiled in: the player stays one static binary. */
@@ -1711,10 +1777,12 @@ struct display_port {
     void (*frame)(struct piece *pc, int cnt, size_t jlen, uint32_t sum); /* the JPEG is pc[1..cnt] (byte sum `sum`); pc[0] and pc[cnt+1] are the port's */
     void (*keepalive)(void); /* at least once a second */
     void (*off)(int keep_image);
+    int (*off_port)(const char *port); /* another screen off unless driven: 0 off, 1 driven, -1 failed */
+    int (*ports)(const struct device *d, char ports[][32], int max); /* its screens with d's USB id */
 };
 
 static const struct display_port display_ports[N_DISPLAY_PORTS] = {
-    {"hongtai-cdc", hongtai_open, hongtai_start, hongtai_brightness, hongtai_frame, hongtai_keepalive, hongtai_off},
+    {"hongtai-cdc", hongtai_open, hongtai_start, hongtai_brightness, hongtai_frame, hongtai_keepalive, hongtai_off, hongtai_off_port, usb_ports},
 };
 
 /* ----------------------------------- run ----------------------------------- */
@@ -1874,17 +1942,111 @@ static int check(const char *dir) {
     return worst <= MAX_FRAME ? 0 : 1;
 }
 
+/* ------------------------------- idle screens ------------------------------- */
+
+/* The lock that serialises finding and claiming screens (run's open and idle
+ * step, off). Waits up to 60 s, then goes on without it; -1 then. */
+static int screens_lock(const char *path) {
+    char def[PATH_MAX];
+    if (!path) {
+        const char *home = getenv("HOME");
+        if (!home) return -1;
+        path = join(def, sizeof def, home, "/.local/share/arc/screens.lock", NULL);
+    }
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) { tf_say(2, "screens lock ", path, ": ", strerror(errno), "; going on without it\n", NULL); return -1; }
+    for (int i = 0; i < 600 && !stopping; i++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        if (i == 0) tf_say(2, "waiting while another arc-panel finds its screen\n", NULL);
+        usleep(100000);
+    }
+    tf_say(2, "screens lock ", path, " not taken; going on without it\n", NULL);
+    close(fd);
+    return -1;
+}
+
+static void screens_unlock(int fd) { if (fd >= 0) close(fd); }
+
+#define MAX_SCREENS 16
+/* Each port off unless a player drives it, saying what happened; skip: the
+ * port this process drives. Returns how many failed. */
+static int screens_off(const struct display_port *dp, char ports[][32], int n, const char *skip) {
+    int failed = 0;
+    for (int i = 0; i < n && !stopping; i++) {
+        if (skip && !strcmp(ports[i], skip)) continue;
+        int r = dp->off_port(ports[i]);
+        tf_say(2, ports[i], r == 0 ? ": screen off\n" : r == 1 ? ": driven by a player; left alone\n" : ": not turned off (cannot open it, or it still answers display on)\n", NULL);
+        failed += r < 0;
+    }
+    return failed;
+}
+
+static int add_port(char ports[][32], int n, const char *p) {
+    if (n >= MAX_SCREENS) { tf_say(2, "too many screens; ignoring ", p, "\n", NULL); return n; }
+    if (strlen(p) >= 32) { tf_say(2, "port name too long: ", p, "\n", NULL); return n; }
+    join(ports[n], 32, p, NULL);
+    return n + 1;
+}
+
+/* "vvvv:pppp", four hex digits each. */
+static int parse_usb(const char *s, struct device *d) {
+    unsigned v[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 4; i++, s++) {
+            int c = *s | 32, x = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (x < 0) return -1;
+            v[k] = v[k] << 4 | (unsigned)x;
+        }
+        if (*s++ != (k ? 0 : ':')) return -1;
+    }
+    d->vid = (uint16_t)v[0]; d->pid = (uint16_t)v[1];
+    return 0;
+}
+
+/* arc-panel off: the system step at boot (per port, from udev) and at shutdown
+ * (every screen of a USB id). A screen a player drives is left to the player,
+ * which turns it off itself when it stops. */
+#define MAX_USB 4
+static int off_cmd(int argc, char **argv) {
+    struct device d[MAX_USB] = {{0}};
+    char ports[MAX_SCREENS][32];
+    int n = 0, usb = 0;
+    const char *lock = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--usb") && i + 1 < argc) {
+            if (usb == MAX_USB || parse_usb(argv[++i], &d[usb])) { tf_say(2, "--usb wants vvvv:pppp (hex), at most 4 times\n", NULL); return 2; }
+            usb++;
+        } else if (!strcmp(argv[i], "--screen") && i + 1 < argc) n = add_port(ports, n, argv[++i]);
+        else if (!strcmp(argv[i], "--lock") && i + 1 < argc) lock = argv[++i];
+        else { tf_say(2, "off: unknown argument ", argv[i], "\n", NULL); return 2; }
+    }
+    if (!usb && !n) { tf_say(2, "off: name screens with --usb VID:PID or --screen PORT\n", NULL); return 2; }
+    const struct display_port *dp = &display_ports[0];
+    int lk = screens_lock(lock);
+    for (int k = 0; k < usb; k++) n += dp->ports(&d[k], ports + n, MAX_SCREENS - n);
+    int failed = screens_off(dp, ports, n, NULL);
+    screens_unlock(lk);
+    if (!n) tf_say(2, "off: no screen found\n", NULL);
+    return failed ? 1 : 0;
+}
+
 static int keep_on_exit; /* default: screen off when the player stops (shutdown) */
 
 static int run(int argc, char **argv) {
     const char *dir = NULL, *port = NULL, *once = NULL, *fixed = NULL; /* --metrics v,v,...,epoch: fixed values for --once */
     long demo = -1; /* --graphs SEED: graphs start with a seeded history (previews, the pin) */
-    char def[PATH_MAX];
+    const char *lock = NULL;
+    char def[PATH_MAX], others[MAX_SCREENS][32];
+    int nothers = 0, keep_others = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--bundle") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = argv[++i];
         else if (!strcmp(argv[i], "--once") && i + 1 < argc) once = argv[++i];
         else if (!strcmp(argv[i], "--keep-on-exit")) keep_on_exit = 1;
+        else if (!strcmp(argv[i], "--keep-others")) keep_others = 1;
+        else if (!strcmp(argv[i], "--other") && i + 1 < argc) nothers = add_port(others, nothers, argv[++i]);
+        else if (!strcmp(argv[i], "--lock") && i + 1 < argc) lock = argv[++i];
         else if (!strcmp(argv[i], "--metrics") && i + 1 < argc) fixed = argv[++i];
         else if (!strcmp(argv[i], "--graphs") && i + 1 < argc) demo = parse_int(argv[++i], NULL);
     }
@@ -1893,17 +2055,13 @@ static int run(int argc, char **argv) {
         join(def, sizeof def, home ? home : ".", "/.local/share/arc/current/panel", NULL);
         dir = def;
     }
-    struct sigaction sa = {0};
-    sa.sa_handler = on_term;
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-    sa.sa_handler = on_hup;
-    sigaction(SIGHUP, &sa, NULL);
+    if (!once) sd_ready(); /* handlers are in place (main): from here a SIGHUP reloads */
 
     static struct bundle bundles[2];
     struct bundle *b = &bundles[0], *spare = &bundles[1];
     open_sources();
     struct metrics m = {0};
+    reload = 0; /* a profile switched before this load is read by it */
     if (load_bundle(dir, b)) return 1;
     if (fixed) { /* V,..(9),EPOCH[,S1,..]: a source without a value is unavailable */
         const char *e = fixed;
@@ -1919,7 +2077,15 @@ static int run(int argc, char **argv) {
     if (once) return write_once(b, once);
 
     const struct display_port *dp = &display_ports[b->dev.port];
+    int lk = screens_lock(lock);
     dp->open(&b->dev, port);
+    /* idle screens: every other screen of this USB id that no player drives (with
+     * --port: the --other ports) goes off, before live mode starts on this one */
+    if (!keep_others) {
+        if (!port) nothers = dp->ports(&b->dev, others, MAX_SCREENS);
+        screens_off(dp, others, nothers, driven);
+    }
+    screens_unlock(lk);
     dp->start(b->brightness);
 
     struct timespec next, last_ka, last_sample, now;
@@ -1970,14 +2136,26 @@ static int run(int argc, char **argv) {
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
     }
     dp->off(keep_on_exit);
+    close_tty(); /* give the port back (TIOCNXCL, flock), so the shutdown step can reach the screen */
     char d[24];
     tf_say(2, "stopping after ", tf_u64(d, frames), " frames", keep_on_exit ? "" : "; screen off", "\n", NULL);
     return 0;
 }
 
 int main(int argc, char **argv) {
+    /* first: SIGHUP's default action would end the player during start-up */
+    struct sigaction sa = {0};
+    sa.sa_handler = on_term;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_hup;
+    sigaction(SIGHUP, &sa, NULL);
     if (argc >= 3 && !strcmp(argv[1], "check")) return check(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
-    tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH] [--graphs SEED]] | check DIR\n", NULL);
+    if (argc >= 2 && !strcmp(argv[1], "off")) return off_cmd(argc, argv);
+    tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P] [--once OUT.jpg [--metrics V,..,EPOCH] [--graphs SEED]]\n"
+              "                     [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE]\n"
+              "       arc-panel check DIR\n"
+              "       arc-panel off [--usb VID:PID]... [--screen P]... [--lock FILE]\n", NULL);
     return 2;
 }

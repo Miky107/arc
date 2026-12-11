@@ -158,6 +158,20 @@ A theme may instead ship `effect.py`, which runs on the build machine only with
 `run_effect_py = true` in its own theme.toml. Schema and the trust boundary:
 `docs/lights.md`.
 
+## Screens off
+
+The players run as user services; a short system step keeps the HONGTAI
+screens from showing their factory animation (docs/screens-off.md). When
+`arc-panel` starts it turns off every other screen of its USB id that no player
+drives (`--keep-others` in the unit leaves them). A system unit turns every
+screen off at poweroff, reboot and halt, and a udev rule turns each screen off
+as soon as it appears (boot, hard reset), unless a player drives it. Both need
+root once: `make deploy` prints the command when they are missing or changed,
+
+```sh
+ssh -t arc 'sudo ~/.local/bin/arctl system install'
+```
+
 ## Checks
 
 - `tests/run.sh`: builds the players and the fixture themes in

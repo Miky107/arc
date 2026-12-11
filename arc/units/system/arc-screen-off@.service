@@ -1,0 +1,23 @@
+# arc system unit (rendered and installed by `sudo arctl system install`): turn a
+# HONGTAI screen off as soon as its port appears (boot, a hard reset, any USB
+# re-enumeration), unless a player drives it. Started by 71-arc-screens.rules
+# with the tty as instance (arc-screen-off@ttyACM0.service).
+#
+# No default dependencies: it starts as soon as the port and the owner's home are
+# there, early in boot, not after basic.target. A player restarting its own screen
+# (0x01, it re-enumerates) holds ~/.local/share/arc/screens.lock until it has the
+# new port, so this waits and then leaves that screen alone.
+[Unit]
+Description=arc: HONGTAI screen %I off unless a player drives it
+DefaultDependencies=no
+BindsTo=dev-%i.device
+After=dev-%i.device local-fs.target
+RequiresMountsFor=@HOME@
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+User=@USER@
+ExecStart=@HOME@/.local/bin/arc-panel off --screen /dev/%I
+TimeoutStartSec=90

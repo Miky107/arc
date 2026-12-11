@@ -1,0 +1,25 @@
+# arc system unit (rendered and installed by `sudo arctl system install`; @USER@,
+# @UID@ and @HOME@ are the owner's): every HONGTAI screen off at poweroff, reboot
+# and halt, whether or not the owner's user manager runs.
+#
+# It does its work when stopped. Ordered before the owner's user manager, so at
+# shutdown it stops after it: the panel player has already turned its own screen
+# off; this then turns off every screen of the USB id (the player's again,
+# harmlessly, any screen nothing drove, and one a killed player left on). A screen
+# a player still holds is left to that player. USB stays powered until the
+# kernel powers off, after every unit has stopped.
+[Unit]
+Description=arc: HONGTAI screens off at shutdown
+Before=user@@UID@.service
+RequiresMountsFor=@HOME@
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=@USER@
+ExecStart=/bin/true
+ExecStop=@HOME@/.local/bin/arc-panel off --usb 33c3:7792
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

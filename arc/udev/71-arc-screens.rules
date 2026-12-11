@@ -1,0 +1,4 @@
+# arc: when a HONGTAI screen's port appears (USB 33c3:7792; add a line per other
+# id), start arc-screen-off@<tty>.service, which turns the screen off unless a
+# player drives it. Installed with the system units by `sudo arctl system install`.
+SUBSYSTEM=="tty", KERNEL=="ttyACM[0-9]*", ATTRS{idVendor}=="33c3", ATTRS{idProduct}=="7792", TAG+="systemd", ENV{SYSTEMD_WANTS}+="arc-screen-off@%k.service"

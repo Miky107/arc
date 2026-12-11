@@ -3,7 +3,9 @@ Description=arc display: Aura ARGB player (profile in ~/.local/share/arc/current
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# notify: active once the signal handlers are in place, as arc-panel.service
+Type=notify
+NotifyAccess=main
 ExecStart=%h/.local/bin/arc-lights
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always

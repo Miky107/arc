@@ -315,4 +315,31 @@ rc = proc.wait(5)
 setup = b"\xec\x52\x53" in got
 prop("lights-hup-during-start", alive and setup, f"SIGHUP before the config reply: kept running {alive}, set up the controller {setup}, exit {rc}")
 
+# ---------------------------------------------------------------- SIGHUP at READY (Type=notify: arctl signals an active unit only)
+# the notify queue is full, so the player blocks inside its READY send; a SIGHUP there must find the
+# handler, not end the player, and not lose READY
+from notify_hold import HeldNotify, caught
+
+held = HeldNotify(os.path.join(work, "notify"))
+os.unlink(cur); os.symlink(on, cur)
+out = os.path.join(work, "ready.pkts"); open(out, "wb").close()
+proc = subprocess.Popen([BIN, "--bundle", cur, "--hidraw", out], stderr=subprocess.PIPE, text=True,
+                        env=dict(os.environ, NOTIFY_SOCKET=held.path))
+time.sleep(1)
+waiting = proc.poll() is None and os.path.getsize(out) == 0
+hup, term = caught(proc.pid) if proc.poll() is None else (False, False)
+proc.send_signal(signal.SIGHUP)
+time.sleep(0.3)
+survived = proc.poll() is None
+msgs = held.release()
+time.sleep(1)
+alive = proc.poll() is None
+sent = os.path.getsize(out)  # a constant bundle: its first frame, then nothing until the 5 s refresh
+if alive:
+    proc.send_signal(signal.SIGTERM)
+rc = proc.wait(5)
+prop("lights-hup-at-ready", held.full and waiting and hup and term and survived and msgs == [b"READY=1"] and alive and sent > 0 and rc == 0,
+     f"notify queue full {held.full}; blocked in its READY send, nothing sent yet {waiting}, SIGHUP/SIGTERM handled {hup}/{term}; "
+     f"SIGHUP there: survived {survived}, sent {msgs} (want READY=1 once), running {alive}, then sent {sent} B, exit {rc}")
+
 sys.exit(1 if failures else 0)

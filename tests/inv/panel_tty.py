@@ -7,7 +7,7 @@ differ in brightness) and a `current` link. Prints one PASS/FAIL line per proper
 With PP set (tests/inv/panel_props.c built) and profiles/strip90 and strip270 present, the
 428x142 strip fixtures also run against a fake 428x142 screen, their frames decoded by libjpeg.
 """
-import os, pty, signal, struct, subprocess, sys, termios, threading, time, tty
+import fcntl, os, pty, signal, struct, subprocess, sys, termios, threading, time, tty
 
 BIN, SHARE = sys.argv[1], sys.argv[2]
 A, B = sys.argv[4:6] if len(sys.argv) > 5 else ("full", "dim")
@@ -69,6 +69,8 @@ class Panel:
                 self.events.append((now, "ctl", (key, bytes(payload), ok)))
                 if key == 0x01:  # restart: fw 3.4 comes back answering, display on
                     self.on, self.answer = True, self.answer_after_restart
+                if key == 0x14:  # screen off: fw 3.4 then answers device info with the display off
+                    self.on = False
                 if key == 0x06:
                     if self.on_info:
                         self.on_info()
@@ -344,5 +346,166 @@ if PP and all(os.path.isdir(f"{SHARE}/profiles/{n}") for n in ("strip90", "strip
          f"SIGHUP onto {A} while playing strip90: refused {'reload refused: the bundle is for another device' in err}, "
          f"frames kept flowing {images(p) > n_before}, the last decoded {sizes}, exit {rc}")
     use(A)
+
+# ---------------------------------------------------------------- idle screens, the off step, shutdown order
+LOCK = f"{SHARE}/.screens.lock"
+
+
+def ctl(p, key):
+    return [t for t, k, d in p.events if k == "ctl" and d[0] == key]
+
+
+def first(p, kind):
+    return next((t for t, k, _ in p.events if k == kind), None)
+
+
+def run_on(port, *extra):
+    return subprocess.Popen([BIN, "run", "--bundle", f"{SHARE}/current/panel", "--port", port, "--lock", LOCK, *extra],
+                            stderr=subprocess.PIPE, text=True)
+
+
+def off(*args):
+    r = subprocess.run([BIN, "off", "--lock", LOCK, *args], capture_output=True, text=True, timeout=120)
+    return r.returncode, r.stderr
+
+
+def tail_kinds(p, n):
+    return [(k, d[0]) if k == "ctl" else (k, None) for _, k, d in p.events[-n:]]
+
+
+use(A)
+a, b = Panel(), Panel(size=(428, 142))  # the screen the bundle names, and another HONGTAI screen nothing drives
+proc = run_on(a.path, "--other", b.path)
+came = a.wait_for(lambda p: images(p) >= 3, 20)
+rc = stop(proc)
+a.finish(); b.finish()
+live = ctl(a, 0x11)
+ok = (came and rc == 0 and len(ctl(b, 0x14)) == 1 and images(b) == 0 and not ctl(b, 0x11) and not ctl(b, 0x01)
+      and ("abort", None) in tail_kinds(b, 6) and live and ctl(b, 0x14)[0] < live[0]
+      and len(ctl(a, 0x14)) == 1 and ctl(a, 0x14)[0] > first(a, "img"))
+prop("idle-screen-off-at-start", ok,
+     f"other screen: 0x14 sent {len(ctl(b, 0x14))} time(s) (want 1, before live mode on the driven one: "
+     f"{bool(live and ctl(b, 0x14) and ctl(b, 0x14)[0] < live[0])}), frames {images(b)}, 0x11 {len(ctl(b, 0x11))}, 0x01 {len(ctl(b, 0x01))}; "
+     f"driven screen: frames {images(a)}, 0x14 only at stop {len(ctl(a, 0x14)) == 1}, exit {rc}")
+
+a, b = Panel(), Panel(size=(428, 142))
+proc = run_on(a.path, "--other", b.path, "--keep-others")
+came = a.wait_for(lambda p: images(p) >= 3, 20)
+rc = stop(proc)
+a.finish(); b.finish()
+prop("keep-others-leaves-them", came and rc == 0 and not b.events,
+     f"--keep-others: the other screen got {len(b.events)} writes (want 0); driven frames {images(a)}, exit {rc}")
+
+a, b = Panel(), Panel()  # b is driven by a second player
+pb = run_on(b.path, "--keep-others")
+b.wait_for(lambda p: images(p) >= 3, 20)
+pa = run_on(a.path, "--other", b.path)
+came = a.wait_for(lambda p: images(p) >= 3, 20)
+n_b = images(b)
+time.sleep(1)
+flowing = images(b) > n_b
+rc_a, rc_b = stop(pa), stop(pb)
+a.finish(); b.finish()
+err = pa.stderr.read()
+b_off = ctl(b, 0x14)
+last_b_img = max((t for t, k, _ in b.events if k == "img"), default=0)
+stray = sum(1 for t, k, _ in b.events if k == "clear" and first(b, "img") and t > first(b, "img"))
+prop("idle-skips-driven-screen", came and flowing and len(b_off) == 1 and b_off[0] > last_b_img and stray == 0 and "driven by a player" in err,
+     f"another player's screen: 0x14 {len(b_off)} (only its own player's at stop), its frames kept flowing {flowing}, "
+     f"clear sequences from the other player {stray}, said 'driven by a player' {'driven by a player' in err}; exits {rc_a}, {rc_b}")
+
+# shutdown: the system step (arc-panel off --usb ..., or --screen here) runs while the player may still
+# run (it must leave the driven screen alone) and again after the player stopped (it turns everything off);
+# in either order every screen ends dark and nothing is drawn after a screen's 0x14
+a, b = Panel(), Panel(size=(428, 142))
+proc = run_on(a.path, "--keep-others")
+a.wait_for(lambda p: images(p) >= 3, 20)
+rc1, err1 = off("--screen", a.path, "--screen", b.path)
+n = images(a)
+time.sleep(0.6)
+flowing = images(a) > n
+a_off_during = len(ctl(a, 0x14))
+rc = stop(proc)
+rc2, err2 = off("--screen", a.path, "--screen", b.path)
+a.finish(); b.finish()
+last_ctl = lambda p: next((d[0] for _, k, d in reversed(p.events) if k == "ctl" and d[0] != 0x06), None)
+a14 = ctl(a, 0x14)
+drawn_after = sum(1 for t, k, _ in a.events if k == "img" and a14 and t > a14[0])
+prop("shutdown-off-order", rc1 == 0 and rc2 == 0 and rc == 0 and a_off_during == 0 and flowing and len(a14) == 2
+     and len(ctl(b, 0x14)) == 2 and last_ctl(a) == 0x14 and last_ctl(b) == 0x14 and drawn_after == 0 and images(b) == 0,
+     f"off while the player runs: driven screen 0x14 {a_off_during} (want 0), frames kept flowing {flowing}, idle screen off; "
+     f"player stopped (exit {rc}), off again: driven screen 0x14 total {len(a14)} (player's + the step's), idle {len(ctl(b, 0x14))}; "
+     f"last control on each {last_ctl(a)}, {last_ctl(b)} (want 0x14 = 20), frames after the first 0x14 {drawn_after}; off exits {rc1}, {rc2}")
+
+# flock alone marks a driven screen (root ignores TIOCEXCL, not flock): a holder with only the flock is left alone
+b = Panel(size=(428, 142))
+holder = os.open(b.path, os.O_RDWR | os.O_NOCTTY)
+fcntl.flock(holder, fcntl.LOCK_EX)
+rc1, err1 = off("--screen", b.path)
+held = len(b.events)
+os.close(holder)
+rc2, err2 = off("--screen", b.path)
+b.finish()
+prop("off-honours-flock", rc1 == 0 and held == 0 and "driven by a player" in err1 and rc2 == 0 and len(ctl(b, 0x14)) == 1,
+     f"port flocked by another process: {held} writes (want 0), said driven {'driven by a player' in err1}; "
+     f"after it let go: 0x14 {len(ctl(b, 0x14))} (want 1); exits {rc1}, {rc2}")
+
+
+def restart_race(lock):
+    """The player restarts its screen (0x01, display off); an off step starts while it waits for the re-enumeration."""
+    a = Panel(on=False)
+    proc = run_on(a.path, "--keep-others")
+    a.wait_for(lambda p: ctl(p, 0x01), 10)
+    o = subprocess.Popen([BIN, "off", "--lock", lock, "--screen", a.path], stderr=subprocess.PIPE, text=True)
+    came = a.wait_for(lambda p: images(p) >= 3, 30)
+    o_rc = o.wait(60)
+    alive = proc.poll() is None
+    rc = stop(proc)
+    a.finish()
+    return a, came, alive, o_rc, o.stderr.read(), rc
+
+
+a, came, alive, o_rc, o_err, rc = restart_race(LOCK)
+early = [t for t in ctl(a, 0x14) if t < (first(a, "img") or 1e18)]
+a2, came2, alive2, _, _, rc2 = restart_race(f"{SHARE}/.another.lock")  # control: the step does not share the lock
+early2 = [t for t in ctl(a2, 0x14) if t < (first(a2, "img") or 1e18)]
+prop("off-waits-for-restart", came and alive and not early and "driven by a player" in o_err and o_rc == 0
+     and early2 and not came2,
+     f"off started after the player's 0x01: 0x14 before the first frame {len(early)} (want 0), frames {images(a)}, "
+     f"off said 'driven' {'driven by a player' in o_err} (exit {o_rc}); control without the shared lock: 0x14 early {len(early2)}, "
+     f"player found its screen {came2} (exit {rc2}: the race the lock closes)")
+
+# ---------------------------------------------------------------- SIGHUP at READY (Type=notify)
+# arctl signals only an active unit, and the unit is active from READY=1 on. The notify queue is
+# full, so the player blocks inside its READY send: the handlers must already be there, a SIGHUP
+# then must not end it nor lose READY, and the profile switched with it is the one it loads.
+from notify_hold import HeldNotify, caught
+
+use(A)
+p = Panel()
+held = HeldNotify(f"{SHARE}/.notify")
+proc = subprocess.Popen([BIN, "run", "--bundle", f"{SHARE}/current/panel", "--port", p.path, "--lock", LOCK],
+                        stderr=subprocess.PIPE, text=True, env=dict(os.environ, NOTIFY_SOCKET=held.path))
+time.sleep(1)
+waiting = proc.poll() is None and not p.events
+hup, term = caught(proc.pid) if proc.poll() is None else (False, False)
+use(B)
+proc.send_signal(signal.SIGHUP)
+time.sleep(0.3)
+survived = proc.poll() is None
+msgs = held.release()
+came = p.wait_for(lambda p: images(p) >= 3, 20)
+time.sleep(0.5)
+alive = proc.poll() is None
+rc = stop(proc)
+p.finish()
+use(A)
+level = open(f"{SHARE}/profiles/{B}/panel/panel.bin", "rb").read()[8]
+bright = [d[1][0] for _, k, d in p.events if k == "ctl" and d[0] == 0x03]
+prop("hup-at-ready", held.full and waiting and hup and term and survived and msgs == [b"READY=1"] and came and alive
+     and rc == 0 and bright and bright[-1] == level,
+     f"notify queue full {held.full}; blocked in its READY send, port untouched {waiting}, SIGHUP/SIGTERM handled {hup}/{term}; "
+     f"switched to {B} and SIGHUP there: survived {survived}, sent {msgs} (want READY=1 once), frames {images(p)}, "
+     f"brightness {bright} ends at {B}'s {level}, exit {rc}")
 
 sys.exit(1 if failures else 0)
