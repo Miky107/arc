@@ -24,7 +24,8 @@ Needs Docker (linux/amd64), `uv` and `ffmpeg`.
 make                        # static players, then one profile per theme folder in ../arc-themes
 make THEMES=~/my-themes     # or any folder of theme folders
 make test                   # invariants and the byte-for-byte pin (on test fixtures)
-make deploy HOST=arc        # players, units and profiles (only changed files travel)
+make deploy HOST=arc        # players, units and profiles (only changed files travel);
+                            # a running player whose binary changed is restarted
 ssh arc 'arctl list'        # the deployed profiles; then: arctl use PROFILE
 ```
 

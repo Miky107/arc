@@ -3,8 +3,9 @@
 #   ./arctl bin                      compile arc-panel / arc-lights (and the build tool arc-bake) for linux/amd64
 #   ./arctl build DIR [--out OUT]    build the theme folder DIR (anywhere) into OUT/<folder name>
 #   ./arctl deploy [HOST] [OUT]      copy players, arctl, units and the profiles in OUT
-#                                    (default build/profiles) to HOST (default arc); prints the
-#                                    one sudo command when the system units need installing
+#                                    (default build/profiles) to HOST (default arc); restarts the
+#                                    players whose binary changed; prints the one sudo command
+#                                    when the system units need installing
 # On arc, `arctl use|list|status|schedule` (arc/arctl) switches profiles; `arctl system` installs the system units.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -81,11 +82,12 @@ case $cmd in
       # swap in place so a running player never sees a half-copied profile
       ssh "$host" "cd ~/.local/share/arc/profiles && { [ -e $n ] && mv $n .$n.old || true; } && mv .$n.new $n && rm -rf .$n.old"
     done
-    ssh "$host" 'systemctl --user daemon-reload'
+    # players whose binary changed restart now (a reload would keep the old binary); the others keep running
+    ssh "$host" 'systemctl --user daemon-reload && ~/.local/bin/arctl restart-changed'
     # the system part needs root: never asked for here, only printed when missing or changed
     if ! ssh "$host" '~/.local/bin/arctl system check' >&2; then
       echo "deploy: the system units (screens off at boot and shutdown) need root; run once:" >&2
       echo "  ssh -t $host 'sudo ~/.local/bin/arctl system install'" >&2
     fi ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
 esac

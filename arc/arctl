@@ -8,12 +8,14 @@
 #   arctl schedule remove HH:MM        drop that rule
 #   arctl system check                 are the deployed system units and udev rules installed?
 #   sudo arctl system install          install them for the sudo user (screens off at boot and shutdown)
+#   arctl restart-changed              restart each running player whose binary changed since the last deploy (deploy runs it)
 # Profiles live in ~/.local/share/arc/profiles/<name>/{panel,lights}; built on the Mac.
 set -eu
 TZ_RULES=${ARC_TZ:-America/Bogota}   # arc's clock is UTC; rules are in the owner's time
 ARC=${ARC_HOME:-$HOME/.local/share/arc}
 UNITS=$HOME/.config/systemd/user
 PLAYERS="arc-panel arc-lights"
+BIN=${ARC_BIN:-$HOME/.local/bin}    # the players; a unit is named after its binary
 
 die() { echo "arctl: $*" >&2; exit 1; }
 current() { [ -L "$ARC/current" ] && basename "$(readlink "$ARC/current")" || echo "-"; }
@@ -111,6 +113,24 @@ case $cmd in
         echo "schedule: removed $1" ;;
       *) die "usage: arctl schedule list|add HH:MM PROFILE|remove HH:MM" ;;
     esac ;;
+  restart-changed)
+    # A player keeps running the binary it started from; after deploy replaced it,
+    # a reload alone would hand a profile to the old binary, which may refuse it.
+    # Restart a running player whose binary differs from the one recorded at the
+    # last deploy ($ARC/.players.cksum; none recorded counts as changed).
+    rec=$ARC/.players.cksum; mkdir -p "$ARC"; : > "$rec.new.$$"
+    for u in $PLAYERS; do
+      [ -f "$BIN/$u" ] || die "no $BIN/$u"
+      new=$(cksum < "$BIN/$u")
+      old=$(sed -n "s/^$u //p" "$rec" 2>/dev/null || true)
+      pid=$(systemctl --user show -p MainPID --value "$u" 2>/dev/null || echo 0)
+      if [ "$new" = "$old" ]; then echo "$u: binary unchanged"
+      elif [ "${pid:-0}" = 0 ]; then echo "$u: binary changed; not running, starts with it"
+      else systemctl --user restart "$u" || { rm -f "$rec.new.$$"; die "restart $u failed"; }; echo "$u: binary changed; restarted"
+      fi
+      echo "$u $new" >> "$rec.new.$$"
+    done
+    mv -f "$rec.new.$$" "$rec" ;;
   system)
     sub=${1:-check}; [ $# -gt 0 ] && shift
     case $sub in
@@ -153,5 +173,5 @@ case $cmd in
         echo "system: installed for $user; screens off at shutdown, and as each screen appears unless a player drives it" ;;
       *) die "usage: arctl system check|install" ;;
     esac ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
 esac

@@ -108,5 +108,30 @@ prop system-install $? "refused:${refused:- none} (want none accepted); check be
 placeholders left in $left files; ExecStop '$stop_cmd'; Before=$order (stops after the owner's user manager, uid $ouid); $users; \
 udev rule wants arc-screen-off@%k: $([ $rule = 0 ] && echo yes || echo no); systemd-analyze verify exit $vrc $(tr '\n' ' ' < "$T/verify.out"); systemctl: $calls"
 
+# ------------------------------------------------ restart-changed: deploy restarts a player only when its binary changed
+# The stub's MainPID comes from $HOME/pid.<unit> (0: not running). A deploy replaces a binary as
+# rsync does: a new file renamed over the old one.
+cat > "$T/bin/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$HOME/systemctl.log"
+case "$*" in *"show -p MainPID --value "*) cat "$HOME/pid.${*##* }" 2>/dev/null || echo 0 ;; esac
+exit 0
+EOF
+export ARC_BIN=$T/players; mkdir -p "$ARC_BIN"
+for u in arc-panel arc-lights; do cp "$(command -v sleep)" "$ARC_BIN/$u"; echo 4242 > "$HOME/pid.$u"; done
+replace() { printf '%s\n' "$1" > "$ARC_BIN/.$2.tmp" && mv -f "$ARC_BIN/.$2.tmp" "$ARC_BIN/$2"; }  # new content, renamed over
+restarts() { grep -o 'restart arc-[a-z]*' "$HOME/systemctl.log" | tr '\n' ' '; }
+rc_run() { : > "$HOME/systemctl.log"; "$ARCTL" restart-changed > "$T/rc$1.out" 2>&1; echo "$? $(restarts)"; }
+r0=$(rc_run 0)                                   # nothing recorded yet: both running, both restarted
+r1=$(rc_run 1)                                   # same binaries
+replace "panel v2" arc-panel; r2=$(rc_run 2)
+echo 0 > "$HOME/pid.arc-lights"; replace "lights v2" arc-lights; r3=$(rc_run 3)
+echo 4242 > "$HOME/pid.arc-lights"; r4=$(rc_run 4)  # started since with the new binary: nothing to do
+[ "$r0" = "0 restart arc-panel restart arc-lights " ] && [ "$r1" = "0 " ] && [ "$r2" = "0 restart arc-panel " ] && [ "$r3" = "0 " ] && [ "$r4" = "0 " ] \
+  && grep -q 'arc-lights: binary unchanged' "$T/rc2.out" && grep -q 'arc-lights: binary changed; not running' "$T/rc3.out"
+prop deploy-restarts-changed $? "exit and restarts: first run (nothing recorded) '$r0' (want both); same binaries '$r1' (want none); \
+arc-panel replaced '$r2' (want arc-panel only: $(tr '\n' ' ' < "$T/rc2.out")); arc-lights replaced while stopped '$r3' (want none), then running '$r4' (want none)"
+unset ARC_BIN
+
 rm -rf "$T"
 exit $fails

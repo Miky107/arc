@@ -74,6 +74,10 @@ bundle; the units are `Type=notify`. `arctl use` signals only active units
 before READY is read by the first load, which comes after it. A SIGHUP that
 interrupts the READY send itself makes the player send it again.
 
+Deploy restarts a running player whose binary changed (`arctl restart-changed`,
+from the `cksum` recorded at the last deploy); a reload alone kept the old
+binary, which refused a profile in a newer bundle version.
+
 ## The boot window: the trade-off chosen
 
 The animation shows from power-on until something turns the screen off or
@@ -132,6 +136,8 @@ everything):
   already in place, a SIGHUP sent there does not end it, READY then arrives,
   and the panel loads the profile switched with the signal. Seeded faults
   (READY before the handlers; no retry after EINTR) fail both.
+- `deploy-restarts-changed` (`tests/inv/arctl_props.sh`): only a running
+  player whose binary changed is restarted.
 - `system-install` (`tests/inv/arctl_props.sh`): `sudo arctl system install`
   renders the units for the sudo user (`User=`, `Before=user@UID.service`, the
   `ExecStop` path), installs the udev rule, `systemd-analyze verify` passes,
