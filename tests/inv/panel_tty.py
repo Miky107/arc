@@ -543,7 +543,10 @@ if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
         return subprocess.Popen(args + list(extra), stderr=subprocess.PIPE, text=True)
 
     def held(path):
-        fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        except OSError:  # EBUSY: another process holds it with TIOCEXCL
+            return True
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return False
