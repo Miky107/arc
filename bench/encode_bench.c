@@ -11,6 +11,7 @@
  * Built against whichever arc-panel.c is on the include path (bench/local.sh
  * compiles it once per side).
  */
+#include <stdio.h> /* the player links no stdio; the bench prints */
 #define main arc_panel_main
 #include "arc-panel.c"
 #undef main
