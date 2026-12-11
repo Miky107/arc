@@ -1,0 +1,75 @@
+# Test fixture: full's panel and lights, plus a design for a second screen, the
+# 428x142 strip ([strip]: the shape of [panel], built by the same builder into
+# <profile>/strip). Its panel/ and lights/ must be byte-identical to full's; the
+# strip is a clock at a low frame rate with a short video beside it.
+extends = "../full/theme.toml"
+
+[strip]
+fps = 4
+brightness = 60
+quality = 85
+size = [428, 142]
+font_dir = "../../fonts"
+
+[strip.device]
+port = "hongtai-cdc"
+usb = "33c3:7792"
+reports = [428, 142]
+framebuffer = [142, 428]
+rotation = 90
+
+[strip.fonts]
+clock = { file = "Fredoka.ttf", size = 72, weight = 500, tabular = true }
+small = { file = "DejaVuSans.ttf", size = 16 }
+
+[[strip.regions]]
+kind = "video"
+x = 0
+width = 112
+source = "clip.mkv"
+start = 0
+duration = 1
+filter = "scale=112:142:flags=lanczos,format=rgb24"
+intermediate_q = 4
+
+[[strip.regions]]
+kind = "stats"
+x = 112
+width = 316
+gradient = ["#0a1020", "#1a0c18"]
+
+[[strip.static]]
+region = 1
+kind = "line"
+from = [16, 104]
+to = [300, 104]
+color = "#2a3550"
+
+[[strip.widgets]]
+region = 1
+kind = "text"
+metric = "clock"
+format = "%H:%M"
+font = "clock"
+at = [158, 58]
+anchor = "mm"
+color = "#d6e4f8"
+
+[[strip.widgets]]
+region = 1
+kind = "text"
+metric = "date"
+format = "%a %-d %b"
+font = "small"
+at = [16, 128]
+anchor = "ls"
+color = "#80b0e8"
+
+[[strip.widgets]]
+region = 1
+kind = "bar"
+metric = "cpu"
+at = [200, 116]
+size = [100, 12]
+colors = ["#80b0e8", "#ff5a78"]
+track = "#1a243c"

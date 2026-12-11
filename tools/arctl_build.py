@@ -4,8 +4,9 @@
 
 A theme is a folder holding theme.toml and the assets it names (paths relative
 to the file that names them); it can live anywhere. The profile takes the
-folder's name. Writes <out>/<name>/{panel/,lights/,manifest.json}, the preview
-<out>/.previews/<name>.jpg and <out>/.<name>.d, a make rule listing every input
+folder's name. Writes <out>/<name>/{panel/,lights/,manifest.json} (and strip/,
+a second panel bundle, when the theme has a [strip]), the preview
+<out>/.previews/<name>.jpg (and <name>.strip.jpg) and <out>/.<name>.d, a make rule listing every input
 file the build read (theme files, fonts, images, video), so make rebuilds a
 profile exactly when one of them changes.
 Everything costly is decided here (fonts, backgrounds, video, effects), so the
@@ -750,6 +751,35 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             "device": {k: dev[k] for k in DEVICE_DEFAULTS}}
 
 
+def strip_spec(theme: dict) -> dict | None:
+    """The theme's second screen: [strip], the same shape as [panel], built by build_panel
+    unchanged into <profile>/strip. None when the theme has none (or, after extends,
+    `strip = false` drops an inherited one). Its [strip.device] is required (the default
+    device is the 6.67" panel) and must not report the panel's size on the panel's USB id:
+    each player finds its screen by that size, so the two would claim the same screen."""
+    s = theme.get("strip", False)
+    if s is False:
+        return None
+    if not isinstance(s, dict) or not s:
+        raise ThemeError("[strip]: a table with the shape of [panel], or false")
+    if not isinstance(s.get("device"), dict):
+        raise ThemeError("[strip.device]: a strip names its screen (port, usb, reports, framebuffer, rotation)")
+    strip, panel = panel_device(s), panel_device(theme["panel"])
+    if strip["usb"] == panel["usb"] and list(strip["reports"]) == list(panel["reports"]):
+        raise ThemeError(f"[strip.device] reports {strip['reports']} on {strip['usb']}: the panel's screen; "
+                         f"each player finds its screen by the size it reports")
+    return s
+
+
+def build_strip(theme: dict, base: Path, dest: Path, cache: Path, preview: Path) -> dict | None:
+    """[strip] into dest, checked against the frame budget like the panel (preview: its --once frame)."""
+    try:
+        s = strip_spec(theme)
+        return None if s is None else {**build_panel({"panel": s}, base, dest, cache), **check_panel(dest, preview)}
+    except ThemeError as e:
+        raise ThemeError(f"[strip]: {e}") from None
+
+
 def check_panel(dest: Path, preview: Path) -> dict:
     files = {f"b/{p.name}": p for p in dest.iterdir()}
     files["arc-panel"] = BIN / "arc-panel"
@@ -1147,9 +1177,10 @@ def main(argv: list[str]) -> int:
     stage.mkdir(parents=True)
     panel = build_panel(theme, base, stage / "panel", cache)
     check = check_panel(stage / "panel", a.out / ".previews" / f"{name}.jpg")
+    strip = build_strip(theme, base, stage / "strip", cache, a.out / ".previews" / f"{name}.strip.jpg")
     lights = build_lights(theme, stage / "lights", tfile.parent)
     manifest = {"name": name, "theme": str(tfile), "built": dt.datetime.now().isoformat(timespec="seconds"),
-                "panel": {**panel, **check}, "lights": lights,
+                "panel": {**panel, **check}, **({"strip": strip} if strip is not None else {}), "lights": lights,
                 "players": {b: hashlib.sha256((BIN / b).read_bytes()).hexdigest()[:16] for b in ("arc-panel", "arc-lights")}}
     (stage / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     final = a.out / name

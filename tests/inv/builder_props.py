@@ -4,6 +4,7 @@
 """
 import datetime as dt
 import random
+import struct
 import sys
 from pathlib import Path
 
@@ -154,5 +155,48 @@ for what, t in refusals.items():
     except ab.ThemeError:
         pass
 prop("builder-vars", not bad, f"[vars] and ${{...}} resolve after extends (a child changing split moves the regions, the widget and the ffmpeg filter; whole-string expressions give numbers, integral ones ints), {len(refusals) + 1} malformed uses refused; {'; '.join(bad[:3]) or 'all as expected'}")
+
+# a second screen: [strip] has the shape of [panel] and is built by build_panel unchanged; a theme without one has none
+bad = []
+dev = {"port": "hongtai-cdc", "usb": "33c3:7792", "reports": [428, 142], "framebuffer": [142, 428], "rotation": 90}
+stats = {"font_dir": str(fonts), "fonts": {"t": {"file": "DejaVuSans.ttf", "size": 20}},
+         "regions": [{"kind": "stats", "x": 0, "width": 428, "gradient": ["#000000", "#102030"]}],
+         "widgets": [{"region": 0, "kind": "text", "metric": "clock", "format": "%H:%M", "font": "t", "at": [10, 10], "color": "#ffffff"}]}
+panel = {"regions": []}
+if ab.strip_spec({"panel": panel}) is not None or ab.strip_spec({"panel": panel, "strip": False}) is not None:
+    bad.append("a theme without [strip] (or with strip = false) has a strip")
+refused = {"no [strip.device]": {**stats}, "the panel's size on the panel's id": {**stats, "device": {**dev, "reports": [2400, 1080]}},
+           "an unknown device key": {**stats, "device": {**dev, "colour": 1}}, "a strip that is not a table": "yes", "an empty table": {}}
+for what, st in refused.items():
+    try:
+        ab.strip_spec({"panel": panel, "strip": st})
+        bad.append(f"{what}: accepted")
+    except ab.ThemeError:
+        pass
+try:
+    ab.strip_spec({"panel": panel, "strip": {**stats, "device": {**dev, "reports": [2400, 1080], "usb": "33c3:7793"}}})
+except ab.ThemeError as e:
+    bad.append(f"the panel's size on another USB id refused: {e}")
+try:  # the strip's own error names [strip]
+    ab.build_strip({"panel": panel, "strip": {**stats, "device": dev, "regions": [{"kind": "stats", "x": 0, "width": 400, "gradient": ["#000000", "#000000"]}]}},
+                   work, work / "s0", work, work / "s0.jpg")
+    bad.append("a strip whose regions cover 400 of 428 px: accepted")
+except ab.ThemeError as e:
+    if not str(e).startswith("[strip]: "):
+        bad.append(f"strip error not named: {e}")
+try:  # the same table under [panel] and under [strip] bakes the same files
+    ab.build_panel({"panel": {**stats, "device": dev}}, work, work / "as-panel", work)
+    st = ab.strip_spec({"panel": panel, "strip": {**stats, "device": dev}})
+    ab.build_panel({"panel": st}, work, work / "as-strip", work)
+    a_, b_ = ({p.name: p.read_bytes() for p in (work / d).iterdir()} for d in ("as-panel", "as-strip"))
+    if a_ != b_ or "panel.bin" not in a_:
+        bad.append(f"[strip] bakes other files than the same table as [panel]: {sorted(a_)} vs {sorted(b_)}")
+    elif struct.unpack_from("<HH", a_["panel.bin"], 12) != (428, 142):
+        bad.append(f"strip landscape {struct.unpack_from('<HH', a_['panel.bin'], 12)}")
+except ab.ThemeError as e:
+    bad.append(f"stats-only strip refused: {e}")
+prop("builder-strip-schema", not bad, f"no [strip] (or strip = false): none; {len(refused)} malformed strips refused (no device, the panel's screen, ...), "
+     f"the panel's size on another USB id accepted, a strip's error starts with [strip], the same table baked as [panel] and as [strip] gives the same bundle; "
+     f"{'; '.join(bad[:3]) or 'all as expected'}")
 
 sys.exit(1 if failures else 0)
