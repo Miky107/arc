@@ -2,7 +2,8 @@
 # The one command: build everything from source and show behaviour is unchanged.
 #   tests/run.sh           check against tests/pin.sha256
 #   tests/run.sh --repin   record the current outputs as the pin
-# 1. players for linux/amd64; 2. winter and night profiles; 3. every invariant
+# 1. players for linux/amd64; 2. winter and night profiles (and the unpinned
+# glacier example); 3. every invariant
 # in Docker (tests/invariants.sh: packet replay, panel stream, reloads and
 # refusals, ...); 4. byte-for-byte pin of the built bundles and of a
 # frame written by the --once path (write_once) with fixed metrics and time.
@@ -12,6 +13,7 @@ cd "$here"
 step() { printf '== %s\n' "$*"; }
 step "players";  ./arctl bin >/dev/null
 step "profiles"; ./arctl build themes/winter >/dev/null; ./arctl build themes/night >/dev/null
+./arctl build themes/glacier >/dev/null # the layered example: checked by the invariants, not pinned
 now=$(mktemp); log=$(mktemp); trap 'rm -f "$now" "$log"' EXIT
 step "invariants"; tests/invariants.sh > "$log" 2>&1 || { cat "$log"; exit 1; }; tail -1 "$log"
 step "pin"

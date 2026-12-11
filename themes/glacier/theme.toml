@@ -1,0 +1,30 @@
+# glacier: the winter panel, with the fans in a slow ice-blue breathing
+# gradient. Its lights are only layers (docs/lights.md): no builder code.
+# An example, not pinned: tests/inv/layers_props.py and lights_props.py check it.
+extends = "../winter/theme.toml"
+
+[lights]
+loop_seconds = 48
+
+# deep blue to ice and back, drifting slowly round each fan (one turn per 24 s)
+[[lights.layers]]
+kind = "gradient"
+axis = "leds"
+period = 24.0
+palette = ["#06183a", "#1f5c9e", "#8fd0f0"]
+
+# a soft brighter crest travelling the other way, added on top
+[[lights.layers]]
+kind = "wave"
+cycles = 1.0
+period = -16.0
+phase_per_zone = 1.57
+range = "positive"
+palette = ["#000000", "#203848"]
+blend = "add"
+
+# slow breath: brightness between 60 % and 100 % every 8 s
+[[lights.layers]]
+kind = "breath"
+period = 8.0
+depth = 0.2
