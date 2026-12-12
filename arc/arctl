@@ -10,6 +10,7 @@
 #   sudo arctl system install          install them for the sudo user (screens off at boot and shutdown)
 #   arctl restart-changed              restart each running player whose binary changed since the last deploy (deploy runs it)
 # Profiles live in ~/.local/share/arc/profiles/<name>/{panel,lights[,strip]}; built on the Mac.
+# A profile whose panel is off ([panel] kind = "off") has no panel/; its manifest says so.
 set -eu
 TZ_RULES=${ARC_TZ:-America/Bogota}   # arc's clock is UTC; rules are in the owner's time
 ARC=${ARC_HOME:-$HOME/.local/share/arc}
@@ -23,7 +24,12 @@ die() { echo "arctl: $*" >&2; exit 1; }
 current() { [ -L "$ARC/current" ] && basename "$(readlink "$ARC/current")" || echo "-"; }
 # a profile is a plain name under profiles/: no path, no leading dot or dash, nothing systemd or sh would read
 name_ok() { case $1 in ''|.*|-*|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
-valid() { name_ok "$1" && [ -f "$ARC/profiles/$1/panel/panel.bin" ] && [ -f "$ARC/profiles/$1/lights/lights.bin" ]; }
+# the panel is off: no panel bundle, and the builder's manifest says "panel": {"kind": "off"}
+panel_off() { [ ! -e "$1/panel" ] && tr -d ' \n' < "$1/manifest.json" 2>/dev/null | grep -q '"panel":{"kind":"off"}'; }
+valid() {
+  name_ok "$1" && [ -f "$ARC/profiles/$1/lights/lights.bin" ] \
+    && { [ -f "$ARC/profiles/$1/panel/panel.bin" ] || panel_off "$ARC/profiles/$1"; }
+}
 time_ok() { echo "$1" | grep -Eq '^([01][0-9]|2[0-3]):[0-5][0-9]$'; }
 
 # System units and udev rules: deployed to $ARC/system with @USER@, @UID@ and
@@ -43,8 +49,13 @@ owner_ok() {
   case $2 in *[!A-Za-z0-9._/-]*) return 1 ;; esac
 }
 
-# status: the strip player drives nothing when the profile has no strip design
-note() { [ "$1" = arc-strip ] && [ ! -f "$ARC/current/strip/panel.bin" ] && echo "  (no strip design in this profile: strip left alone)" || true; }
+# status: the strip player drives nothing when the profile has no strip design, the panel player when its panel is off
+note() {
+  case $1 in
+    arc-strip) [ -f "$ARC/current/strip/panel.bin" ] || echo "  (no strip design in this profile: strip left alone)" ;;
+    arc-panel) ! panel_off "$ARC/current" || echo "  (panel off in this profile)" ;;
+  esac
+}
 
 cmd=${1:-status}; [ $# -gt 0 ] && shift
 case $cmd in

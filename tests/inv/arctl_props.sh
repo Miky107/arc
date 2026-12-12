@@ -104,7 +104,7 @@ grep -q 'ENV{SYSTEMD_WANTS}+="arc-screen-off@%k.service"' "$R/etc/udev/rules.d/7
   && grep -q '^ATTRS{idVendor}=="33c3", ATTRS{idProduct}=="7792", ENV{ID_MM_DEVICE_IGNORE}="1"$' "$R/etc/udev/rules.d/71-arc-screens.rules"; rule=$?
 [ -z "$refused" ] && [ "$before" = 1 ] && [ $irc = 0 ] && [ $after = 0 ] && [ "$left" = 0 ] && [ $vrc = 0 ] && [ $rule = 0 ] \
   && [ "$stop_cmd" = "$O/.local/bin/arc-panel off --usb 33c3:7792 --frames 2400x1080" ] \
-  && grep -q "^ExecStart=$O/.local/bin/arc-panel off --screen /dev/%I --frames 2400x1080\$" "$U/arc-screen-off@.service" && [ "$order" = "user@$ouid.service" ] && [ "$users" = "User=arcowner " ] \
+  && grep -q "^ExecStart=$O/.local/bin/arc-panel off --screen /dev/%I --frames 2400x1080 --retry 40\$" "$U/arc-screen-off@.service" && [ "$order" = "user@$ouid.service" ] && [ "$users" = "User=arcowner " ] \
   && echo "$calls" | grep -q 'daemon-reload;enable arc-screens-off.service;start arc-screens-off.service' && grep -q 'control --reload' "$T/udevadm.log"
 prop system-install $? "refused:${refused:- none} (want none accepted); check before/after install $before/$after (want 1/0); install exit $irc; \
 placeholders left in $left files; ExecStop '$stop_cmd'; Before=$order (stops after the owner's user manager, uid $ouid); $users; \
@@ -126,6 +126,24 @@ rm -r "$ARC_HOME/profiles/$A/strip"
 [ "$hups" = "kill -s HUP arc-panel kill -s HUP arc-strip kill -s HUP arc-lights " ] \
   && echo "$st1" | grep -q 'no strip design in this profile' && [ -n "$st2" ] && ! echo "$st2" | grep -q 'no strip design'
 prop arctl-strip-player $? "use signals '$hups' (want arc-panel, arc-strip, arc-lights); status without a strip design '$st1', with one '$st2'"
+
+# ------------------------------------------------ a profile whose panel is off: no panel/, the manifest says so
+O1=$ARC_HOME/profiles/off; mkdir -p "$O1/lights"; : > "$O1/lights/lights.bin"
+printf '{\n "name": "off",\n "panel": {\n  "kind": "off"\n },\n "lights": {\n  "kind": "off"\n }\n}\n' > "$O1/manifest.json"
+O2=$ARC_HOME/profiles/nopanel; mkdir -p "$O2/lights"; : > "$O2/lights/lights.bin"   # no panel and no word of it: incomplete
+printf '{\n "name": "nopanel",\n "lights": {\n  "kind": "off"\n }\n}\n' > "$O2/manifest.json"
+: > "$HOME/systemctl.log"
+"$ARCTL" use off > "$T/off.out" 2>&1; rc_off=$?; cur_off=$(cur)
+hups=$(grep -o 'kill -s HUP arc-[a-z]*' "$HOME/systemctl.log" | tr '\n' ' ')
+st=$("$ARCTL" status 2>&1 | grep '^arc-panel'); lst=$("$ARCTL" list 2>&1 | tr '\n' '|')
+"$ARCTL" use nopanel > /dev/null 2>&1; rc_np=$?
+"$ARCTL" use "$A" > /dev/null 2>&1; st_a=$("$ARCTL" status 2>&1 | grep '^arc-panel')
+[ $rc_off = 0 ] && [ "$cur_off" = profiles/off ] && [ "$hups" = "kill -s HUP arc-panel kill -s HUP arc-strip kill -s HUP arc-lights " ] \
+  && echo "$st" | grep -q 'panel off in this profile' && ! echo "$st_a" | grep -q 'panel off' && [ $rc_np = 1 ] \
+  && echo "$lst" | grep -q '\* off ' && echo "$lst" | grep -q 'nopanel .*(incomplete)' && ! echo "$lst" | grep -q ' off .*(incomplete)'
+prop arctl-panel-off $? "use off (no panel/, manifest panel off): exit $rc_off, current -> $cur_off, signals '$hups'; status '$st'; on $A '$st_a'; \
+a profile without panel/ whose manifest does not say off: use exit $rc_np (want 1); list '$lst'"
+rm -rf "$O1" "$O2"
 
 # ------------------------------------------------ restart-changed: deploy restarts a player only when its binary changed
 # The stub's MainPID comes from $HOME/pid.<unit> (0: not running). A deploy replaces a binary as

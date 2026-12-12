@@ -58,11 +58,13 @@ region, static, widget and layer kind, a graph with two series among them
 (`dim` and `aurora` show `extends`, lights off and the aurora preset; `sources`
 declares metric sources and graphs one; `strip90` and `strip270` are a 428x142
 screen at both rotations, `left` the same with the stats region first and its
-split a var; `duo` is `full` plus a design for a second screen, `[strip]`).
+split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
+`off` is `full` with the panel and the fans off).
 
 ```toml
 [vars]                 # name = number or "${expression}", used elsewhere as "${...}"
-[panel]                # fps, brightness 0..100, JPEG quality, size (the device's landscape), font_dir
+[panel]                # fps, brightness 0..100, JPEG quality, size (the device's landscape), font_dir;
+                       # or kind = "off": the panel off (no other key read)
 [panel.device]         # the screen: port, usb, reports, framebuffer, rotation (default: the 6.67")
 [panel.fonts]          # name = { file, size, weight?, tabular? }
 [[panel.regions]]      # left to right, in any order and widths, each starting on a 16-row framebuffer boundary:
@@ -75,6 +77,27 @@ split a var; `duo` is `full` plus a design for a second screen, `[strip]`).
 [strip]                # optional: a second screen, the same keys as [panel] (strip.device required)
 [lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
 [[lights.layers]]      # docs/lights.md
+```
+
+### Everything off
+
+`[panel] kind = "off"` turns the 6.67" panel off for the profile, as `[lights]
+kind = "off"` does the fans: the profile has no `panel/` bundle (its manifest
+says `"panel": {"kind": "off"}`) and the panel's other keys are not read, so a
+child theme can switch off its parent's panel. `arc-panel.service` runs the
+player with `--optional`: on `arctl use` onto such a profile it stops the panel
+as it does on any stop (abort, `0x14 [0,0]`: a real off, nothing drawn),
+releases the port and sleeps until the next `arctl use`, which wakes the panel
+and plays again. A profile without `[strip]` does the same to the strip, but
+the strip goes off this way only if it was being driven (it ignores `0x14`
+while idle; docs/screens-off.md). An everything-off theme:
+
+```toml
+[panel]
+kind = "off"
+
+[lights]
+kind = "off"
 ```
 
 Fonts take `file` and `size`, plus `weight` (a variable font's weight axis)
@@ -223,7 +246,10 @@ off step draws black frames only on a screen that reports a `--frames` size
 turn off); the strip ignores 0x14 when idle and is never drawn black as a fake
 off. A system unit turns every
 screen off at poweroff, reboot and halt, and a udev rule turns each screen off
-as soon as it appears (boot, hard reset), unless a player drives it. Both need
+as soon as it appears (boot, hard reset), unless a player drives it; at boot
+it tries again for up to 40 s (the panel can still be on 2.8 s after it
+enumerates), so a player that starts meanwhile takes the screen instead of the
+step failing. Both need
 root once: `make deploy` prints the command when they are missing or changed,
 
 ```sh

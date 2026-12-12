@@ -1,6 +1,6 @@
 #!/bin/sh
 # Re-check every invariant in docs/invariants.md. Needs Docker and the built
-# fixture profiles (build/test/profiles/{full,dim,aurora,sources,strip90,strip270,left,duo} from tests/fixtures/themes; tests/run.sh makes them).
+# fixture profiles (build/test/profiles/{full,dim,aurora,sources,strip90,strip270,left,duo,off} from tests/fixtures/themes; tests/run.sh makes them).
 # Players are compiled from the current sources in a linux/amd64 container.
 # Prints one PASS/FAIL line per property and exits 1 if any fails.
 set -eu
@@ -11,7 +11,7 @@ if ! docker image inspect "$img" >/dev/null 2>&1; then
   printf 'FROM --platform=linux/amd64 arc-build:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 systemd >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
     | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
 fi
-for p in full dim aurora sources strip90 strip270 left duo; do [ -f "$here/build/test/profiles/$p/panel/panel.bin" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
+for p in full dim aurora sources strip90 strip270 left duo off; do [ -f "$here/build/test/profiles/$p/manifest.json" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 # A second screen ([strip]) adds <profile>/strip and changes nothing else: duo is full plus a strip.
@@ -23,11 +23,21 @@ if [ -z "$d" ] && [ ! -e "$P/full/strip" ] && [ -f "$P/duo/strip/panel.bin" ] \
 else
   echo "FAIL strip-adds-only-strip duo vs full: ${d:-same panel and lights}; entries $(ls "$P/duo" | tr '\n' ' '); full/strip exists: $([ -e "$P/full/strip" ] && echo yes || echo no)" | tee "$out"
 fi
+# [panel] kind = "off": no panel bundle (and no preview), the manifest says so, lights off; the panel
+# unit runs the player with --optional, so such a profile releases the panel (panel-player-off-profile).
+m=$(tr -d ' \n' < "$P/off/manifest.json")
+if [ "$(ls "$P/off" | tr '\n' ' ')" = "lights manifest.json " ] && echo "$m" | grep -q '"panel":{"kind":"off"}' \
+   && echo "$m" | grep -q '"lights":{"kind":"off"' && [ ! -e "$P/.previews/off.jpg" ] \
+   && grep -q '^ExecStart=%h/.local/bin/arc-panel run --optional$' "$here/arc/units/arc-panel.service"; then
+  echo "PASS panel-off-builds-no-panel off (full with [panel] kind = \"off\"): only lights/ and the manifest, which says panel off; no preview; arc-panel.service runs the player with --optional" | tee -a "$out"
+else
+  echo "FAIL panel-off-builds-no-panel off: entries $(ls "$P/off" | tr '\n' ' '); manifest panel $(echo "$m" | grep -o '"panel":{[^}]*}' | head -1); unit $(grep '^ExecStart' "$here/arc/units/arc-panel.service")" | tee -a "$out"
+fi
 # The lights player before it skipped unchanged windows: frame by frame, the controller must
 # show what it showed with this one (lights-same-frames-as-reference).
 mkdir -p "$here/build/test/ref"
 git -C "$here" show 2fc9f8b:lights/arc-lights.c > "$here/build/test/ref/arc-lights.c"
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel build/test/profiles/duo/strip |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel build/test/profiles/duo/strip build/test/profiles/off |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
@@ -43,6 +53,7 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   S=/w/share; mkdir -p $S/profiles; cp -R build/test/profiles/full build/test/profiles/dim $S/profiles/; for t in strip90 strip270; do mkdir -p $S/profiles/$t; cp -R build/test/profiles/$t/panel $S/profiles/$t/; done; ln -sfn profiles/full $S/current
   # duo: full plus a strip design (its panel is full'"'"'s, checked above)
   mkdir -p $S/profiles/duo; cp -R build/test/profiles/full/panel build/test/profiles/duo/strip $S/profiles/duo/
+  cp -R build/test/profiles/off $S/profiles/   # panel off: lights and the manifest only
   # a property command that crashes (exit > 1) is a FAIL, not a missing line
   run() { out=$("$@" 2>/dev/null) && rc=0 || rc=$?; printf "%s\n" "$out" | grep -E "^(PASS|FAIL)" || true; [ $rc -le 1 ] || echo "FAIL crashed: $* (exit $rc)"; }
   run ./pp jpeg $W

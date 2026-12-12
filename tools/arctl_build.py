@@ -5,7 +5,8 @@
 A theme is a folder holding theme.toml and the assets it names (paths relative
 to the file that names them); it can live anywhere. The profile takes the
 folder's name. Writes <out>/<name>/{panel/,lights/,manifest.json} (and strip/,
-a second panel bundle, when the theme has a [strip]), the preview
+a second panel bundle, when the theme has a [strip]; no panel/ when its [panel]
+is kind = "off"), the preview
 <out>/.previews/<name>.jpg (and <name>.strip.jpg) and <out>/.<name>.d, a make rule listing every input
 file the build read (theme files, fonts, images, video), so make rebuilds a
 profile exactly when one of them changes.
@@ -774,11 +775,24 @@ def strip_spec(theme: dict) -> dict | None:
         raise ThemeError("[strip]: a table with the shape of [panel], or false")
     if not isinstance(s.get("device"), dict):
         raise ThemeError("[strip.device]: a strip names its screen (port, usb, reports, framebuffer, rotation)")
-    strip, panel = panel_device(s), panel_device(theme["panel"])
+    strip = panel_device(s)
+    if panel_off(theme):  # no panel player claims a screen, so none can be the strip's
+        return s
+    panel = panel_device(theme["panel"])
     if strip["usb"] == panel["usb"] and list(strip["reports"]) == list(panel["reports"]):
         raise ThemeError(f"[strip.device] reports {strip['reports']} on {strip['usb']}: the panel's screen; "
                          f"each player finds its screen by the size it reports")
     return s
+
+
+def panel_off(theme: dict) -> bool:
+    """[panel] kind = "off": the profile turns the panel off (no panel/ bundle; arc-panel, run with
+    --optional, stops its screen and waits for the next profile). Its other keys are not read, so
+    a child of a designed theme can switch its panel off. The only kind; a [panel] without one is designed."""
+    k = theme["panel"].get("kind")
+    if k is not None and k != "off":
+        raise ThemeError(f"[panel] kind {k!r}: \"off\", or no kind for a designed panel")
+    return k == "off"
 
 
 def build_strip(theme: dict, base: Path, dest: Path, cache: Path, preview: Path) -> dict | None:
@@ -1197,12 +1211,16 @@ def main(argv: list[str]) -> int:
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
-    panel = build_panel(theme, base, stage / "panel", cache)
-    check = check_panel(stage / "panel", a.out / ".previews" / f"{name}.jpg")
+    if panel_off(theme):
+        panel = {"kind": "off"}
+        (a.out / ".previews" / f"{name}.jpg").unlink(missing_ok=True)
+    else:
+        panel = {**build_panel(theme, base, stage / "panel", cache),
+                 **check_panel(stage / "panel", a.out / ".previews" / f"{name}.jpg")}
     strip = build_strip(theme, base, stage / "strip", cache, a.out / ".previews" / f"{name}.strip.jpg")
     lights = build_lights(theme, stage / "lights", tfile.parent)
     manifest = {"name": name, "theme": str(tfile), "built": dt.datetime.now().isoformat(timespec="seconds"),
-                "panel": {**panel, **check}, **({"strip": strip} if strip is not None else {}), "lights": lights,
+                "panel": panel, **({"strip": strip} if strip is not None else {}), "lights": lights,
                 "players": {b: hashlib.sha256((BIN / b).read_bytes()).hexdigest()[:16] for b in ("arc-panel", "arc-lights")}}
     (stage / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     final = a.out / name

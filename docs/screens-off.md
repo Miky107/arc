@@ -24,9 +24,10 @@ restarts a screen, which re-enumerates in about 6 s with its display on.
 
 | When | What | Unit |
 |---|---|---|
-| A screen's port appears: boot, a hard reset, any re-enumeration | `arc-panel off --screen /dev/ttyACMn --frames 2400x1080`: off unless a player drives it | udev `71-arc-screens.rules` starts `arc-screen-off@ttyACMn.service` (system, `User=` the owner, no default dependencies) |
+| A screen's port appears: boot, a hard reset, any re-enumeration | `arc-panel off --screen /dev/ttyACMn --frames 2400x1080 --retry 40`: off unless a player drives it; a screen not off yet is tried again for up to 40 s (below) | udev `71-arc-screens.rules` starts `arc-screen-off@ttyACMn.service` (system, `User=` the owner, no default dependencies) |
 | `arc-panel run` starts | its own screen is found by USB id and reported size; then every other screen of that USB id that no player drives gets `0x14` alone, before live mode starts; nothing is drawn on it (`--keep-others` leaves them) | `arc-panel.service` (user) |
 | `arc-panel run` stops | its screen off (abort, pause, `0x14 [0,0]`), then the port is released | `arc-panel.service`, `arc-strip.service` (user) |
+| `arctl use` onto a profile whose panel is off (`[panel] kind = "off"`: no `panel/`) | the panel player's stop (abort, pause, `0x14 [0,0]`), the port released; it sleeps until the next SIGHUP, which wakes the panel (`0x01`) and plays | `arc-panel.service` (user, `run --optional`) |
 | the profile has a strip design (`<profile>/strip`) | a second `arc-panel run --optional --keep-others` finds the strip by its reported size and drives it; on `arctl use` onto a profile without one it stops driving it (its stop, then the port is released) and sleeps until the next SIGHUP | `arc-strip.service` (user) |
 | poweroff, reboot, halt | `arc-panel off --usb 33c3:7792 --frames 2400x1080`: every screen of the id that is not driven goes off | `arc-screens-off.service` (system, `User=` the owner, does its work on stop, ordered before `user@UID.service` so it stops after it) |
 
@@ -98,6 +99,42 @@ is used only by `run`, to pick the screen its bundle names.
 - **ModemManager** ran on arc. The screens call themselves CDC modems (AT
   commands), so it would probe each one as it appears; the udev rule sets
   `ID_MM_DEVICE_IGNORE=1` for the USB id.
+
+### The boot step tries again
+
+Boot on 2026-12-12 (journal, `arc-screen-off@ttyACM1`): the panel enumerated
+at 00:42:41.92; its off step had the screens lock first and, at 00:42:44.71
+(+2.8 s), after both steps (`0x14`, then live mode, three black frames and
+`0x14`), the panel still answered `diplay_on: true`; the step exited 1 and the
+unit showed as failed. The players were already waiting on the lock (they
+started at 00:42:44.05) and the panel player took the panel at 00:42:45.54, so
+nothing else touched it meanwhile: the panel was not yet ready to go off. On the
+boot before (2026-12-11 22:43) the same step turned it off at +3.6 s.
+
+So the udev-started step takes `--retry 40`: a screen that is not off is tried
+again with the same sequence 2, 4, 8, 15 and 15 s later while fewer than 40 s
+have passed, with the screens lock released in between. It ends as off when the
+screen takes it, as `driven by a player; left alone` when a player took the
+port meanwhile (exit 0 either way), and fails only after the bound, saying so.
+Nothing new is sent: each round is the sequence above, and `--frames` keeps
+black frames to the 2400x1080 panel. The shutdown step keeps one round, as
+before. A strip that no player drives (a profile without a strip design)
+still fails the step after 40 s: it ignores `0x14` while idle and its flag
+says display on, which matches what it shows (the factory animation).
+
+### Profiles with the panel off
+
+A theme with `[panel] kind = "off"` builds a profile without `panel/`, and
+`arc-panel.service` runs `run --optional`, like the strip player: `arctl use`
+onto such a profile makes the panel player stop its screen (abort, pause,
+`0x14 [0,0]`, the same stop as at shutdown), release the port and sleep; the
+next `arctl use` onto a designed profile wakes the panel (`0x01`) and plays it.
+Started on such a profile (boot, a restart), the player writes nothing; the
+udev step has turned the panel off. The strip goes off with the same stop when
+the profile before had a strip design, since it goes off after a live stream;
+when nothing drove it (after a boot into such a profile, or from a profile
+without a strip design), it stays on its factory animation, and nothing short
+of driving it would change that.
 
 ### When a screen is not turned off
 
@@ -187,6 +224,13 @@ everything):
 - `idle-screen-off-at-start`: the other screen gets exactly one `0x14`, before
   live mode on the driven screen, and no frame, `0x11` or `0x01`.
 - `keep-others-leaves-them`: with `--keep-others` the other screen gets nothing.
+- `panel-player-off-profile`: the panel player (`--optional`) on a SIGHUP onto
+  a profile without `panel/` ends with abort and `0x14 [0,0]`, releases the
+  port and sends nothing more to either screen; back onto `full` it restarts
+  the panel once and plays; started on the off profile it writes nothing.
+- `off-retry`: with `--retry` a screen that ignores `0x14` in the first round
+  goes off in the second (exit 0); one a player flocks after the first round is
+  left alone (exit 0); one that never goes off fails after the bound.
 - `off-no-fake-off`: a screen that would go off only after frames, without
   `--frames` for its size, gets no frame and no `0x11` (one `0x14`); with its
   size listed it goes off after three black frames that decode at its size;

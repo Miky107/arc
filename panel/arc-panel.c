@@ -23,7 +23,7 @@
  *   arc-panel run   [--bundle DIR] [--port P]... [--once OUT.jpg [--metrics V,..] [--graphs SEED]]
  *                   [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE] [--optional]
  *   arc-panel check  DIR            worst-case frame size against the 260 KB budget
- *   arc-panel off   [--usb VID:PID]... [--screen P]... [--lock FILE] [--frames WxH]...
+ *   arc-panel off   [--usb VID:PID]... [--screen P]... [--lock FILE] [--frames WxH]... [--retry S]
  *                                   screens off, except those a player drives
  *   arc-panel info  [--usb VID:PID]... [--screen P]...
  *                                   what each screen is and answers (read only: device info)
@@ -2261,11 +2261,18 @@ static int info_cmd(int argc, char **argv) {
 /* arc-panel off: the system step at boot (per port, from udev) and at shutdown
  * (every screen of a USB id). A screen a player drives is left to the player,
  * which turns it off itself when it stops. --frames WxH: screens that report
- * WxH may get live mode and black frames when 0x14 alone does not take. */
+ * WxH may get live mode and black frames when 0x14 alone does not take.
+ * --retry S (the boot step): a screen not turned off is tried again, the same
+ * sequence, after 2, 4, 8, 15, 15... s while fewer than S s have passed, with the
+ * screens lock released in between, so a player that starts meanwhile takes the
+ * screen and the step ends with it driven, not failed. The 6.67" panel just after
+ * it enumerates can still answer display on at +2.8 s and go off at +3.6 s (arc's
+ * boot journals). Without it, one round (the shutdown step). */
 static int off_cmd(int argc, char **argv) {
     struct device d[MAX_USB] = {{0}};
     char ports[MAX_SCREENS][32];
     int n = 0, usb = 0;
+    long retry = 0;
     const char *lock = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--usb") && i + 1 < argc) {
@@ -2279,16 +2286,39 @@ static int off_cmd(int argc, char **argv) {
             if (nframe_sizes == MAX_FRAME_SIZES || *e || w < 1 || w > 65535 || h < 1 || h > 65535) { tf_say(2, "--frames wants WxH (the size the screen reports), at most 4 times\n", NULL); return 2; }
             frame_sizes[nframe_sizes][0] = (int)w; frame_sizes[nframe_sizes][1] = (int)h; nframe_sizes++;
         }
+        else if (!strcmp(argv[i], "--retry") && i + 1 < argc) {
+            const char *e = argv[++i];
+            retry = (long)parse_int(e, &e);
+            if (*e || retry < 1 || retry > 600) { tf_say(2, "--retry wants seconds, 1..600\n", NULL); return 2; }
+        }
         else { tf_say(2, "off: unknown argument ", argv[i], "\n", NULL); return 2; }
     }
     if (!usb && !n) { tf_say(2, "off: name screens with --usb VID:PID or --screen PORT\n", NULL); return 2; }
     const struct display_port *dp = &display_ports[0];
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     int lk = screens_lock(lock);
     for (int k = 0; k < usb; k++) n += dp->ports(&d[k], ports + n, MAX_SCREENS - n);
-    int failed = screens_off(dp, ports, n, NULL);
-    screens_unlock(lk);
     if (!n) tf_say(2, "off: no screen found\n", NULL);
-    return failed ? 1 : 0;
+    for (int wait = 2;; wait = wait < 8 ? wait * 2 : 15) {
+        int left = 0; /* the ports not turned off this round, kept at the front */
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int again = retry && since(&t0, &now) + wait < retry;
+        for (int i = 0; i < n && !stopping; i++) {
+            int r = dp->off_port(ports[i]);
+            char w[24];
+            tf_say(2, ports[i], ": ", off_why, r < 0 && again ? "; trying again in " : "", r < 0 && again ? tf_u64(w, (uint64_t)wait) : "",
+                   r < 0 && again ? " s" : "", "\n", NULL);
+            if (r < 0 && left++ != i) memcpy(ports[left - 1], ports[i], sizeof ports[i]);
+        }
+        screens_unlock(lk);
+        n = left;
+        if (!n || stopping || !again) break;
+        for (int t = 0; t < wait * 10 && !stopping; t++) usleep(100000);
+        if (stopping) break;
+        lk = screens_lock(lock);
+    }
+    return n ? 1 : 0;
 }
 
 static int keep_on_exit; /* default: screen off when the player stops (shutdown) */
@@ -2458,7 +2488,7 @@ int main(int argc, char **argv) {
     tf_say(2, "usage: arc-panel run [--bundle DIR] [--port P]... [--once OUT.jpg [--metrics V,..,EPOCH] [--graphs SEED]]\n"
               "                     [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE] [--optional]\n"
               "       arc-panel check DIR\n"
-              "       arc-panel off [--usb VID:PID]... [--screen P]... [--lock FILE] [--frames WxH]...\n"
+              "       arc-panel off [--usb VID:PID]... [--screen P]... [--lock FILE] [--frames WxH]... [--retry S]\n"
               "       arc-panel info [--usb VID:PID]... [--screen P]...\n", NULL);
     return 2;
 }

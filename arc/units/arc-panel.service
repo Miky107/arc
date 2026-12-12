@@ -11,7 +11,9 @@ Environment=TZ=America/Bogota
 # Other HONGTAI screens of the same USB id that no player drives get 0x14 at
 # start (nothing drawn); add --keep-others to leave them. The strip, when the
 # profile has a design for it, is driven by arc-strip.service.
-ExecStart=%h/.local/bin/arc-panel run
+# --optional: a profile whose panel is off (no panel bundle, [panel] kind = "off")
+# turns the panel off (abort, 0x14) and the player sleeps until the next SIGHUP.
+ExecStart=%h/.local/bin/arc-panel run --optional
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3

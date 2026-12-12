@@ -540,6 +540,39 @@ nf["idle-step"] = (came and rc == 0 and images(b) == 0 and not ctl(b, 0x11) and 
 prop("off-no-fake-off", all(v[0] for v in nf.values()),
      "; ".join(f"{k}: {'ok' if v[0] else 'WRONG'} rc {v[1]} '{v[2] if not v[0] else v[2][:120]}'" for k, v in nf.items()))
 
+# ---------------------------------------------------------------- off --retry (the boot step): try again, yield to a player
+# A screen not off after a round is tried again with the same sequence, the lock released in between; one that
+# goes off later ends it as off (exit 0), one a player takes meanwhile as driven (exit 0, nothing more sent to
+# it), one that never goes off fails after the bound. No new kind of write: the rounds are the same sequence.
+rt = {}
+q = Panel(ignore_off=True)  # the panel at +2.8 s: still answers display on after both steps
+def takes_later():
+    if q.wait_for(lambda p: len(ctl(p, 0x14)) >= 2, 20):
+        q.ignore_off = False
+threading.Thread(target=takes_later, daemon=True).start()
+rc, err = off("--screen", q.path, "--frames", "2400x1080", "--retry", "20"); q.finish()
+kinds = {k for _, k, _ in q.events}
+rt["goes-off-later"] = (rc == 0 and "trying again in 2 s" in err and "screen off" in err.splitlines()[-1] and len(ctl(q, 0x14)) >= 3
+                        and kinds <= {"clear", "abort", "ctl", "img"} and all(d[0] in (0x06, 0x11, 0x14) for _, k, d in q.events if k == "ctl"), rc, err.strip())
+q = Panel(size=(428, 142), ignore_off=True)
+hfd = []
+def player_takes():
+    if q.wait_for(lambda p: len(ctl(p, 0x14)) >= 1, 20):
+        time.sleep(0.5)
+        fd = os.open(q.path, os.O_RDWR | os.O_NOCTTY); fcntl.flock(fd, fcntl.LOCK_EX); hfd.append(fd)
+threading.Thread(target=player_takes, daemon=True).start()
+rc, err = off("--screen", q.path, "--frames", "2400x1080", "--retry", "20")
+n1 = len(q.events); time.sleep(0.5); q.finish()
+for fd in hfd:
+    os.close(fd)
+rt["player-takes-it"] = (rc == 0 and "driven by a player" in err.splitlines()[-1] and len(ctl(q, 0x14)) == 1 and images(q) == 0, rc, err.strip())
+q = Panel(size=(428, 142), ignore_off=True)
+t0 = time.monotonic(); rc, err = off("--screen", q.path, "--frames", "2400x1080", "--retry", "3"); el = time.monotonic() - t0; q.finish()
+rt["never-off-bounded"] = (rc == 1 and len(ctl(q, 0x14)) == 2 and images(q) == 0 and el < 10 and "still answers display on" in err.splitlines()[-1]
+                           and "trying again" not in err.splitlines()[-1], rc, f"{el:.1f} s: {err.strip()}")
+prop("off-retry", all(v[0] for v in rt.values()),
+     "; ".join(f"{k}: {'ok' if v[0] else 'WRONG'} rc {v[1]} '{v[2] if not v[0] else v[2][:100]}'" for k, v in rt.items()))
+
 # ---------------------------------------------------------------- the strip player: a second arc-panel with the profile's strip bundle
 # arc-strip.service: run --bundle current/strip --optional --keep-others. Without a strip design it drives
 # nothing; a SIGHUP onto one finds and drives the strip; onto a profile without one it gives the strip back.
@@ -632,6 +665,46 @@ if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
          f"{'reloaded ' in ea and 'reloaded ' in es}, frames kept flowing {flowing}; 0x14 on the strip while driven {b14}; "
          f"exits {rc_a}, {rc_s}; last control on each {last(a)}, {last(b)} (want 20)")
     use(A)
+
+# ---------------------------------------------------------------- the panel player on a profile whose panel is off
+# arc-panel.service: run --optional (current/panel). A profile with [panel] kind = "off" has no panel bundle:
+# a SIGHUP onto it stops the panel (abort, then 0x14 [0,0]) and releases the port, nothing else is sent
+# (no frame, no 0x11, no restart), the other screen gets nothing more; back onto a designed profile it wakes
+# the panel and plays again. Started on the off profile it writes nothing to any screen.
+if os.path.isdir(f"{SHARE}/profiles/off") and os.path.isdir(f"{SHARE}/profiles/duo"):
+    use(A)
+    a, b = Panel(), Panel(size=(428, 142), ignore_off=True, raw=RAW)
+    proc = run_on(a.path, "--other", b.path, "--optional")
+    came = a.wait_for(lambda p: images(p) >= 3, 20)
+    n_b = len(b.events)
+    use("off"); proc.send_signal(signal.SIGHUP)
+    gone = a.wait_for(lambda p: p.events and p.events[-1][1] == "ctl" and p.events[-1][2][0] == 0x14, 10)
+    time.sleep(1.2)
+    n_off = len(a.events)
+    tail = [(k, d[0] if k == "ctl" else None) for _, k, d in a.events[-2:]]
+    last14 = a.events[-1][2] if a.events and a.events[-1][1] == "ctl" else None
+    time.sleep(1); quiet = len(a.events) == n_off and len(b.events) == n_b
+    state = (gone, tail, last14 == (0x14, b"\0\0", True), quiet, held(a.path), proc.poll() is None, a.on)
+    use(A); proc.send_signal(signal.SIGHUP)
+    back = a.wait_for(lambda p: sum(1 for _, k, _ in p.events[n_off:] if k == "img") >= 3, 30)
+    woke = sum(1 for _, k, d in a.events[n_off:] if k == "ctl" and d[0] == 0x01)
+    rc = stop(proc)
+    a.finish(); b.finish()
+    err = proc.stderr.read()
+    use("off")
+    c, d = Panel(), Panel(size=(428, 142), raw=RAW)
+    p2 = run_on(c.path, "--other", d.path, "--optional")
+    time.sleep(1.5)
+    fresh = (p2.poll() is None, len(c.events), len(d.events), held(c.path))
+    t0 = time.monotonic(); rc2 = stop(p2, timeout=5); el = time.monotonic() - t0
+    c.finish(); d.finish()
+    use(A)
+    ok = (came and state == (True, [("abort", None), ("ctl", 0x14)], True, True, False, True, False) and back and woke == 1
+          and rc == 0 and "screen released after" in err and fresh == (True, 0, 0, False) and rc2 == 0 and el < 1)
+    prop("panel-player-off-profile", ok,
+         f"{A} frames {came}; SIGHUP onto off: 0x14 sent, last writes, 0x14 [0,0] valid, quiet on both screens, port held, running, display on "
+         f"{state} (want True, abort then 0x14, True, True, False, True, False); SIGHUP onto {A}: frames {back} after {woke} restart(s) (want 1); exit {rc}; "
+         f"started on off: running, writes to panel and strip, port held {fresh} (want True, 0, 0, False); SIGTERM there: exit {rc2} after {el:.2f} s")
 
 q = Panel(size=(428, 142))
 r = subprocess.run([BIN, "info", "--screen", q.path], capture_output=True, text=True, timeout=60)

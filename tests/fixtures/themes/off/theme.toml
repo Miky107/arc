@@ -1,0 +1,9 @@
+# Test fixture: everything off. Extends full and switches its panel off ([panel] kind = "off":
+# no panel bundle; full's other [panel] keys are not read) and its fans off. No strip.
+extends = "../full/theme.toml"
+
+[panel]
+kind = "off"
+
+[lights]
+kind = "off"

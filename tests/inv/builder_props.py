@@ -217,4 +217,22 @@ prop("builder-strip-schema", not bad, f"no [strip] (or strip = false): none; {le
      f"the panel's size on another USB id accepted, a strip's error starts with [strip], the same table baked as [panel] and as [strip] gives the same bundle; "
      f"{'; '.join(bad[:3]) or 'all as expected'}")
 
+# [panel] kind = "off": the only kind; its other keys are not read (a child of a designed theme), and a
+# strip beside an off panel is not checked against the panel's screen (no panel player claims one)
+bad = []
+if ab.panel_off({"panel": panel}) or not ab.panel_off({"panel": {"kind": "off"}}) or not ab.panel_off({"panel": {**panel, "kind": "off"}}):
+    bad.append("panel_off wrong for a designed panel, a bare off panel or an off child")
+for k in ("video", "stats", "", 0, "OFF"):
+    try:
+        ab.panel_off({"panel": {"kind": k}}); bad.append(f"kind {k!r} accepted")
+    except ab.ThemeError as e:
+        if '"off"' not in str(e):
+            bad.append(f"kind {k!r}: {e}")
+try:
+    ab.strip_spec({"panel": {"kind": "off"}, "strip": {**stats, "device": {**dev, "reports": [2400, 1080]}}})
+except ab.ThemeError as e:
+    bad.append(f"a strip beside an off panel checked against the panel: {e}")
+prop("builder-panel-off", not bad, f"kind off recognised (also over a designed parent's keys), other kinds refused, a strip beside it not checked against the panel; "
+     f"{'; '.join(bad[:3]) or 'all as expected'}")
+
 sys.exit(1 if failures else 0)
