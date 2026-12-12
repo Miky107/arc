@@ -16,6 +16,7 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
 step() { printf '== %s\n' "$*"; }
+step "build regressions"; uv run -q --python '>=3.12' --with 'pillow==13.0.0' python tests/inv/build_props.py
 step "players";  ./arctl bin >/dev/null
 step "profiles"; tests/fixtures/stage.sh >/dev/null
 for t in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do ./arctl build build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done

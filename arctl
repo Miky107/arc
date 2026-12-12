@@ -2,7 +2,7 @@
 # arctl (Mac side): build themes into profiles and ship them to arc.
 #   ./arctl bin                      compile arc-panel / arc-lights (and the build tool arc-bake) for linux/amd64
 #   ./arctl build DIR [--out OUT]    build the theme folder DIR (anywhere) into OUT/<folder name>
-#   ./arctl deploy [HOST] [OUT]      copy players, arctl, units and the profiles in OUT
+#   ./arctl deploy [HOST] [OUT] [NAME...]      copy players, arctl, units and the profiles in OUT
 #                                    (default build/profiles) to HOST (default arc); restarts the
 #                                    players whose binary changed; prints the one sudo command
 #                                    when the system units need installing
@@ -43,12 +43,13 @@ RUN apk add --no-cache gcc musl-dev libjpeg-turbo-dev libjpeg-turbo-static binut
     strip out/arc-panel out/arc-lights
     tar -C /w/out -cf - arc-panel arc-lights
   ' | tar -C "$here/out/bin" -xf -
-  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel |
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel tools/arc-swap.c |
   docker run --rm -i --platform linux/amd64 -e CFLAGS="$CFLAGS" arc-build:24.04 sh -euc '
     mkdir -p /w/out && cd /w && tar -xf -
     gcc $CFLAGS -static -o out/arc-bake panel/arc-bake.c -l:libjpeg.a -lm 1>&2
-    strip out/arc-bake
-    tar -C /w/out -cf - arc-bake
+    gcc $CFLAGS -static -o out/arc-swap tools/arc-swap.c 1>&2
+    strip out/arc-bake out/arc-swap
+    tar -C /w/out -cf - arc-bake arc-swap
   ' | tar -C "$here/out/bin" -xf -
   ls -la "$here/out/bin"
 }
@@ -56,22 +57,37 @@ cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
   bin) build_bin ;;
   build)
-    [ -x "$here/out/bin/arc-panel" ] || build_bin
+    for b in arc-panel arc-lights arc-bake; do
+      [ -x "$here/out/bin/$b" ] || { build_bin; break; }
+    done
     exec uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tools/arctl_build.py" "$@" ;;
   deploy)
     host=${1:-arc}
     profiles=${2:-$here/build/profiles}
+    if [ "$#" -gt 2 ]; then
+      shift 2
+    else
+      set --
+      for p in "$profiles"/*/; do
+        [ -d "$p" ] && set -- "$@" "$(basename "$p")"
+      done
+    fi
+    [ "$#" -gt 0 ] || { echo "deploy: no profiles in $profiles" >&2; exit 1; }
+    for n do
+      case $n in ''|.*|-*|*[!A-Za-z0-9._-]*) echo "deploy: invalid profile name $n" >&2; exit 1 ;; esac
+      [ -d "$profiles/$n" ] || { echo "deploy: no profile $n" >&2; exit 1; }
+    done
     ssh "$host" 'mkdir -p ~/.local/bin ~/.local/share/arc/profiles ~/.config/systemd/user'
     # rsync --partial resumes a copy cut off by a weak link (up to 5 tries); it
     # writes to a temporary name, so a running player never reads a half-written file
     push() { for _ in 1 2 3 4 5; do rsync -a --partial --timeout=30 "$@" && return 0; done; return 1; }
-    push "$here/out/bin/arc-panel" "$here/out/bin/arc-lights" "$here/arc/arctl" "$host:.local/bin/"
+    push "$here/out/bin/arc-panel" "$here/out/bin/arc-lights" "$here/out/bin/arc-swap" "$here/arc/arctl" "$host:.local/bin/"
     push "$here/arc/units/"*.service "$host:.config/systemd/user/"
     # system units and the screens udev rule: templates for `sudo arctl system install`
     ssh "$host" 'rm -rf ~/.local/share/arc/system && mkdir -p ~/.local/share/arc/system'
     push "$here/arc/units/system/"*.service "$here/arc/udev/71-arc-screens.rules" "$host:.local/share/arc/system/"
-    for p in "$profiles"/*/; do
-      n=$(basename "$p")
+    for n do
+      p="$profiles/$n/"
       ssh "$host" "rm -rf ~/.local/share/arc/profiles/.$n.new && mkdir -p ~/.local/share/arc/profiles/.$n.new"
       # unchanged files are hard-linked from the live profile, so only changes cross the link
       if ssh "$host" "[ -d ~/.local/share/arc/profiles/$n ]"; then
@@ -80,7 +96,7 @@ case $cmd in
         push "$p" "$host:.local/share/arc/profiles/.$n.new/"
       fi
       # swap in place so a running player never sees a half-copied profile
-      ssh "$host" "cd ~/.local/share/arc/profiles && { [ -e $n ] && mv $n .$n.old || true; } && mv .$n.new $n && rm -rf .$n.old"
+      ssh "$host" "cd ~/.local/share/arc/profiles && ~/.local/bin/arc-swap .$n.new $n && rm -rf .$n.new"
     done
     # players whose binary changed restart now (a reload would keep the old binary); the others keep running
     ssh "$host" 'systemctl --user daemon-reload && ~/.local/bin/arctl restart-changed'

@@ -114,8 +114,13 @@ udev rule wants arc-screen-off@%k and tells ModemManager to ignore the screens: 
 cat > "$T/bin/systemctl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$HOME/systemctl.log"
+case "$*" in *"kill -s HUP arc-panel") exit "${FAIL_HUP:-0}" ;; esac
 exit 0
 EOF
+: > "$HOME/systemctl.log"
+FAIL_HUP=1 "$ARCTL" use "$A" > "$T/hup" 2>&1; rc=$?
+[ "$rc" != 0 ] && grep -q 'arc-panel' "$T/hup" && grep -q 'kill -s HUP arc-lights' "$HOME/systemctl.log"
+prop use-failed-hup $? "failed panel signal reported, lights still signalled (exit $rc)"
 : > "$HOME/systemctl.log"
 "$ARCTL" use "$A" >/dev/null
 hups=$(grep -o 'kill -s HUP arc-[a-z]*' "$HOME/systemctl.log" | tr '\n' ' ')
@@ -151,7 +156,7 @@ rm -rf "$O1" "$O2"
 cat > "$T/bin/systemctl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$HOME/systemctl.log"
-case "$*" in *"show -p MainPID --value "*) cat "$HOME/pid.${*##* }" 2>/dev/null || echo 0 ;; esac
+case "$*" in *"show -p MainPID --value "*) [ -z "${FAIL_PID:-}" ] || exit 1; cat "$HOME/pid.${*##* }" 2>/dev/null || echo 0 ;; esac
 exit 0
 EOF
 export ARC_BIN=$T/players; mkdir -p "$ARC_BIN"
@@ -169,6 +174,11 @@ echo 4242 > "$HOME/pid.arc-lights"; r4=$(rc_run 4)  # started since with the new
   && grep -q 'arc-lights: binary unchanged' "$T/rc2.out" && grep -q 'arc-lights: binary changed; not running' "$T/rc3.out"
 prop deploy-restarts-changed $? "exit and restarts: first run (nothing recorded) '$r0' (want all three); same binaries '$r1' (want none); \
 arc-panel replaced '$r2' (want arc-panel and arc-strip, which runs it: $(tr '\n' ' ' < "$T/rc2.out")); arc-lights replaced while stopped '$r3' (want none), then running '$r4' (want none)"
+replace "lights v3" arc-lights
+FAIL_PID=1 "$ARCTL" restart-changed > "$T/pid" 2>&1; rc=$?
+retry=$(rc_run retry)
+[ "$rc" != 0 ] && [ "$retry" = "0 restart arc-lights " ]
+prop deploy-failed-query $? "failed MainPID lookup (exit $rc), retry '$retry'"
 unset ARC_BIN
 
 rm -rf "$T"

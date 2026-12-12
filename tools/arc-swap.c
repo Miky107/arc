@@ -1,0 +1,14 @@
+/* Install a staged profile on arc. The live name must survive even SIGKILL.
+ * On replacement the old directory ends up at the staging name. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    if (renameat2(AT_FDCWD, argv[1], AT_FDCWD, argv[2], RENAME_EXCHANGE) == 0) return 0;
+    if (errno == ENOENT && rename(argv[1], argv[2]) == 0) return 0; /* first deploy */
+    perror("arc-swap");
+    return 1;
+}

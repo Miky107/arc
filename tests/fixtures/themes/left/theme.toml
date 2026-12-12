@@ -19,7 +19,7 @@ gradient = ["#101a30", "#301020"]
 kind = "video"
 x = "${split}"
 width = "${428 - split}"
-source = "clip.mkv"
+source = "../full/clip.mkv"
 start = 0
 duration = 1
 filter = "scale=${428 - split}:142:flags=lanczos,format=rgb24"

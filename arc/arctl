@@ -74,9 +74,13 @@ case $cmd in
     valid "$p" || die "no complete profile '$p' in $ARC/profiles"
     ln -sfn "profiles/$p" "$ARC/.current.new.$$"   # per-process name: concurrent uses do not share it
     mv -T "$ARC/.current.new.$$" "$ARC/current"   # atomic rename over the old link
+    failed=""
     for u in $PLAYERS; do
-      systemctl --user -q is-active "$u" && systemctl --user kill -s HUP "$u" || true
+      if systemctl --user -q is-active "$u"; then
+        systemctl --user kill -s HUP "$u" || failed="$failed $u"
+      fi
     done
+    [ -z "$failed" ] || die "selected $p but failed to signal:$failed"
     echo "profile: $p" ;;
   status)
     echo "profile: $(current)"
@@ -140,7 +144,8 @@ case $cmd in
       [ -f "$b" ] || die "no $b"
       new=$(cksum < "$b")
       old=$(sed -n "s/^$u //p" "$rec" 2>/dev/null || true)
-      pid=$(systemctl --user show -p MainPID --value "$u" 2>/dev/null || echo 0)
+      pid=$(systemctl --user show -p MainPID --value "$u") || pid=""
+      case $pid in ''|*[!0-9]*) rm -f "$rec.new.$$"; die "cannot read MainPID for $u" ;; esac
       if [ "$new" = "$old" ]; then echo "$u: binary unchanged"
       elif [ "${pid:-0}" = 0 ]; then echo "$u: binary changed; not running, starts with it"
       else systemctl --user restart "$u" || { rm -f "$rec.new.$$"; die "restart $u failed"; }; echo "$u: binary changed; restarted"

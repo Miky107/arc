@@ -84,11 +84,28 @@ def merge(base: dict, over: dict) -> dict:
 
 def load_theme(path: Path) -> tuple[dict, Path]:
     raw = tomllib.loads(used(path).read_text())
-    base_dir = path.parent
+    parent = {}
     if "extends" in raw:
-        parent, base_dir = load_theme(path.parent / raw.pop("extends"))
-        raw = merge(parent, raw)
-    return raw, base_dir
+        parent, _ = load_theme(path.parent / raw.pop("extends"))
+    # Anchor each local asset before merging, while its declaring file is known.
+    base_dir = path.absolute().parent
+    for screen in ("panel", "strip"):
+        panel = raw.get(screen)
+        if not isinstance(panel, dict):
+            continue
+        if "font_dir" in panel:
+            panel["font_dir"] = str(base_dir / panel["font_dir"])
+        elif "font_dir" not in (parent.get(screen) or {}):
+            for font in panel.get("fonts", {}).values():
+                if "file" in font:
+                    font["file"] = str(base_dir / font["file"])
+        for section, keys in (("regions", ("source",)), ("static", ("file",)),
+                              ("widgets", ("mark", "last", "head", "reached"))):
+            for item in panel.get(section, []):
+                for key in keys:
+                    if isinstance(item.get(key), str):
+                        item[key] = str(base_dir / item[key])
+    return merge(parent, raw), base_dir
 
 
 # A theme may name numbers in [vars] and use them anywhere as ${expression}: a string
@@ -687,17 +704,17 @@ def fetch(spec: dict, cache: Path) -> Path:
     dest = cache / "sources" / (want + Path(url.split("?")[0]).suffix)
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.with_suffix(dest.suffix + ".part")
         req = urllib.request.Request(url, headers={"User-Agent": "arctl-build/1"})
-        h = hashlib.sha256()
-        with urllib.request.urlopen(req) as r, open(part, "wb") as f:
-            while chunk := r.read(1 << 20):
-                h.update(chunk)
-                f.write(chunk)
-        if h.hexdigest() != want:
-            part.unlink()
-            raise ThemeError(f"{url}: sha256 {h.hexdigest()} is not {want}")
-        part.rename(dest)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            part = Path(tmp) / "download"
+            h = hashlib.sha256()
+            with urllib.request.urlopen(req) as r, open(part, "wb") as f:
+                while chunk := r.read(1 << 20):
+                    h.update(chunk)
+                    f.write(chunk)
+            if h.hexdigest() != want:
+                raise ThemeError(f"{url}: sha256 {h.hexdigest()} is not {want}")
+            part.replace(dest)
     return dest
 
 
@@ -707,7 +724,9 @@ def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache
     if not src.exists():
         raise ThemeError(f"video {src} not found")
     w, x = region["width"], region["x"]
-    key = json.dumps([src.name, src.stat().st_size, region["start"], region["duration"], region["filter"],
+    with src.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    key = json.dumps([digest, region["start"], region["duration"], region["filter"],
                       region.get("intermediate_q", 4), fps, quality, x, w, dev["landscape"], dev["rotation"],
                       hashlib.sha256((BIN / "arc-bake").read_bytes()).hexdigest()]).encode()
     h = hashlib.sha256(key).hexdigest()[:16]
@@ -721,6 +740,8 @@ def bake_video(region: dict, idx: int, fps: int, quality: int, base: Path, cache
                "-vf", f"fps={fps},{region['filter']}", "-q:v", str(region.get("intermediate_q", 4)), str(frames / "%05d.jpg")]
         subprocess.run(cmd, check=True)
         names = sorted(p.name for p in frames.iterdir())
+        if not names:
+            raise ThemeError(f"region {idx}: no frames from {src} at start {region['start']}")
         lh = dev["landscape"][1]
         with Image.open(frames / names[0]) as im:
             if im.size != (w, lh):
@@ -994,7 +1015,10 @@ def build_strip(theme: dict, base: Path, dest: Path, cache: Path, preview: Path)
     """[strip] into dest, checked against the frame budget like the panel (preview: its --once frame)."""
     try:
         s = strip_spec(theme)
-        return None if s is None else {**build_panel({"panel": s}, base, dest, cache), **check_panel(dest, preview)}
+        if s is None:
+            preview.unlink(missing_ok=True)
+            return None
+        return {**build_panel({"panel": s}, base, dest, cache), **check_panel(dest, preview)}
     except ThemeError as e:
         raise ThemeError(f"[strip]: {e}") from None
 
@@ -1003,23 +1027,23 @@ def check_panel(dest: Path, preview: Path) -> dict:
     files = {f"b/{p.name}": p for p in dest.iterdir()}
     files["arc-panel"] = BIN / "arc-panel"
     # the preview: live metrics, and graphs with a seeded history (the player starts them empty)
-    out = docker("./arc-panel check b && ./arc-panel run --bundle b --once once.jpg --graphs 7", files, ["once.jpg"], preview.parent / ".chk")
-    lines = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
     preview.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=preview.parent) as tmp:
+        out = docker("./arc-panel check b && ./arc-panel run --bundle b --once once.jpg --graphs 7",
+                     files, ["once.jpg"], Path(tmp))
+        raw = (Path(tmp) / "once.jpg").read_bytes()
+    lines = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
     head = (dest / "panel.bin").read_bytes()[:32]
     px, rot, fw, fh = head[17], *struct.unpack_from("<H", head, 18), *struct.unpack_from("<HH", head, 28)
     if px:  # a raw frame (RGB565) back to a landscape JPEG for the preview
-        raw = (preview.parent / ".chk" / "once.jpg").read_bytes()
         rgb = bytearray()
         for (v,) in struct.iter_unpack("<H" if PIXELS[px] == "rgb565le" else ">H", raw):
             rgb += bytes(((v >> 11) * 255 // 31, (v >> 5 & 63) * 255 // 63, (v & 31) * 255 // 31))
         im = Image.frombytes("RGB", (fw, fh), bytes(rgb)).transpose(Image.Transpose.ROTATE_270 if rot == 270 else Image.Transpose.ROTATE_90)
         im.save(preview, quality=90)
-        (preview.parent / ".chk" / "once.jpg").unlink()
         lines[1]["bytes"] = len(raw)
     else:
-        shutil.move(preview.parent / ".chk" / "once.jpg", preview)
-    shutil.rmtree(preview.parent / ".chk")
+        preview.write_bytes(raw)
     res = {**lines[0], "preview_bytes": lines[1]["bytes"]}
     if not res["ok"]:
         raise ThemeError(f"worst-case frame {res['worst_frame']} B exceeds {MAX_FRAME} B")
@@ -1347,15 +1371,15 @@ def build_lights(theme: dict, dest: Path, folder: Path) -> dict:
     L = theme["lights"]
     zones, leds = L.get("zones", 4), L.get("leds", 40)
     dest.mkdir(parents=True)
+    for key, (lo, hi) in PLAYER_LIMITS.items():
+        v = {"zones": zones, "leds": leds}[key]
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise ThemeError(f"lights: {key} must be an integer in {lo}..{hi} (what arc-lights plays), not {v!r}")
     if L["kind"] == "off":
         (dest / "lights.bin").write_bytes(b"ARCL" + struct.pack("<HHBBHI", 1, 0, zones, 1, leds, 0))
         return {"kind": "off", "zones": zones, "leds": leds}
     if L["kind"] != "baked":
         raise ThemeError(f"lights kind {L['kind']!r}")
-    for key, (lo, hi) in PLAYER_LIMITS.items():
-        v = {"zones": zones, "leds": leds}[key]
-        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
-            raise ThemeError(f"lights: {key} must be an integer in {lo}..{hi} (what arc-lights plays), not {v!r}")
     fps = L.get("fps")
     if (isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 1 <= fps <= 100
             or abs(fps * 100 - round(fps * 100)) > 1e-6):
@@ -1400,6 +1424,8 @@ def main(argv: list[str]) -> int:
     theme, base = load_theme(tfile)
     theme = resolve_vars(theme)
     name = tfile.parent.name
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", name):
+        raise ThemeError(f"invalid profile name {name!r}: use letters, digits, _ and non-leading . or -")
     cache = a.cache
     cache.mkdir(parents=True, exist_ok=True)
     stage = a.out / f".{name}.tmp"
@@ -1423,7 +1449,13 @@ def main(argv: list[str]) -> int:
         shutil.rmtree(final)
     stage.rename(final)
     esc = lambda p: str(p).replace(" ", "\\ ")
-    rule = f"{esc(final / 'manifest.json')}: " + " ".join(esc(p) for p in sorted(INPUTS)) + "\n"
+    target = esc(final / "manifest.json")
+    # An older theme of the same name in another collection still needs a rebuild.
+    rule = (f"ifneq ($(realpath $(THEMES)/{name}/theme.toml),{tfile})\n"
+            f".PHONY: force-profile\n{target}: force-profile\nelse\n")
+    rule += f"{target}: " + " ".join(esc(p) for p in sorted(INPUTS)) + "\n"
+    # Like gcc -MP: let make regenerate the rule after an asset is renamed.
+    rule += "".join(f"{esc(p)}:\n" for p in sorted(INPUTS)) + "endif\n"
     (a.out / f".{name}.d").write_text(rule)
     print(json.dumps(manifest, indent=1))
     return 0

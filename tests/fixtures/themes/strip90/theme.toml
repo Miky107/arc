@@ -30,7 +30,7 @@ tiny = { file = "DejaVuSans.ttf", size = 14 }
 kind = "video"
 x = 0
 width = 160
-source = "clip.mkv"
+source = "../full/clip.mkv"
 start = 0
 duration = 1
 filter = "scale=160:142:flags=lanczos,format=rgb24"

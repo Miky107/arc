@@ -12,7 +12,7 @@ rotation = 270
 kind = "video"
 x = 0
 width = 172
-source = "clip.mkv"
+source = "../full/clip.mkv"
 start = 0
 duration = 1
 filter = "scale=172:142:flags=lanczos,format=rgb24"

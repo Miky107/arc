@@ -37,7 +37,7 @@ fi
 # show what it showed with this one (lights-same-frames-as-reference).
 mkdir -p "$here/build/test/ref"
 git -C "$here" show 2fc9f8b:lights/arc-lights.c > "$here/build/test/ref/arc-lights.c"
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel build/test/profiles/duo/strip build/test/profiles/off build/test/profiles/marks/panel build/test/profiles/rise/panel build/test/profiles/orbit/panel |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel tools/arc-swap.c lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel build/test/profiles/duo/strip build/test/profiles/off build/test/profiles/marks/panel build/test/profiles/rise/panel build/test/profiles/orbit/panel |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
@@ -102,6 +102,13 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   else echo "FAIL load-refuses-malformed-orbit $(grep CASE fzo.err | tail -1 | cut -c6-): $(grep -m1 -E "ERROR: AddressSanitizer|runtime error" fzo.err | sed "s/^.*ERROR: //;s/ on address.*//")"; fi
   export PP=/w/pp; run python3 tests/inv/panel_tty.py /w/arc-panel $S /w/arc-panel-asan full dim
   export REF_LIGHTS=/w/arc-lights-ref; run python3 tests/inv/lights_props.py /w/arc-lights /w/build/test/profiles/full/lights/lights.bin /w/late.so /w/build/test/profiles/aurora/lights/lights.bin
+  gcc $F -o arc-swap tools/arc-swap.c
+  mkdir staging && touch staging/old
+  ./arc-swap staging live && mkdir staging && touch staging/new
+  if ./arc-swap staging live && test -f live/new && test -f staging/old &&
+     ! ./arc-swap missing live 2>/dev/null && test -f live/new; then
+    echo "PASS deploy-exchange first install, exchange and failed install preserve a complete profile"
+  else echo "FAIL deploy-exchange"; fi
   run sh tests/inv/arctl_props.sh arc/arctl full dim
 ' | tee -a "$out"
 # the player is shipped against musl: its own formatting and parsing are also checked against musl
