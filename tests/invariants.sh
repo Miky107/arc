@@ -63,11 +63,8 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
     ./pp anim $T 2>/dev/null | grep -E "^(PASS|FAIL)" | sed "s/^\(PASS\|FAIL\) anim-splice/\1 anim-splice-$t/" || true
     ./pp size $T -$t 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true
   done
-  # a profile'"'"'s strip bundle is a panel bundle for the strip: the same checks, its frame budget at the strip'"'"'s size
-  T=build/test/profiles/duo/strip
-  ./pp jpeg $T 2>/dev/null | grep -E "^(PASS|FAIL) jpeg-stats" | sed "s/^\(PASS\|FAIL\) \(jpeg-stats[a-z-]*\)/\1 \2-duo-strip/" || true
-  ./pp anim $T 2>/dev/null | grep -E "^(PASS|FAIL)" | sed "s/^\(PASS\|FAIL\) anim-splice/\1 anim-splice-duo-strip/" || true
-  ./pp size $T -duo-strip 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true
+  # a profile'"'"'s strip bundle, for the strip as arc has it: bare little-endian RGB565 frames
+  export VIDEO_BUNDLE=build/test/profiles/strip90/panel; run python3 tests/inv/raw_props.py /w/arc-panel build/test/profiles/duo/strip
   run ./pp orient build/test/profiles/strip90/panel -strip90 188,23,ff2020 180,126,2020ff
   run ./pp orient build/test/profiles/strip270/panel -strip270 200,23,ff2020 192,126,2020ff
   run ./pp orient build/test/profiles/left/panel -left 28,23,ff2020 20,126,2020ff

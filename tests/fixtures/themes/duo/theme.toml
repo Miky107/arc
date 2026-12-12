@@ -1,13 +1,16 @@
 # Test fixture: full's panel and lights, plus a design for a second screen, the
 # 428x142 strip ([strip]: the shape of [panel], built by the same builder into
-# <profile>/strip). Its panel/ and lights/ must be byte-identical to full's; the
-# strip is a clock at a low frame rate with a short video beside it.
+# <profile>/strip). Its panel/ and lights/ must be byte-identical to full's.
+# The strip takes bare little-endian RGB565 frames (pixels = "rgb565le", as
+# seen on arc), so its design is stats regions only: a still name, a clock and a
+# bar at 1 fps. Landmarks for the raw-frame invariant (tests/inv/raw_props.py),
+# off-centre so a flip or a byte swap shows: a red rect at (8..48, 8..38) and a
+# blue bar at (8.., 120..132), drawn by the player (disk 48.3% -> 28 px).
 extends = "../full/theme.toml"
 
 [strip]
-fps = 4
+fps = 1
 brightness = 60
-quality = 85
 size = [428, 142]
 font_dir = "../../fonts"
 
@@ -17,59 +20,48 @@ usb = "33c3:7792"
 reports = [428, 142]
 framebuffer = [142, 428]
 rotation = 90
+pixels = "rgb565le"
 
 [strip.fonts]
-clock = { file = "Fredoka.ttf", size = 72, weight = 500, tabular = true }
-small = { file = "DejaVuSans.ttf", size = 16 }
-
-[[strip.regions]]
-kind = "video"
-x = 0
-width = 112
-source = "clip.mkv"
-start = 0
-duration = 1
-filter = "scale=112:142:flags=lanczos,format=rgb24"
-intermediate_q = 4
+name = { file = "Fredoka.ttf", size = 40, weight = 500 }
+clock = { file = "Fredoka.ttf", size = 30, weight = 500, tabular = true }
 
 [[strip.regions]]
 kind = "stats"
-x = 112
-width = 316
-gradient = ["#0a1020", "#1a0c18"]
+x = 0
+width = 428
+gradient = ["#14181f", "#14181f"]
 
 [[strip.static]]
-region = 1
-kind = "line"
-from = [16, 104]
-to = [300, 104]
-color = "#2a3550"
+region = 0
+kind = "rect"
+at = [8, 8]
+size = [40, 30]
+color = "#ff2020"
+
+[[strip.static]]
+region = 0
+kind = "text"
+text = "ARC DUO"
+font = "name"
+at = [214, 60]
+anchor = "mm"
+color = "#9aa6b8"
 
 [[strip.widgets]]
-region = 1
+region = 0
 kind = "text"
 metric = "clock"
 format = "%H:%M"
 font = "clock"
-at = [158, 58]
+at = [360, 120]
 anchor = "mm"
-color = "#d6e4f8"
+color = "#6f7a8c"
 
 [[strip.widgets]]
-region = 1
-kind = "text"
-metric = "date"
-format = "%a %-d %b"
-font = "small"
-at = [16, 128]
-anchor = "ls"
-color = "#80b0e8"
-
-[[strip.widgets]]
-region = 1
+region = 0
 kind = "bar"
-metric = "cpu"
-at = [200, 116]
-size = [100, 12]
-colors = ["#80b0e8", "#ff5a78"]
-track = "#1a243c"
+metric = "disk"
+at = [8, 120]
+size = [60, 12]
+colors = ["#2020ff", "#2020ff"]

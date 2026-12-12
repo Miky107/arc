@@ -24,7 +24,7 @@ class Panel:
     """A fake panel on a pty master: parses what arc-panel writes, optionally answers device info."""
 
     def __init__(self, answer=True, answer_delay=0.0, on_info=None, size=(2400, 1080), on=True, answer_after_restart=True,
-                 ignore_off=False, no_display_key=False, off_needs=None):
+                 ignore_off=False, no_display_key=False, off_needs=None, raw=0):
         self.master, self.slave = pty.openpty()
         tty.setraw(self.slave)
         self.path = os.ttyname(self.slave)
@@ -32,6 +32,7 @@ class Panel:
         self.size, self.on, self.answer_after_restart = size, on, answer_after_restart
         self.ignore_off, self.no_display_key = ignore_off, no_display_key  # firmware unlike fw 3.4: 0x14 ignored; info without diplay_on
         self.off_needs, self.live, self.framed = off_needs, False, False  # off_needs "live" / "frame": 0x14 taken only then
+        self.raw = raw  # a raw-pixel screen: a frame is exactly raw bytes, no length, no checksum
         self.events = []  # (time, kind, detail)
         self.jpegs, self.last_jpeg = [], b""  # the first few images and the latest, for decoding
         self.buf = b""
@@ -90,6 +91,13 @@ class Panel:
                     self.events.append((now, "abort", None)); b = b[4:]
                 else:
                     break
+            elif self.raw:
+                if len(b) < self.raw:
+                    break
+                self.events.append((now, "img", (self.raw, True)))
+                self.framed = self.framed or self.live
+                self.last_jpeg = bytes(b[:self.raw])
+                b = b[self.raw:]
             else:
                 if len(b) < 4:
                     break
@@ -542,6 +550,12 @@ if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
             args += ["--port", x]
         return subprocess.Popen(args + list(extra), stderr=subprocess.PIPE, text=True)
 
+    RAW = 142 * 428 * 2  # duo's strip: rgb565le, framebuffer 142x428
+
+    def raw_ok(f):  # the size, and the red landmark rect at landscape (28, 23): framebuffer row 28, column 141 - 23
+        i = 2 * (28 * 142 + 141 - 23)
+        return len(f) == RAW and f[i:i + 2] == struct.pack("<H", (255 >> 3) << 11 | (32 >> 2) << 5 | 32 >> 3)
+
     def held(path):
         try:
             fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
@@ -556,13 +570,13 @@ if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
             os.close(fd)
 
     use(A)  # full: no strip design
-    q = Panel(size=(428, 142), ignore_off=True)  # as the strip on arc: device info says display on after 0x14
+    q = Panel(size=(428, 142), ignore_off=True, raw=RAW)  # as the strip on arc: raw frames; display on after 0x14
     proc = strip_player(q.path)
     time.sleep(1.5)
     idle = (proc.poll() is None, len(q.events), held(q.path))
     use("duo"); proc.send_signal(signal.SIGHUP)
     came = q.wait_for(lambda p: images(p) >= 3, 15)
-    sizes = decoded([q.last_jpeg]) if "decoded" in globals() else ["142 428 0"]
+    sizes = raw_ok(q.last_jpeg)
     n = len(q.events); proc.send_signal(signal.SIGHUP); time.sleep(1)  # the same profile again: reloaded, frames go on
     again = images(q) > 0 and len(q.events) > n
     use(A); proc.send_signal(signal.SIGHUP)
@@ -577,15 +591,15 @@ if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
     rc = stop(proc)
     q.finish()
     err = proc.stderr.read()
-    ok = (idle == (True, 0, False) and came and sizes == ["142 428 0"] and again and "reloaded " in err
+    ok = (idle == (True, 0, False) and came and sizes and again and "reloaded " in err
           and released == (True, [("abort", None), ("ctl", 0x14)], True, False, True) and back and rc == 0
           and "no bundle at" in err and "screen released after" in err)
     prop("strip-player-optional", ok,
-         f"no strip design: running, writes, port held {idle} (want True, 0, False); SIGHUP onto duo: frames {came}, decoded {sizes}; "
+         f"no strip design: running, writes, port held {idle} (want True, 0, False); SIGHUP onto duo: frames {came}, raw 142x428 rgb565le with the landmark {sizes}; "
          f"SIGHUP again: reloaded {'reloaded ' in err} and frames kept flowing {again}; onto {A}: 0x14 sent, last writes, quiet, port held, running "
          f"{released} (want True, abort then 0x14, True, False, True); onto duo again: frames {back}; exit {rc}")
 
-    q = Panel(size=(428, 142))  # a stop while it waits for a design
+    q = Panel(size=(428, 142), raw=RAW)  # a stop while it waits for a design
     use(A); proc = strip_player(q.path); time.sleep(1)
     t0 = time.monotonic(); rc = stop(proc, timeout=5); el = time.monotonic() - t0
     q.finish()
@@ -593,7 +607,7 @@ if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
 
     # both players: each drives its own screen, found by the size it reports, and leaves the other's alone
     use("duo")
-    a, b = Panel(), Panel(size=(428, 142))
+    a, b = Panel(), Panel(size=(428, 142), raw=RAW)
     ps = strip_player(a.path, b.path)  # tries the 6.67-inch screen first: it answers 2400x1080, not the strip's size
     b_came = b.wait_for(lambda p: images(p) >= 3, 15)
     a_before = sorted({k for _, k, _ in a.events}), [d[0] for _, k, d in a.events if k == "ctl"]
@@ -608,12 +622,12 @@ if os.path.isdir(f"{SHARE}/profiles/duo/strip"):
     rc_a, rc_s = stop(pa), stop(ps)
     a.finish(); b.finish()
     ea, es = pa.stderr.read(), ps.stderr.read()
-    sz = decoded([b.last_jpeg]) if "decoded" in globals() else ["142 428 0"]
+    sz = raw_ok(b.last_jpeg)
     last = lambda p: next((d[0] for _, k, d in reversed(p.events) if k == "ctl" and d[0] != 0x06), None)
     prop("two-players-own-screens", b_came and a_came and a_before == (["clear", "ctl"], [0x06]) and "driven by a player" in ea
-         and flowing and b14 == 0 and "reloaded " in ea and "reloaded " in es and sz == ["142 428 0"] and rc_a == 0 and rc_s == 0
+         and flowing and b14 == 0 and "reloaded " in ea and "reloaded " in es and sz and rc_a == 0 and rc_s == 0
          and last(a) == 0x14 and last(b) == 0x14,
-         f"strip player given both ports: strip frames {b_came} (decoded {sz}); the 6.67-inch screen got only {a_before} from it (want the clear "
+         f"strip player given both ports: strip frames {b_came} (raw with the landmark {sz}); the 6.67-inch screen got only {a_before} from it (want the clear "
          f"sequence and device info); panel player: frames {a_came}, left the strip alone {'driven by a player' in ea}; both reloaded on SIGHUP "
          f"{'reloaded ' in ea and 'reloaded ' in es}, frames kept flowing {flowing}; 0x14 on the strip while driven {b14}; "
          f"exits {rc_a}, {rc_s}; last control on each {last(a)}, {last(b)} (want 20)")

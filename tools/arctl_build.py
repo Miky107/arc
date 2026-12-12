@@ -189,7 +189,10 @@ def gradient(w: int, h: int, top, bottom) -> Image.Image:
 # HONGTAI 6.67" panel. The player finds the screen by its USB id and the size
 # it reports, and shows the landscape (framebuffer height x width) rotated.
 DEVICE_DEFAULTS = {"port": "hongtai-cdc", "usb": "33c3:7792", "reports": [2400, 1080],
-                   "framebuffer": [1080, 2400], "rotation": 90}
+                   "framebuffer": [1080, 2400], "rotation": 90, "pixels": "jpeg"}
+# what a frame is (arc-panel's PX_*): JPEG in the length and checksum envelope, or the
+# bare framebuffer as RGB565 (the 428x142 strip: little-endian, seen on arc)
+PIXELS = ["jpeg", "rgb565be", "rgb565le"]
 
 
 def panel_device(panel: dict) -> dict:
@@ -209,8 +212,13 @@ def panel_device(panel: dict) -> dict:
         raise ThemeError(f"[panel.device] framebuffer {d['framebuffer']}: width and height 1..{FB_MAX}")
     if d["rotation"] not in (90, 270):
         raise ThemeError(f"[panel.device] rotation {d['rotation']!r}: 90 or 270")
+    if d["pixels"] not in PIXELS:
+        raise ThemeError(f"[panel.device] pixels {d['pixels']!r}: one of {PIXELS}")
+    if d["pixels"] != "jpeg" and fw * fh * 2 > MAX_FRAME:
+        raise ThemeError(f"[panel.device] framebuffer {d['framebuffer']} as {d['pixels']}: {fw * fh * 2} B a frame, over {MAX_FRAME}")
     vid, pid = (int(x, 16) for x in d["usb"].split(":"))
-    d["record"] = struct.pack("<BBHHHHHHH", DISPLAY_PORTS.index(d["port"]), 0, d["rotation"], vid, pid, rw, rh, fw, fh)
+    d["record"] = struct.pack("<BBHHHHHHH", DISPLAY_PORTS.index(d["port"]), PIXELS.index(d["pixels"]), d["rotation"],
+                              vid, pid, rw, rh, fw, fh)
     d["landscape"] = (fh, fw)
     return d
 
@@ -681,6 +689,8 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     dest.mkdir(parents=True)
     region_recs = []
     for i, r in enumerate(regions):
+        if r["kind"] == "video" and dev["pixels"] != "jpeg":
+            raise ThemeError(f"region {i}: a {dev['pixels']} screen takes stats regions only (no video)")
         if r["kind"] == "video":
             strips = bake_video(r, i, fps, quality, base, cache, dev, fb_rows[i])
             name = f"strips{i}.bin"
@@ -787,7 +797,19 @@ def check_panel(dest: Path, preview: Path) -> dict:
     out = docker("./arc-panel check b && ./arc-panel run --bundle b --once once.jpg --graphs 7", files, ["once.jpg"], preview.parent / ".chk")
     lines = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
     preview.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(preview.parent / ".chk" / "once.jpg", preview)
+    head = (dest / "panel.bin").read_bytes()[:32]
+    px, rot, fw, fh = head[17], *struct.unpack_from("<H", head, 18), *struct.unpack_from("<HH", head, 28)
+    if px:  # a raw frame (RGB565) back to a landscape JPEG for the preview
+        raw = (preview.parent / ".chk" / "once.jpg").read_bytes()
+        rgb = bytearray()
+        for (v,) in struct.iter_unpack("<H" if PIXELS[px] == "rgb565le" else ">H", raw):
+            rgb += bytes(((v >> 11) * 255 // 31, (v >> 5 & 63) * 255 // 63, (v & 31) * 255 // 31))
+        im = Image.frombytes("RGB", (fw, fh), bytes(rgb)).transpose(Image.Transpose.ROTATE_270 if rot == 270 else Image.Transpose.ROTATE_90)
+        im.save(preview, quality=90)
+        (preview.parent / ".chk" / "once.jpg").unlink()
+        lines[1]["bytes"] = len(raw)
+    else:
+        shutil.move(preview.parent / ".chk" / "once.jpg", preview)
     shutil.rmtree(preview.parent / ".chk")
     res = {**lines[0], "preview_bytes": lines[1]["bytes"]}
     if not res["ok"]:

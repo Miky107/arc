@@ -93,6 +93,8 @@ usb = "33c3:7792"           # vendor:product of the ttyACM ports to try
 reports = [2400, 1080]      # the width and height the screen answers in device info (0x06)
 framebuffer = [1080, 2400]  # width x height of the JPEG it takes
 rotation = 90               # 90: landscape x is framebuffer row x, y is column W-1-y; 270: row H-1-x, column y
+pixels = "jpeg"             # what a frame is: "jpeg" (length, JPEG, checksum), or the bare
+                            # framebuffer as RGB565, "rgb565le" or "rgb565be" (stats regions only)
 ```
 
 The landscape is the framebuffer turned, so `size` is `[framebuffer height,
@@ -110,31 +112,36 @@ A theme may design a second screen, such as arc's 428x142 strip, in a
 `sources`) and its own `[strip.device]`. The builder hands the table to the
 same panel builder, unchanged, and writes an ordinary panel bundle to
 `<profile>/strip` (its preview is `.previews/<name>.strip.jpg`); `arc-panel
-check` sizes its worst frame like the panel's. A theme without `[strip]`
+check` sizes its worst frame like the panel's. arc's strip
+(`TXW813-NV3007-2.99inch-hor`) does not decode JPEG: it takes the bare
+framebuffer as little-endian RGB565 (`pixels = "rgb565le"`, 121 552 B a frame,
+seen on arc), so its design has stats regions only (backgrounds, statics,
+widgets; no video), drawn as for the panel and packed instead of encoded. A theme without `[strip]`
 builds exactly as before: no `strip/`, the same bytes. Chosen over a list of
 screens or a `[panel.strip]` sub-table because it needs no new code path in
 the builder or the player: a strip bundle is a panel bundle for another
 device. Rules: `[strip.device]` is required (the default device is the 6.67"
 panel), and it must not report the panel's size on the panel's USB id, since
 each player finds its screen by that size. A child theme inherits its parent's
-strip; `strip = false` drops it. A clock at a low frame rate is enough:
+strip; `strip = false` drops it. A still name at 1 frame a second is enough:
 
 ```toml
 [strip]
-fps = 2
+fps = 1
 size = [428, 142]
 font_dir = "fonts"
-fonts = { clock = { file = "Fredoka.ttf", size = 72, weight = 500, tabular = true } }
-regions = [{ kind = "stats", x = 0, width = 428, gradient = ["#0a1020", "#1a0c18"] }]
-widgets = [{ region = 0, kind = "text", metric = "clock", format = "%H:%M", font = "clock",
-             at = [214, 71], anchor = "mm", color = "#d6e4f8" }]
+fonts = { name = { file = "Michroma-Regular.ttf", size = 34 } }
+regions = [{ kind = "stats", x = 0, width = 428, gradient = ["#15181d", "#15181d"] }]
+static = [{ region = 0, kind = "text", text = "WINTER ARC", font = "name", at = [214, 71],
+            anchor = "mm", color = "#8d9aab" }]
 
 [strip.device]
 port = "hongtai-cdc"
 usb = "33c3:7792"
 reports = [428, 142]
 framebuffer = [142, 428]
-rotation = 90
+rotation = 90          # arc's strip: the picture turned clockwise into the buffer (seen on arc)
+pixels = "rgb565le"
 ```
 
 On arc, `arc-strip.service` (a user unit, a second `arc-panel` with `--bundle

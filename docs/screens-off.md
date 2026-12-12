@@ -82,14 +82,19 @@ is used only by `run`, to pick the screen its bundle names.
   black and stayed black while device info still said `diplay_on: true`. So the
   flag does not report the strip's display state, and the off results above,
   judged by it, say nothing about what the strip showed.
-- **Pixel format (open).** Driven with arc's JPEG frames (a strip90-like
-  bundle, 8.6 KB frames) the strip showed coloured static, not the design.
-  The vendor app treats every model whose string contains `2.99` as
-  "SPI-class", which takes a bare big-endian RGB565 frame (no length, no
-  checksum) instead of JPEG (kechie/hongtai-panel, `protocol.py`, from the
-  app's `checkIsSPI`; untested on hardware there). Our strip is
-  `TXW813-NV3007-2.99inch-hor`. Frame-only experiments decide it before the
-  strip player can show a design.
+- **Pixel format.** Driven with arc's JPEG frames (a strip90-like bundle,
+  8.6 KB frames) the strip showed coloured static, not the design. The vendor
+  app treats every model whose string contains `2.99` as "SPI-class", which
+  takes a bare RGB565 frame (no length, no checksum) instead of JPEG
+  (kechie/hongtai-panel, `protocol.py`, from the app's `checkIsSPI`; untested
+  on hardware there). Our strip is `TXW813-NV3007-2.99inch-hor`. Frame-only
+  experiments on arc (2026-12-11, 0x11 and frames only): a 142x428 RGB565 frame
+  without envelope shows a clean picture, turned 90 degrees as the JPEG
+  framebuffer is; its colours are little-endian (sent big-endian, red, green,
+  blue and yellow showed blue, red, green and pink/magenta, exactly the bytes
+  read the other way); the landscape picture turned clockwise into the buffer
+  reads upright (landscape x is buffer row x, y is column 141 - y). Hence
+  `pixels = "rgb565le"`, framebuffer `[142, 428]`, `rotation = 90`.
 - **ModemManager** ran on arc. The screens call themselves CDC modems (AT
   commands), so it would probe each one as it appears; the udev rule sets
   `ID_MM_DEVICE_IGNORE=1` for the USB id.
@@ -189,7 +194,8 @@ everything):
   a player's idle step draws nothing on it.
 - `strip-player-optional`, `strip-player-stops-while-idle`: with no strip
   design the strip player writes nothing and holds no port; a SIGHUP onto one
-  drives the strip (frames decode as 142x428), another SIGHUP reloads it, a
+  drives the strip (raw 142x428 little-endian frames, the landmark where
+  rotation 90 puts it), another SIGHUP reloads it, a
   SIGHUP onto a profile without one ends with abort and `0x14`, releases the
   port and stays quiet; back onto one, it drives again; SIGTERM while it waits
   ends it at once.
@@ -224,8 +230,7 @@ everything):
 
 Only on the device:
 
-- the strip's pixel format and orientation (above), and so whether the strip
-  player shows a design at all; its RSS and CPU on arc;
+- a design played by arc-strip on the real strip, and its RSS and CPU on arc;
 - whether the panel takes step 1 seconds after it enumerates;
 - that `arc-screen-off@.service` starts early enough at boot, and the ordering
   at a real poweroff (`journalctl -b -1 -u arc-screens-off` shows the step);

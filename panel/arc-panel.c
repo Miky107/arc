@@ -15,6 +15,11 @@
  * frame; animation strips go from their file to the panel by sendfile. Stats strips are
  * encoded by jpegenc.h, which gives libjpeg-turbo's bytes for this setting.
  *
+ * A raw-pixel screen (the device's pixels: rgb565be or rgb565le; the 428x142
+ * strip takes bare little-endian RGB565) gets the framebuffer itself, 2 bytes a
+ * pixel, without the length and checksum: stats regions only, each band drawn
+ * as for JPEG and packed instead of encoded.
+ *
  *   arc-panel run   [--bundle DIR] [--port P]... [--once OUT.jpg [--metrics V,..] [--graphs SEED]]
  *                   [--keep-on-exit] [--keep-others] [--other P]... [--lock FILE] [--optional]
  *   arc-panel check  DIR            worst-case frame size against the 260 KB budget
@@ -295,8 +300,9 @@ struct region {
  * fb_w x fb_h, showing the landscape (fb_h x fb_w) rotated 90 degrees cw
  * (landscape x = framebuffer row, y = column fb_w-1-y) or 270 (x = row
  * fb_h-1-x, y = column y). */
+enum { PX_JPEG, PX_RGB565BE, PX_RGB565LE, PX_COUNT };
 struct device {
-    uint8_t port, rot270;
+    uint8_t port, rot270, pixels; /* pixels: what a frame is (PX_*): JPEG in the length and checksum envelope, or bare RGB565 */
     uint16_t vid, pid, rep_w, rep_h, fb_w, fb_h;
 };
 #define DEVICE_REC 16
@@ -549,11 +555,12 @@ static int load_bundle(const char *path, struct bundle *b) {
     if (end - q < DEVICE_REC) { fail("truncated", "panel.bin"); goto out; }
     struct device *d = &b->dev;
     uint16_t rot;
-    RD(d->port, q, 1); q++; RD(rot, q, 2); RD(d->vid, q, 2); RD(d->pid, q, 2);
+    RD(d->port, q, 1); RD(d->pixels, q, 1); RD(rot, q, 2); RD(d->vid, q, 2); RD(d->pid, q, 2);
     RD(d->rep_w, q, 2); RD(d->rep_h, q, 2); RD(d->fb_w, q, 2); RD(d->fb_h, q, 2);
     d->rot270 = rot == 270;
-    if (d->port >= N_DISPLAY_PORTS || (rot != 90 && rot != 270) || !d->fb_w || !d->fb_h || d->fb_w > FB_MAX || d->fb_h > FB_MAX
+    if (d->port >= N_DISPLAY_PORTS || d->pixels >= PX_COUNT || (rot != 90 && rot != 270) || !d->fb_w || !d->fb_h || d->fb_w > FB_MAX || d->fb_h > FB_MAX
         || lw != d->fb_h || lh != d->fb_w) { fail("bad device (port, rotation 90 or 270, framebuffer up to 2400x2400 matching the landscape)", NULL); goto out; }
+    if (d->pixels != PX_JPEG && (size_t)d->fb_w * d->fb_h * 2 > MAX_FRAME) { fail("a raw frame is over the frame budget", NULL); goto out; }
     if (band_reserve((size_t)BAND * d->fb_w * 3)) { fail("out of memory", NULL); goto out; }
     b->lw = lw; b->lh = lh;
     b->nreg = nr; b->nwid = nw;
@@ -572,6 +579,7 @@ static int load_bundle(const char *path, struct bundle *b) {
         expect_x += r->w;
         r->start_row = r->fb_row / 16; r->rows = (r->w + 15) / 16;
         b->order[d->rot270 ? nr - 1 - i : i] = (uint8_t)i;
+        if (r->kind == R_ANIM && d->pixels != PX_JPEG) { fail("a raw-pixel screen takes stats regions only", NULL); goto out; }
         if (r->kind == R_ANIM) { if (load_strips(b, r, file)) goto out; }
         else if (r->kind == R_STATS) {
             char p[PATH_MAX];
@@ -661,7 +669,8 @@ static int load_bundle(const char *path, struct bundle *b) {
     }
     for (int i = 0; i < nr; i++)
         if (b->reg[i].kind == R_STATS) {
-            b->reg[i].scan = malloc(SCAN_CAP);
+            /* JPEG: the scan, up to the budget; raw: the region's pixels, 2 bytes each */
+            b->reg[i].scan = malloc(b->dev.pixels == PX_JPEG ? SCAN_CAP : (size_t)b->reg[i].w * b->dev.fb_w * 2);
             b->reg[i].bands = calloc(b->reg[i].rows, sizeof *b->reg[i].bands);
         }
     rc = 0;
@@ -1311,6 +1320,17 @@ static size_t splice_gap = 8192;   /* the tests also run it at 0, which takes th
 static unsigned long splice_moves; /* times that path was taken */
 static unsigned long bands_encoded; /* for the tests and the benchmark */
 
+/* n RGB888 pixels as RGB565 (5 bits red, 6 green, 5 blue, red in the top bits),
+ * big- or little-endian: what a raw-pixel screen takes (the 428x142 strip:
+ * little-endian, seen on arc). */
+static void pack565(unsigned char *out, const unsigned char *rgb, size_t n, int le) {
+    for (size_t i = 0; i < n; i++, rgb += 3, out += 2) {
+        unsigned v = (unsigned)(rgb[0] >> 3) << 11 | (unsigned)(rgb[1] >> 2) << 5 | rgb[2] >> 3;
+        out[!le] = (unsigned char)(v & 0xFF);
+        out[le] = (unsigned char)(v >> 8);
+    }
+}
+
 static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     struct region *r = &b->reg[ri];
     int nb = r->rows, fbw = b->dev.fb_w;
@@ -1335,6 +1355,26 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     int k0 = 0;
     while (k0 < nb && !dirty[k0]) k0++;
     if (k0 == nb) { r->dirty = 0; return 0; }
+    if (b->dev.pixels != PX_JPEG) { /* raw: each dirty band drawn and packed in place, no encoding */
+        for (int k = k0; k < nb; k++) {
+            if (!dirty[k]) continue;
+            int xa, xb, rows = band_cols(b, r, k, &xa, &xb);
+            size_t px = (size_t)rows * fbw;
+            if (pread(r->fd, band, px * 3, (off_t)k * BAND * fbw * 3) != (ssize_t)(px * 3)) return fail("background read", NULL);
+            for (int i = 0; i < b->nwid; i++) {
+                const struct widget *wd = &b->wid[i];
+                const struct placed *p = &placed[i];
+                if (wd->region != ri || p->hi <= xa || p->lo >= xb) continue;
+                draw_widget(b, xa, xb, wd, p);
+            }
+            pack565(r->scan + (size_t)k * BAND * fbw * 2, band, px, b->dev.pixels == PX_RGB565LE);
+            bands_encoded++;
+        }
+        r->scan_len = (size_t)r->w * fbw * 2;
+        r->cached = 1;
+        r->dirty = 0;
+        return 0;
+    }
     je_setup(&enc, b->quality);
     /* old band j now sits at bands[j].off + delta; nextc[k]: the first band after k still to be copied */
     size_t old_len = r->cached ? r->scan_len : 0, start = r->cached ? r->bands[k0].off : 0;
@@ -1396,6 +1436,12 @@ static int render_dirty(struct bundle *b, const struct metrics *m) {
 /* Finish a bundle after load: the header stats strips need (strips must carry the
  * same tables), first render, frame header with the full height. */
 static int prime(struct bundle *b, const struct metrics *m) {
+    if (b->dev.pixels != PX_JPEG) { /* raw: no header to set up */
+        for (int i = 0; i < b->nwid; i++) b->wid[i].shown[0] = 0;
+        detect_changes(b, m);
+        for (int i = 0; i < b->nreg; i++) b->reg[i].dirty |= b->reg[i].kind == R_STATS;
+        return render_dirty(b, m) ? -1 : 0;
+    }
     int stats = 0;
     for (int i = 0; i < b->nreg; i++) stats |= b->reg[i].kind == R_STATS;
     if (stats) {
@@ -1428,6 +1474,17 @@ static unsigned char sep[MAX_REGIONS][2];
 static unsigned char eoi[2] = {0xFF, 0xD9};
 
 static size_t assemble(struct bundle *b, struct piece *pc, int *cnt, uint32_t *sum) {
+    if (b->dev.pixels != PX_JPEG) { /* raw: the stats regions' pixels in framebuffer order, nothing between */
+        size_t len = 0;
+        int k = 0;
+        for (int i = 0; i < b->nreg; i++) {
+            struct region *r = &b->reg[b->order[i]];
+            pc[k++] = (struct piece){r->scan, r->scan_len, -1, 0};
+            len += r->scan_len;
+        }
+        *cnt = k; *sum = 0;
+        return len;
+    }
     size_t len = b->hdr_len;
     uint32_t s = b->hdr_sum;
     int k = 0;
@@ -1765,7 +1822,9 @@ static void hongtai_start(int brightness) {
 }
 
 /* A frame: 4-byte little-endian JPEG length, the JPEG, a 16-bit sum of every byte before it. */
+static int frame_raw; /* the bundle being played sends bare raw frames (set in run) */
 static void hongtai_frame(struct piece *pc, int cnt, size_t jlen, uint32_t sum) {
+    if (frame_raw) { emit(tty, pc + 1, cnt); return; } /* RGB565: no length, no checksum */
     static unsigned char lenb[4], ck[2];
     uint32_t jl = (uint32_t)jlen;
     memcpy(lenb, &jl, 4);
@@ -2042,6 +2101,11 @@ static size_t check_stats(struct bundle *b) {
 static int check(const char *dir) {
     static struct bundle b;
     if (load_bundle(dir, &b)) return 1;
+    if (b.dev.pixels != PX_JPEG) { /* raw: every frame is the framebuffer, 2 bytes a pixel (checked against the budget at load) */
+        char d1[24], d2[24];
+        tf_say(1, "{\"worst_frame\":", tf_u64(d1, (uint64_t)b.dev.fb_w * b.dev.fb_h * 2), ",\"budget\":", tf_u64(d2, MAX_FRAME), ",\"ok\":true}\n", NULL);
+        return 0;
+    }
     size_t stats = check_stats(&b); /* the largest stats strip over the worst-case candidates */
     if (!stats) return 1;
     size_t worst = 0, fixed = b.hdr_len + 2 + stats;
@@ -2306,6 +2370,7 @@ static int run(int argc, char **argv) {
         if (once) return write_once(b, once);
 
         const struct display_port *dp = &display_ports[b->dev.port];
+        frame_raw = b->dev.pixels != PX_JPEG; /* a reload keeps the device, so the format too */
         int lk = screens_lock(lock);
         dp->open(&b->dev, cand, ncand);
         /* idle screens: every other screen of this USB id that no player drives (with

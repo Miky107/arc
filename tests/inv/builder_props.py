@@ -166,7 +166,9 @@ panel = {"regions": []}
 if ab.strip_spec({"panel": panel}) is not None or ab.strip_spec({"panel": panel, "strip": False}) is not None:
     bad.append("a theme without [strip] (or with strip = false) has a strip")
 refused = {"no [strip.device]": {**stats}, "the panel's size on the panel's id": {**stats, "device": {**dev, "reports": [2400, 1080]}},
-           "an unknown device key": {**stats, "device": {**dev, "colour": 1}}, "a strip that is not a table": "yes", "an empty table": {}}
+           "an unknown device key": {**stats, "device": {**dev, "colour": 1}}, "a strip that is not a table": "yes", "an empty table": {},
+           "an unknown pixel format": {**stats, "device": {**dev, "pixels": "rgb565"}},
+           "a raw frame over the budget": {**stats, "device": {**dev, "reports": [480, 480], "framebuffer": [480, 480], "pixels": "rgb565le"}}}
 for what, st in refused.items():
     try:
         ab.strip_spec({"panel": panel, "strip": st})
@@ -195,7 +197,23 @@ try:  # the same table under [panel] and under [strip] bakes the same files
         bad.append(f"strip landscape {struct.unpack_from('<HH', a_['panel.bin'], 12)}")
 except ab.ThemeError as e:
     bad.append(f"stats-only strip refused: {e}")
-prop("builder-strip-schema", not bad, f"no [strip] (or strip = false): none; {len(refused)} malformed strips refused (no device, the panel's screen, ...), "
+try:  # a raw-pixel screen takes stats regions only (refused before any video is baked)
+    ab.build_strip({"panel": panel, "strip": {**stats, "device": {**dev, "pixels": "rgb565le"},
+                    "regions": [stats["regions"][0] | {"width": 272}, {"kind": "video", "x": 272, "width": 156, "source": "none.mkv"}]}},
+                   work, work / "s1", work, work / "s1.jpg")
+    bad.append("a video region on an rgb565le strip: accepted")
+except ab.ThemeError as e:
+    if "stats regions only" not in str(e):
+        bad.append(f"video on a raw strip refused for another reason: {e}")
+try:
+    st = ab.strip_spec({"panel": panel, "strip": {**stats, "device": {**dev, "pixels": "rgb565le"}}})
+    ab.build_panel({"panel": st}, work, work / "raw", work)
+    if (work / "raw" / "panel.bin").read_bytes()[17] != 2:
+        bad.append("rgb565le not recorded as pixels 2")
+except ab.ThemeError as e:
+    bad.append(f"a stats-only rgb565le strip refused: {e}")
+prop("builder-strip-schema", not bad, f"no [strip] (or strip = false): none; {len(refused)} malformed strips refused (no device, the panel's screen, an unknown pixel format, a raw frame over the budget, ...), "
+     f"a video region on a raw strip refused, a stats-only rgb565le strip records pixels 2, "
      f"the panel's size on another USB id accepted, a strip's error starts with [strip], the same table baked as [panel] and as [strip] gives the same bundle; "
      f"{'; '.join(bad[:3]) or 'all as expected'}")
 
