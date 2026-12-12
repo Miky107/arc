@@ -1445,7 +1445,7 @@ static int cmd_marks(const char *dir) {
 
 /* ---------------------------------------------------------------- orbit */
 
-static int is_orbit(const struct widget *w) { return w->head != 0xFF || w->follow != 0xFF; }
+static int is_orbit(const struct widget *w) { return w->type == W_RING || w->follow != 0xFF; }
 
 /* Rings with a head and the texts that follow them, at every value 0..100 and
  * none, against the README: nothing is drawn outside the ring's box (when the
@@ -1589,7 +1589,7 @@ static int cmd_orbit(const char *dir) {
     /* incremental re-encoding equals a full render */
     long steps = 0, bands_inc = 0, bands_full = 0;
     bad = walk_incremental(&b, &m, is_orbit, &steps, &bands_inc, &bands_full, first, sizeof first);
-    PROP("orbit-incremental", bad == 0, "%ld steps of a random walk (steps of up to 3, jumps, none, out of range) on every metric a ring head or a following text shows: re-encoding only the bands the change ranges mark gives the scan a full render gives (%ld bands encoded against %ld for full renders)%s%s",
+    PROP("orbit-incremental", bad == 0, "%ld steps of a random walk (steps of up to 3, jumps, none, out of range) on every metric a ring or a following text shows: re-encoding only the bands the change ranges mark gives the scan a full render gives (%ld bands encoded against %ld for full renders)%s%s",
          steps, bands_inc, bands_full, bad ? "; first: " : "", bad ? first : "");
     bundle_free(&b);
     return 0;

@@ -8,6 +8,7 @@
 #             mirrored to the head's left when it would cross the edge, its label with it
 #   temp:     the default gauge (start 135, sweep 270) with a head and a track
 #   net_down: a half circle counterclockwise from 6 o'clock (start 90, sweep -180), head only
+#   net_up:   a ring without a head in one colour (start 0, sweep 300)
 #   disk:     a turned value (font angle 14), then the same upright (the check's twin), and a
 #             static turned text; the clock in a font turned -30
 # The clip is full's (made by tests/fixtures/stage.sh).
@@ -145,6 +146,18 @@ start = 90
 sweep = -180
 colors = ["#7c6bd6", "#d7c6ff"]
 head = "moon.png"
+
+# a ring without a head, one colour: a change redraws only the arc between the values
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "net_up"
+center = [140, 900]
+radius = 70
+width = 8
+start = 0
+sweep = 300
+colors = ["#d7c6ff", "#d7c6ff"]
 
 [[panel.widgets]]
 region = 1

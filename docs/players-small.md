@@ -279,3 +279,42 @@ is under 1 kB) and 8 kB more file pages (the graph code). The CPU column does no
 encode bench shows: within one side the three runs spread from 3.15 to 6.77
 ms/s (another container was benchmarking at the same time). An earlier
 5 × 30 s run with the 1168-wide layout every 2 s gave the same RSS.
+
+## Ring heads, following texts, turned fonts, marks with prints (night, glacier)
+
+The astral chart (`night`: four rings with a planet as head, eight texts
+following them) and the expedition notebook (`glacier`: four marked bars of
+filled and outline prints, a turned stamp) against main c5442f5 with the
+themes before them. Docker linux/amd64 on the Mac, `bench/local.sh`, panel-pty,
+2 rounds × 30 s, medians; another worker's containers ran at the same time, so
+the CPU column is noisy (the same base gave 15.1 and 20.8 ms/s in two runs).
+
+| Run | base CPU ms/s | cand CPU ms/s | base RSS kB (anon + file) | cand RSS kB (anon + file) |
+|---|---|---|---|---|
+| night, old page → astral chart | 20.77 | 21.17 | 452 (328 + 124) | 620 (496 + 124) |
+| glacier, ice cards → notebook | 7.37 | 9.52 | 454 (330 + 124) | 610 (486 + 124) |
+| the old glacier on both players (1 round) | 5.35 | 5.16 | 456 (332 + 124) | 492 (368 + 124) |
+
+**Stats encode** (`bench/encode.sh c5442f5 600 3`, ms of CPU per simulated
+second): night 2.99 → 4.50, glacier 4.67 → 5.09.
+
+Reading it:
+- **The engine** costs 36 kB of RSS on an unchanged theme and no CPU: the
+  bundle struct, zeroed whole at load, grew by the rings' per-threshold x
+  ranges (800 B a ring), the heads' 101 centres (408 B a ring) and a baseline
+  per laid-out glyph (turned fonts), and the player keeps two bundles.
+- **The themes' content** is the rest: night loads 56 kB of ring thresholds
+  (four rings up to radius 450), 47 kB of planet sprites, and its starry sky
+  encodes to a larger stats scan (worst frame 177 035 B against 134 465);
+  glacier loads 38 kB of prints and 13 kB more glyphs (Caveat 84 and Special
+  Elite 150 against Inter).
+- **CPU.** A ring used to re-encode its whole box (night's net orbit: 57 of 86
+  bands) on every change of value. The first night build measured 15.1 → 21.4
+  ms/s that way. A ring now marks only the columns of the pixels whose
+  threshold lies between the old and the new value (each threshold's x range is
+  found once, at load), plus the head's box at both values, and its whole box
+  only when its colour changes (a ramp); the texts that follow it re-encode
+  their old and new extents. After that change night's player is level with
+  the old page. Glacier's +2 ms/s comes from its content: a textured page
+  (ruled lines and contours under the prints) costs more per band than flat
+  cards, and seven prints sit under each value change.

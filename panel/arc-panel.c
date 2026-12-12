@@ -252,7 +252,9 @@ struct glyph { uint32_t cp; int16_t adv, x0, y0; uint16_t w, h; const unsigned c
  * with bit 7 set, then cos and sin in Q14): each glyph's bitmap is turned about
  * its origin, and the pen runs along the turned baseline. */
 struct font { int present, turned; int16_t ascent, descent, cs, sn; int n; struct glyph *g; };
-struct ringmap { int r; const unsigned char *spans; };
+/* ext[t - 1]: the x range (box-relative, [lo, hi)) of the pixels whose threshold
+ * is t, found at load: a change of value redraws only the thresholds between. */
+struct ringmap { int r; const unsigned char *spans; int32_t ext[100][2]; };
 
 /* A history graph (panel.bin v6): the widget's box (x, y, w, h), line colour a
  * and fill colour b for its metric; optionally a second series (metric2, its
@@ -293,6 +295,7 @@ struct widget {
     char shown[KEY_MAX];  /* widget_key: last sampled text, or value as text, for change detection */
     char drawn[KEY_MAX];  /* the same, as encoded in the region's cached bands */
     int32_t dlo, dhi;     /* landscape x range it touched there */
+    int16_t dpct;         /* a ring: the value encoded there */
 };
 
 /* A bar drawn as marks (panel.bin v6, an optional section after the graphs, with
@@ -462,6 +465,7 @@ static int load_rings(struct bundle *b) {
         uint16_t r; RD(r, q, 2);
         size_t side = 2 * (size_t)r + 1;
         b->rings[i].r = r; b->rings[i].spans = q;
+        for (int t = 0; t < 100; t++) { b->rings[i].ext[t][0] = INT32_MAX; b->rings[i].ext[t][1] = INT32_MIN; }
         for (size_t y = 0; y < side; y++) { /* spans in order, inside the row */
             if (q >= end) return fail("truncated", "rings.bin");
             size_t ns = *q++, next = 0;
@@ -471,6 +475,13 @@ static int load_rings(struct bundle *b) {
                 RD(sx, q, 2); RD(sn, q, 2);
                 if (!sn || sx < next || sx + (size_t)sn > side) return fail("bad ring span", "rings.bin");
                 if (sn > (size_t)(end - q)) return fail("truncated", "rings.bin");
+                for (int x = 0; x < sn; x++) {
+                    int t = q[x];
+                    if (t < 1 || t > 100) continue; /* never drawn */
+                    int32_t *e = b->rings[i].ext[t - 1];
+                    if (sx + x < e[0]) e[0] = sx + x;
+                    if (sx + x + 1 > e[1]) e[1] = sx + x + 1;
+                }
                 q += sn; next = sx + (size_t)sn;
             }
         }
@@ -1328,7 +1339,9 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
             p->hx = h->c[p->pct][0] - sp->w / 2; p->hy = h->c[p->pct][1] - sp->h / 2;
             if (p->pct == 0 || p->hx < p->lo) p->lo = p->hx;
             if (p->pct == 0 || p->hx + sp->w > p->hi) p->hi = p->hx + sp->w;
-        }
+            p->clo = p->hx; p->chi = p->hx + sp->w;
+        } else p->clo = p->chi = 0;
+        return; /* clo..chi: the head; the arc's change is the thresholds between the old and the new value */
     } else if (w->type == W_BAR && w->marks != 0xFF) {
         struct mgeom g;
         p->pct = widget_pct(w, m);
@@ -1633,13 +1646,27 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
             lo[0] = lo[0] < lo[1] ? lo[0] : lo[1]; hi[0] = hi[0] > hi[1] ? hi[0] : hi[1];
             lo[1] = hi[1] = 0;
         }
+        if (w->type == W_RING && r->cached) { /* the arc: the pixels whose threshold lies between the values, or all of it when its colour changed */
+            const struct ringmap *rm = &b->rings[w->ref];
+            int a = w->dpct < placed[i].pct ? w->dpct : placed[i].pct, z = w->dpct < placed[i].pct ? placed[i].pct : w->dpct;
+            int x0 = w->x - rm->r, alo = INT32_MAX, ahi = INT32_MIN, k0, k1;
+            unsigned char ca[3], cz[3];
+            ramp(w, w->dpct, ca); ramp(w, placed[i].pct, cz);
+            if (a > 0 && memcmp(ca, cz, 3)) { alo = x0; ahi = x0 + 2 * rm->r + 1; }
+            else for (int t = a + 1; t <= z; t++)
+                if (rm->ext[t - 1][0] < rm->ext[t - 1][1]) {
+                    if (x0 + rm->ext[t - 1][0] < alo) alo = x0 + rm->ext[t - 1][0];
+                    if (x0 + rm->ext[t - 1][1] > ahi) ahi = x0 + rm->ext[t - 1][1];
+                }
+            if (alo < ahi) { bands_of(b, r, alo, ahi, &k0, &k1); memset(dirty + k0, 1, (size_t)(k1 - k0)); }
+        }
         for (int k = 0; k < 2; k++) {
             int k0, k1;
             bands_of(b, r, lo[k], hi[k], &k0, &k1);
             memset(dirty + k0, 1, (size_t)(k1 - k0));
         }
         memcpy(w->drawn, t, sizeof w->drawn);
-        w->dlo = placed[i].clo; w->dhi = placed[i].chi;
+        w->dlo = placed[i].clo; w->dhi = placed[i].chi; w->dpct = (int16_t)placed[i].pct;
     }
     int k0 = 0;
     while (k0 < nb && !dirty[k0]) k0++;
