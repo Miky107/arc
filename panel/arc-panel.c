@@ -270,6 +270,13 @@ struct graph {
     uint32_t gen;                         /* bumped on every change of hist: the widget's change key */
     double acc[2]; uint16_t nacc[2];      /* the period's sum and count of available values */
 };
+/* Widget records are 64 bytes; a field a kind does not use is 0 there, and two
+ * such fields carry options: a bar's valign byte is its direction (BAR_UP: it
+ * fills from the bottom up; 0: from the left), and a text's w and h are its
+ * travel (dx, dy): its anchor moves by dx p / 100, dy p / 100 (rounded toward
+ * zero) at its metric's percentage p, as a bar's level does. */
+#define BAR_UP 1
+#define KEY_MAX 56 /* a widget's change key: its text (at most 47 bytes) after a percentage */
 struct widget {
     uint8_t type, region, metric, ref, halign, valign;
     uint8_t marks;        /* a bar drawn as marks: its index in bundle.mk (0xFF: a filled bar) */
@@ -278,8 +285,8 @@ struct widget {
     int16_t lo, hi;
     char fmt[32], missing[8];
     char conv;            /* printf conversion of fmt: 'd' or 'f' (or 0 for strftime metrics) */
-    char shown[48];       /* last sampled text, or value as text, for change detection */
-    char drawn[48];       /* the same, as encoded in the region's cached bands */
+    char shown[KEY_MAX];  /* widget_key: last sampled text, or value as text, for change detection */
+    char drawn[KEY_MAX];  /* the same, as encoded in the region's cached bands */
     int32_t dlo, dhi;     /* landscape x range it touched there */
 };
 
@@ -708,12 +715,14 @@ static int load_bundle(const char *path, struct bundle *b) {
                 if (!tf_time_ok(w->fmt)) { fail("clock/date format: a conversion this player does not support (no widths, + or E/O)", w->fmt); goto out; }
             } else if ((w->conv = tf_num_conv(w->fmt)) < 0) { fail("widget format needs exactly one %[-+ #0][width<=99][.prec<=9]d or f", w->fmt); goto out; }
             if (!covered(&b->fonts[w->ref], w->missing)) { fail("missing text not covered", w->missing); goto out; }
+            if ((w->w || w->h) && (w->metric == M_CLOCK || w->metric == M_DATE)) { fail("a clock or date text does not travel", w->fmt); goto out; }
         } else if (w->type == W_RING) {
             if (w->ref >= MAX_RINGS || !b->rings[w->ref].spans) { fail("widget ring missing", NULL); goto out; }
             int r = b->rings[w->ref].r, rw = b->reg[w->region].w;
             if (w->x - r < 0 || w->x + r >= rw || w->y - r < 0 || w->y + r >= lh) { fail("ring outside region", NULL); goto out; }
         } else if (w->type == W_BAR) {
             if (w->x < 0 || w->y < 0 || w->x + w->w > b->reg[w->region].w || w->y + w->h > lh) { fail("bar outside region", NULL); goto out; }
+            if (w->valign > BAR_UP || (w->valign == BAR_UP && w->marks != 0xFF)) { fail("bad bar direction (up: filled bars only)", NULL); goto out; }
             if (w->marks != 0xFF) { /* every sprite within the box */
                 const struct marks *k = &b->mk[w->marks];
                 uint8_t ids[3] = {k->mark, k->last, k->head};
@@ -1170,8 +1179,10 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
         const struct font *f = &b->fonts[w->ref];
         int width = 0;
         for (const char *q = s; *q;) { const struct glyph *g = find_glyph(f, utf8_next(&q)); if (g) width += g->adv; }
-        int pen = w->halign == A_LEFT ? w->x : w->halign == A_MID ? w->x - width / 2 : w->x - width;
-        p->base = w->valign == V_ASC ? w->y + f->ascent : w->valign == V_MID ? w->y + (f->ascent - f->descent) / 2 : w->y;
+        int tx = w->x, ty = w->y;
+        if (w->w || w->h) { int pc = widget_pct(w, m); tx += w->w * pc / 100; ty += w->h * pc / 100; } /* travel */
+        int pen = w->halign == A_LEFT ? tx : w->halign == A_MID ? tx - width / 2 : tx - width;
+        p->base = w->valign == V_ASC ? ty + f->ascent : w->valign == V_MID ? ty + (f->ascent - f->descent) / 2 : ty;
         p->n = 0; p->lo = INT32_MAX; p->hi = INT32_MIN;
         for (const char *q = s; *q;) {
             const struct glyph *g = find_glyph(f, utf8_next(&q));
@@ -1193,6 +1204,12 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
         p->lo = w->x; p->hi = w->x + w->w;
         p->clo = g.hx - g.reach; p->chi = g.hx + g.hw + g.reach;
         return;
+    } else if (w->type == W_BAR && w->valign == BAR_UP) { /* rows base..y+h, every column while any row is filled */
+        p->pct = widget_pct(w, m);
+        ramp(w, p->pct, p->col);
+        int fh = w->h * p->pct / 100;
+        p->base = w->y + w->h - fh;
+        p->lo = fh ? w->x : 0; p->hi = fh ? w->x + w->w : 0;
     } else if (w->type == W_BAR) {
         p->pct = widget_pct(w, m);
         ramp(w, p->pct, p->col);
@@ -1282,7 +1299,7 @@ static void draw_marks(const struct bundle *b, int xa, int xb, const struct widg
 static void draw_bar(int xa, int xb, const struct widget *w, const struct placed *p) {
     int lo = xa > p->lo ? xa : p->lo, hi = xb < p->hi ? xb : p->hi;
     const unsigned char c0 = p->col[0], c1 = p->col[1], c2 = p->col[2]; /* locals: a char store may alias p->col, so GCC reloaded it per pixel */
-    for (int py = w->y; py < w->y + w->h; py++)
+    for (int py = w->valign == BAR_UP ? p->base : w->y; py < w->y + w->h; py++)
         for (int px = lo; px < hi; px++) { unsigned char *d = at(px, py); d[0] = c0; d[1] = c1; d[2] = c2; }
 }
 
@@ -1402,18 +1419,20 @@ static void draw_widget(struct bundle *b, int xa, int xb, const struct widget *w
     else draw_graph(b, xa, xb, w, p);
 }
 
-/* What a widget shows, as text: its string, its percentage, or a graph's
- * generation (every change of its history). Equal keys draw equal pixels. */
+/* What a widget shows, as text: its string (and a travelling text's percentage),
+ * its percentage, or a graph's generation (every change of its history). Equal
+ * keys draw equal pixels. */
 static void widget_key(const struct bundle *b, const struct widget *w, const struct metrics *m, char *t, size_t n) {
     char d[24];
-    if (w->type == W_TEXT) widget_text(w, m, t, n);
+    if (w->type == W_TEXT && (w->w || w->h)) { char s[48]; widget_text(w, m, s, sizeof s); join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), "@", s, NULL); }
+    else if (w->type == W_TEXT) widget_text(w, m, t, n);
     else if (w->type == W_GRAPH) join(t, n, "g", tf_u64(d, b->gr[w->ref].gen), NULL);
     else join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), NULL);
 }
 
 /* Mark regions whose widgets would show something different. */
 static void detect_changes(struct bundle *b, const struct metrics *m) {
-    char t[48];
+    char t[KEY_MAX];
     for (int i = 0; i < b->nwid; i++) {
         struct widget *w = &b->wid[i];
         widget_key(b, w, m, t, sizeof t);
@@ -1457,7 +1476,7 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     int nb = r->rows, fbw = b->dev.fb_w;
     uint8_t dirty[(FB_MAX + BAND - 1) / BAND];
     memset(dirty, !r->cached, (size_t)nb);
-    char t[48];
+    char t[KEY_MAX];
     for (int i = 0; i < b->nwid; i++) {
         struct widget *w = &b->wid[i];
         if (w->region != ri) continue;

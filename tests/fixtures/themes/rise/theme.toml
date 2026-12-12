@@ -1,0 +1,141 @@
+# Test fixture: bars that fill upwards (direction = "up") and texts that travel
+# with their value (travel = [dx, dy]), beside a bar that fills to the right.
+# Not pinned: its own invariants (tests/inv/panel_props.c rise) and the size,
+# fuzz and envelope checks. full's clip on the left (tests/fixtures/stage.sh
+# makes it), the stats on the right.
+#   cpu:  a rising bar on a track (a box 500 high), its value travelling up beside it
+#   temp: a rising bar with a colour ramp (an odd box, 37 x 333), its value
+#         travelling up and left, "--" when unavailable
+#   ram:  a 1-px-wide rising bar, its value travelling right (dx only), across a band edge
+#   disk: a rising bar near the region's right edge, its value travelling down
+
+[panel]
+fps = 12
+brightness = 70
+quality = 80
+size = [2400, 1080]
+font_dir = "../../fonts"
+
+[panel.fonts]
+clock = { file = "Fredoka.ttf", size = 120, weight = 500, tabular = true }
+row = { file = "Fredoka.ttf", size = 34, weight = 400, tabular = true }
+
+[[panel.regions]]
+kind = "video"
+x = 0
+width = 1024
+source = "../full/clip.mkv"
+start = 0
+duration = 1
+filter = "scale=1024:1080:flags=lanczos,format=rgb24"
+intermediate_q = 4
+
+[[panel.regions]]
+kind = "stats"
+x = 1024
+width = 1376
+gradient = ["#cbd5e2", "#8e9db5"]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "clock"
+format = "%H:%M"
+font = "clock"
+at = [80, 40]
+anchor = "la"
+color = "#1f2a3d"
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+direction = "up"
+metric = "cpu"
+at = [231, 360]
+size = [33, 500]
+colors = ["#c7372f", "#c7372f"]
+track = "#f3efe4"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "cpu"
+format = "%d%%"
+font = "row"
+at = [317, 860]
+anchor = "lm"
+color = "#1f2a3d"
+travel = [0, -500]
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+direction = "up"
+metric = "temp"
+at = [523, 401]
+size = [37, 333]
+colors = ["#304e87", "#c7372f"]
+ramp = [20, 90]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "temp"
+format = "%d°"
+missing = "--"
+font = "row"
+at = [700, 734]
+anchor = "rm"
+color = "#1f2a3d"
+travel = [-61, -333]
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+direction = "up"
+metric = "ram"
+at = [847, 300]
+size = [1, 600]
+colors = ["#1f2a3d", "#1f2a3d"]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "ram"
+format = "%d%%"
+font = "row"
+at = [870, 950]
+anchor = "ls"
+color = "#1f2a3d"
+travel = [377, 0]
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+metric = "net_up"
+at = [80, 1000]
+size = [1200, 20]
+colors = ["#304e87", "#d6e4f8"]
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+direction = "up"
+metric = "disk"
+at = [1300, 200]
+size = [48, 640]
+colors = ["#8fb4ff", "#8fb4ff"]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "disk"
+format = "disk %d %%"
+font = "row"
+at = [1280, 200]
+anchor = "ra"
+color = "#1f2a3d"
+travel = [0, 600]
+
+[lights]
+kind = "off"

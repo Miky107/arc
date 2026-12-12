@@ -699,8 +699,19 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             X, Y = w["at"]
             a = colour(w["color"])
             kind = 0
+            if "travel" in w:  # W, H: the anchor's move at 100 % (arc-panel's text travel)
+                t = w["travel"]
+                if (not isinstance(t, list) or len(t) != 2
+                        or not all(isinstance(v, int) and not isinstance(v, bool) for v in t)
+                        or not (abs(t[0]) <= lw and abs(t[1]) <= lh)):
+                    raise ThemeError(f"widget {wi}: travel is [dx, dy], integers, |dx| <= {lw} and |dy| <= {lh}")
+                if metric in ("clock", "date"):
+                    raise ThemeError(f"widget {wi}: a clock or date text does not travel")
+                W, H = t
         elif w["kind"] == "bar" and w.get("style", "fill") == "marks":
-            mark, last, head, pitch = marks_spec(w, wi, base, sprites, sprite_ids)
+            if w.get("direction", "right") != "right":
+                raise ThemeError(f"widget {wi}: a bar with style \"marks\" runs to the right only")
+            mark, last, head, pitch = marks_spec({k: v for k, v in w.items() if k != "direction"}, wi, base, sprites, sprite_ids)
             marks.append(struct.pack("<BBBBHH", wi, mark, last, head, pitch, 0))
             X, Y = w["at"]
             W, H = w["size"]
@@ -721,6 +732,10 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                 X, Y = w["at"]
                 W, H = w["size"]
                 kind = 2
+                direction = w.get("direction", "right")
+                if direction not in ("right", "up"):
+                    raise ThemeError(f"widget {wi}: bar direction {direction!r} is \"right\" or \"up\"")
+                va = 1 if direction == "up" else 0  # arc-panel's BAR_UP, in the record's valign byte
         elif w["kind"] == "graph":
             g = graph_spec(w, wi, metric_names, domains, regions[ri]["width"], lh)
             ref, kind, missing = len(graphs), 3, ""

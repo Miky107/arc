@@ -56,7 +56,7 @@ above it. Build one folder with
 The schema, by example: `tests/fixtures/themes/full/theme.toml` uses every
 region, static, widget and layer kind, a graph with two series among them
 (`dim` and `aurora` show `extends`, lights off and the aurora preset; `sources`
-declares metric sources and graphs one; `marks` draws bars as marks; `strip90` and `strip270` are a 428x142
+declares metric sources and graphs one; `marks` draws bars as marks; `rise` has bars that fill upwards and texts that travel with them; `strip90` and `strip270` are a 428x142
 screen at both rotations, `left` the same with the stats region first and its
 split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
 `off` is `full` with the panel and the fans off).
@@ -72,7 +72,7 @@ split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
                        # or "stats" (gradient = [top, bottom])
 [panel.sources.NAME]   # a metric read from a file: path, key?, field?, scale?, offset?, rate?, range
 [[panel.static]]       # baked into a stats region: text, line, rect, image
-[[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar (filled or marks), graph;
+[[panel.widgets]]      # live: text (printf or strftime format, missing, travel), ring, bar (filled, upwards or marks), graph;
                        # metric: cpu temp ram disk net_down net_up uptime_h clock date, or a source
 [strip]                # optional: a second screen, the same keys as [panel] (strip.device required)
 [lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
@@ -257,6 +257,45 @@ change of value re-encodes only the bands between the old and the new head
 (plus the widest mark either side). A theme without a marked bar bakes the same
 bytes as before; a player older than marks refuses a bundle that has them
 (`trailing bytes in panel.bin`).
+
+A filled bar may rise instead (`direction = "up"`; the default is `"right"`),
+like the mercury in a thermometer, and a text may travel with its value
+(`travel = [dx, dy]`), like the reading beside that mercury:
+
+```toml
+[[panel.widgets]]
+region = 0
+kind = "bar"
+direction = "up"
+metric = "cpu"
+at = [231, 360]               # the box: 0 % at its bottom edge, 100 % fills it
+size = [33, 500]
+colors = ["#c7372f", "#c7372f"]
+
+[[panel.widgets]]
+region = 0
+kind = "text"
+metric = "cpu"
+format = "%d%%"
+font = "value"
+at = [317, 860]               # where the anchor is at 0 % (here: the bar's bottom edge)
+anchor = "lm"
+color = "#1f2a3d"
+travel = [0, -500]            # its move at 100 %: up by the bar's height, so it rides the top
+```
+
+A rising bar of box X, Y, W, H at p % fills the rows from Y + H - floor(H p /
+100) to the box's bottom, every column, in its ramp's colour (`colors`, `ramp`
+and `track` as for a bar that fills to the right). A travelling text is drawn
+as without `travel` with its anchor moved by (dx p / 100, dy p / 100), rounded
+toward zero, where p is its own metric's percentage as a bar takes it (0 when
+unavailable, clamped to 0..100), so a text and a bar of the same metric, with
+dy = -H, move together. The clock and the date do not travel, and bars drawn as
+marks run to the right only. A change of value re-encodes the bands of the
+bar's box and of the text's ink before and after (a vertical move: the same
+columns). A theme without them bakes the same bytes as before; an older player
+draws such a bar to the right and such a text still, so deploy the players with
+the theme (`make deploy` does).
 
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the

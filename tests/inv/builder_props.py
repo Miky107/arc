@@ -267,4 +267,40 @@ for what, w in refused.items():
 prop("builder-marks-schema", not bad, f"a bundle without marks has no sprites.bin; two marked bars give the section (wid, mark, last, head, pitch) and one RGBA sprite per file; "
      f"{len(refused)} malformed ones refused (no mark or pitch, a bad pitch, a sprite larger than the bar, fill keys, an unknown style); {'; '.join(bad[:3]) or 'all as expected'}")
 
+# rising bars and travelling texts: direction = "up" sets the bar record's valign byte, travel = [dx, dy] a text's
+# w and h; a theme without them keeps its bytes; malformed ones refused
+bad = []
+fill = {"region": 0, "kind": "bar", "metric": "cpu", "at": [10, 20], "size": [30, 100], "colors": ["#c7372f", "#c7372f"]}
+txt = {"region": 0, "kind": "text", "metric": "cpu", "format": "%d%%", "font": "t", "at": [50, 120], "anchor": "lm", "color": "#ffffff"}
+try:
+    ab.build_panel({"panel": {**stats, "device": dev, "widgets": [fill, txt]}}, work, work / "r0", work)
+    ab.build_panel({"panel": {**stats, "device": dev, "widgets": [{**fill, "direction": "right"}, {**txt, "travel": [0, 0]}]}}, work, work / "r1", work)
+    ab.build_panel({"panel": {**stats, "device": dev, "widgets": [{**fill, "direction": "up"}, {**txt, "travel": [-7, -100]}]}}, work, work / "r2", work)
+    p0, p1, p2 = ((work / d / "panel.bin").read_bytes() for d in ("r0", "r1", "r2"))
+    if p0 != p1:
+        bad.append("direction = \"right\" or travel = [0, 0] changes the bytes")
+    # the two 64-byte records end the widget table, before the sources (0) and graphs (0) counts
+    r_bar, r_txt = p2[-2 - 128:-2 - 64], p2[-2 - 64:-2]
+    if r_bar[0] != 2 or r_bar[5] != 1 or struct.unpack_from("<4h", r_bar, 6) != (10, 20, 30, 100):
+        bad.append(f"bar record {r_bar[:14].hex()}")
+    if r_txt[0] != 0 or struct.unpack_from("<4h", r_txt, 6) != (50, 120, -7, -100):
+        bad.append(f"text record {r_txt[:14].hex()}")
+    if p2[:-2 - 128] != p0[:-2 - 128] or p0[-2 - 128:-2 - 64][5] != 0:
+        bad.append("rising bar changed bytes outside its record")
+except ab.ThemeError as e:
+    bad.append(f"valid rising bar or travelling text refused: {e}")
+refused = {"an unknown direction": [{**fill, "direction": "down"}],
+           "marks that rise": [{**bar, "at": [10, 20], "size": [30, 100], "direction": "up"}],
+           "a clock that travels": [{**txt, "metric": "clock", "format": "%H:%M", "travel": [0, -10]}],
+           "travel of one number": [{**txt, "travel": [5]}], "travel 1.5": [{**txt, "travel": [0, 1.5]}],
+           "travel beyond the screen": [{**txt, "travel": [0, -143]}]}
+for what, ws in refused.items():
+    try:
+        ab.build_panel({"panel": {**stats, "device": dev, "widgets": ws}}, work, work / f"rr-{len(bad)}-{what.replace(' ', '-')}", work)
+        bad.append(f"{what}: accepted")
+    except ab.ThemeError:
+        pass
+prop("builder-rise-schema", not bad, f"direction = \"up\" is the bar record's valign byte 1, travel = [dx, dy] a text's w and h; the defaults keep the bytes; "
+     f"{len(refused)} malformed ones refused (an unknown direction, marks that rise, a clock that travels, a travel not two integers or beyond the screen); {'; '.join(bad[:3]) or 'all as expected'}")
+
 sys.exit(1 if failures else 0)

@@ -12,6 +12,7 @@
  *   panel_props fuzz DIR N SEED     malformed bundles are refused without memory errors (build with ASan)
  *   panel_props graph DIR DIR2 [LABEL]  graph samples, ring, period, carry-over, scale, bounds, band independence
  *   panel_props marks DIR           bars drawn as marks: bounds, band independence, eaten and kept, incremental = full
+ *   panel_props rise DIR            bars that fill upwards and texts that travel with their value: contract, bands, incremental = full
  *
  * Output: one line per property, "PASS name detail" or "FAIL name counterexample".
  */
@@ -463,6 +464,10 @@ static struct box text_box(const struct bundle *b, const struct widget *w, const
             }
         }
         pen += g->adv;
+    }
+    if ((w->w || w->h) && bx.x1 > bx.x0) { /* a travelling text: its ink at 0 % and at 100 %, and so everywhere between */
+        if (w->w < 0) bx.x0 += w->w; else bx.x1 += w->w;
+        if (w->h < 0) bx.y0 += w->h; else bx.y1 += w->h;
     }
     return bx;
 }
@@ -1176,6 +1181,48 @@ static void draw_at(struct bundle *b, unsigned char *canvas, int cw, const struc
     band = keep; at_base = k0; at_dx = k1; at_dy = k2;
 }
 
+static int is_marks(const struct widget *w) { return w->marks != 0xFF; }
+
+/* 600 steps of a random walk (steps of up to 3, jumps, none, -20 and 150) on the
+ * metrics of the widgets sel picks: after each, the scan the player keeps by
+ * re-encoding only the bands its change ranges mark must equal a full render,
+ * byte for byte. Returns the failures (0 or 1); counts steps and bands. */
+static int walk_incremental(struct bundle *b, struct metrics *m, int (*sel)(const struct widget *),
+                            long *steps, long *bands_inc, long *bands_full, char *first, size_t nfirst) {
+    int bad = 0;
+    double val[M_ALL];
+    for (int i = 0; i < M_ALL; i++) val[i] = m->v[i];
+    unsigned char *keep = malloc(SCAN_CAP);
+    for (int t = 0; t < 600 && !bad; t++, (*steps)++) {
+        for (int i = 0; i < b->nwid; i++) {
+            int mi = b->wid[i].metric;
+            if (!sel(&b->wid[i]) || mi == M_CLOCK || mi == M_DATE) continue;
+            uint32_t c = rnd() % 20;
+            double x = isnan(val[mi]) ? 50 : val[mi];
+            val[mi] = c < 12 ? x + (int)(rnd() % 7) - 3 : c < 17 ? (double)(rnd() % 101) : c < 18 ? NAN : c < 19 ? -20 : 150;
+        }
+        for (int i = 0; i < M_ALL; i++) m->v[i] = val[i];
+        unsigned long e0 = bands_encoded;
+        detect_changes(b, m);
+        if (render_dirty(b, m)) { bad++; snprintf(first, nfirst, "step %d: render failed", t); break; }
+        *bands_inc += bands_encoded - e0;
+        for (int ri = 0; ri < b->nreg; ri++) {
+            struct region *r = &b->reg[ri];
+            if (r->kind != R_STATS) continue;
+            size_t n = r->scan_len;
+            memcpy(keep, r->scan, n);
+            r->cached = 0; r->dirty = 1;
+            e0 = bands_encoded;
+            if (render_region(b, ri, m)) { bad++; break; }
+            *bands_full += bands_encoded - e0;
+            if ((n != r->scan_len || memcmp(keep, r->scan, n)) && !bad++)
+                snprintf(first, nfirst, "step %d: region %d's incremental scan (%zu B) differs from a full render (%zu B)", t, ri, n, r->scan_len);
+        }
+    }
+    free(keep);
+    return bad;
+}
+
 /* Bars drawn as marks, at every value 0..100 and none (NAN draws as 0), from the
  * contract in the README rather than the player's geometry: with head width hw
  * (0 without a head) its left edge is at hx = X + (W - hw) pct / 100; reach is the
@@ -1243,39 +1290,75 @@ static int cmd_marks(const char *dir) {
     PROP("marks-draw", bad == 0, "%d bars drawn as marks at 0..100 %% and none: nothing outside the box, chunks of 1..16 columns equal one pass, background left of the head, as at 0 right of it, the head's opaque pixels shown (%ld pixels)%s%s",
          b.nmk, px_checked, bad ? "; first: " : "", bad ? first : "");
     /* incremental re-encoding equals a full render */
-    bad = 0;
     long steps = 0, bands_inc = 0, bands_full = 0;
-    double val[M_ALL];
-    for (int i = 0; i < M_ALL; i++) val[i] = m.v[i];
-    unsigned char *keep = malloc(SCAN_CAP);
-    for (int t = 0; t < 600 && !bad; t++, steps++) {
-        for (int i = 0; i < b.nwid; i++) {
-            int mi = b.wid[i].metric;
-            if (b.wid[i].marks == 0xFF || mi == M_CLOCK || mi == M_DATE) continue;
-            uint32_t c = rnd() % 20;
-            double x = isnan(val[mi]) ? 50 : val[mi];
-            val[mi] = c < 12 ? x + (int)(rnd() % 7) - 3 : c < 17 ? (double)(rnd() % 101) : c < 18 ? NAN : c < 19 ? -20 : 150;
-        }
-        for (int i = 0; i < M_ALL; i++) m.v[i] = val[i];
-        unsigned long e0 = bands_encoded;
-        detect_changes(&b, &m);
-        if (render_dirty(&b, &m)) { bad++; snprintf(first, sizeof first, "step %d: render failed", t); break; }
-        bands_inc += bands_encoded - e0;
-        for (int ri = 0; ri < b.nreg; ri++) {
-            struct region *r = &b.reg[ri];
-            if (r->kind != R_STATS) continue;
-            size_t n = r->scan_len;
-            memcpy(keep, r->scan, n);
-            r->cached = 0; r->dirty = 1;
-            e0 = bands_encoded;
-            if (render_region(&b, ri, &m)) { bad++; break; }
-            bands_full += bands_encoded - e0;
-            if ((n != r->scan_len || memcmp(keep, r->scan, n)) && !bad++)
-                snprintf(first, sizeof first, "step %d: region %d's incremental scan (%zu B) differs from a full render (%zu B)", t, ri, n, r->scan_len);
-        }
-    }
-    free(keep);
+    bad = walk_incremental(&b, &m, is_marks, &steps, &bands_inc, &bands_full, first, sizeof first);
     PROP("marks-incremental", bad == 0, "%ld steps of a random walk (steps of up to 3, jumps, none, out of range) on every marked metric: re-encoding only the bands the change ranges mark gives the scan a full render gives (%ld bands encoded against %ld for full renders)%s%s",
+         steps, bands_inc, bands_full, bad ? "; first: " : "", bad ? first : "");
+    bundle_free(&b);
+    return 0;
+}
+
+/* ----------------------------------------------------------------- rise */
+
+static int is_rise(const struct widget *w) { return (w->type == W_BAR && w->valign == BAR_UP) || (w->type == W_TEXT && (w->w || w->h)); }
+static int toward_zero(int d, int pc) { int q = (d < 0 ? -d : d) * pc / 100; return d < 0 ? -q : q; }
+
+/* Bars that fill upwards (direction = "up") and texts that travel with their
+ * value (travel = [dx, dy]), at every value 0..100 and none, against the README's
+ * contract rather than the player's code: a rising bar of box X, Y, W, H at p fills
+ * rows Y + H - floor(H p / 100) .. Y + H - 1 of every column in the ramp's colour
+ * and changes nothing else; a travelling text at p is the same text drawn without
+ * travel with its anchor moved by (dx p / 100, dy p / 100) rounded toward zero.
+ * Both: drawing in random chunks of 1..16 columns equals one pass. Then the
+ * incremental walk of walk_incremental on their metrics. */
+static int cmd_rise(const char *dir) {
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    int nb = 0, nt = 0;
+    if (load_bundle(dir, &b) || prime(&b, &m)) { PROP("rise-draw", 0, "bundle did not load"); return 0; }
+    for (int i = 0; i < b.nwid; i++) { nb += b.wid[i].type == W_BAR && b.wid[i].valign == BAR_UP; nt += b.wid[i].type == W_TEXT && (b.wid[i].w || b.wid[i].h); }
+    if (!nb || !nt) { PROP("rise-draw", 0, "the bundle has no rising bar or no travelling text"); return 0; }
+    int bad = 0; char first[300] = "";
+    long px_checked = 0;
+    for (int i = 0; i < b.nwid; i++) {
+        struct widget *w = &b.wid[i];
+        if (!is_rise(w)) continue;
+        const struct region *r = &b.reg[w->region];
+        int cw = r->w, lh = b.lh;
+        size_t bytes = (size_t)cw * lh * 3;
+        unsigned char *bg = land_canvas(&b, r), *one = malloc(bytes), *parts = malloc(bytes), *want = malloc(bytes);
+        struct metrics v = m;
+        for (int pct = -1; pct <= 100; pct++) {
+            v.v[w->metric] = pct < 0 ? NAN : pct;
+            int pc = pct < 0 ? 0 : pct;
+            memcpy(one, bg, bytes); memcpy(parts, bg, bytes); memcpy(want, bg, bytes);
+            draw_at(&b, one, cw, w, &v, 0, cw);
+            for (int a = 0; a < cw;) { int e = a + 1 + rnd() % 16; if (e > cw) e = cw; draw_at(&b, parts, cw, w, &v, a, e); a = e; }
+            if (w->type == W_BAR) {
+                unsigned char col[3]; ramp(w, pc, col);
+                for (int y = w->y + w->h - w->h * pc / 100; y < w->y + w->h; y++)
+                    for (int x = w->x; x < w->x + w->w; x++) memcpy(want + ((size_t)y * cw + x) * 3, col, 3);
+            } else {
+                struct widget still = *w;
+                still.x += toward_zero(w->w, pc); still.y += toward_zero(w->h, pc); still.w = still.h = 0;
+                draw_at(&b, want, cw, &still, &v, 0, cw);
+            }
+            for (size_t o = 0; o < bytes; o += 3) {
+                px_checked++;
+                int x = (int)(o / 3 % (size_t)cw), y = (int)(o / 3 / (size_t)cw);
+                if (memcmp(one + o, want + o, 3) && !bad++)
+                    snprintf(first, sizeof first, "widget %d at %d%%: pixel %d,%d is not what the contract draws", i, pct, x, y);
+                if (memcmp(one + o, parts + o, 3) && !bad++)
+                    snprintf(first, sizeof first, "widget %d at %d%%: pixel %d,%d differs drawn in chunks", i, pct, x, y);
+            }
+        }
+        free(bg); free(one); free(parts); free(want);
+    }
+    PROP("rise-draw", bad == 0, "%d rising bars and %d travelling texts at 0..100 %% and none: the bar fills the bottom H p / 100 rows of its box and nothing else, the text is drawn as without travel at its anchor moved by (dx, dy) p / 100, chunks of 1..16 columns equal one pass (%ld pixels)%s%s",
+         nb, nt, px_checked, bad ? "; first: " : "", bad ? first : "");
+    long steps = 0, bands_inc = 0, bands_full = 0;
+    bad = walk_incremental(&b, &m, is_rise, &steps, &bands_inc, &bands_full, first, sizeof first);
+    PROP("rise-incremental", bad == 0, "%ld steps of a random walk (steps of up to 3, jumps, none, out of range) on the metrics of every rising bar and travelling text: re-encoding only the bands the change ranges mark gives the scan a full render gives (%ld bands encoded against %ld for full renders)%s%s",
          steps, bands_inc, bands_full, bad ? "; first: " : "", bad ? first : "");
     bundle_free(&b);
     return 0;
@@ -1581,6 +1664,7 @@ int main(int argc, char **argv) {
     else if (argc >= 4 && !strcmp(argv[1], "orient")) { prop_suffix = argv[3]; cmd_orient(argv[2], argc - 4, argv + 4); }
     else if (argc >= 5 && !strcmp(argv[1], "fuzz")) cmd_fuzz(argv[2], atol(argv[3]), (unsigned)atoi(argv[4]));
     else if (argc >= 3 && !strcmp(argv[1], "marks")) cmd_marks(argv[2]);
+    else if (argc >= 3 && !strcmp(argv[1], "rise")) cmd_rise(argv[2]);
     else if (argc >= 4 && !strcmp(argv[1], "graph")) { if (argc >= 5) prop_suffix = argv[4]; cmd_graph(argv[2], argv[3]); }
     else { fprintf(stderr, "usage: see the header\n"); return 2; }
     return failures ? 1 : 0;
