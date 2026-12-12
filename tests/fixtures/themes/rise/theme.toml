@@ -8,11 +8,13 @@
 #         travelling up and left, "--" when unavailable
 #   ram:  a 1-px-wide rising bar, its value travelling right (dx only), across a band edge
 #   disk: a rising bar near the region's right edge, its value travelling down
+#   net_down: a value near the right edge that runs past it from 1000 Mb/s (moved
+#         back inside); net_up: a value travelling down past the bottom edge
 
 [panel]
 fps = 12
 brightness = 70
-quality = 80
+quality = 70
 size = [2400, 1080]
 font_dir = "../../fonts"
 
@@ -136,6 +138,27 @@ at = [1280, 200]
 anchor = "ra"
 color = "#1f2a3d"
 travel = [0, 600]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "net_down"
+format = "%.1f"
+font = "row"
+at = [1260, 1050]
+anchor = "lm"
+color = "#1f2a3d"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "net_up"
+format = "%.0f up"
+font = "row"
+at = [600, 1000]
+anchor = "la"
+color = "#1f2a3d"
+travel = [0, 100]
 
 [lights]
 kind = "off"

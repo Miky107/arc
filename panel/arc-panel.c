@@ -1184,13 +1184,31 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
         int pen = w->halign == A_LEFT ? tx : w->halign == A_MID ? tx - width / 2 : tx - width;
         p->base = w->valign == V_ASC ? ty + f->ascent : w->valign == V_MID ? ty + (f->ascent - f->descent) / 2 : ty;
         p->n = 0; p->lo = INT32_MAX; p->hi = INT32_MIN;
+        int ix0 = INT32_MAX, ix1 = INT32_MIN, iy0 = INT32_MAX, iy1 = INT32_MIN; /* the ink's box */
         for (const char *q = s; *q;) {
             const struct glyph *g = find_glyph(f, utf8_next(&q));
             if (!g) continue;
             p->g[p->n] = g; p->pen[p->n++] = pen;
             if (pen + g->x0 < p->lo) p->lo = pen + g->x0;
             if (pen + g->x0 + g->w > p->hi) p->hi = pen + g->x0 + g->w;
+            if (g->w && g->h) {
+                if (pen + g->x0 < ix0) ix0 = pen + g->x0;
+                if (pen + g->x0 + g->w > ix1) ix1 = pen + g->x0 + g->w;
+                if (p->base + g->y0 < iy0) iy0 = p->base + g->y0;
+                if (p->base + g->y0 + g->h > iy1) iy1 = p->base + g->y0 + g->h;
+            }
             pen += g->adv;
+        }
+        /* a text stays inside its region: ink past an edge moves the whole text back
+         * in (past the right or bottom edge first, then the left or top edge wins) */
+        if (ix1 > ix0) {
+            int rw = b->reg[w->region].w, dx = 0, dy = 0;
+            if (ix1 > rw) dx = rw - ix1;
+            if (ix0 + dx < 0) dx = -ix0;
+            if (iy1 > b->lh) dy = b->lh - iy1;
+            if (iy0 + dy < 0) dy = -iy0;
+            for (int k = 0; dx && k < p->n; k++) p->pen[k] = (int16_t)(p->pen[k] + dx);
+            p->lo += dx; p->hi += dx; p->base += dy;
         }
     } else if (w->type == W_RING) {
         p->pct = widget_pct(w, m);

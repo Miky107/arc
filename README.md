@@ -291,7 +291,10 @@ as without `travel` with its anchor moved by (dx p / 100, dy p / 100), rounded
 toward zero, where p is its own metric's percentage as a bar takes it (0 when
 unavailable, clamped to 0..100), so a text and a bar of the same metric, with
 dy = -H, move together. The clock and the date do not travel, and bars drawn as
-marks run to the right only. A change of value re-encodes the bands of the
+marks run to the right only. Every text stays inside its region: ink that
+would lie past the region's right (bottom) edge moves the whole text back in,
+and then past its left (top) edge, onto that edge, so a long value or a travel
+past an edge is moved rather than cut. A change of value re-encodes the bands of the
 bar's box and of the text's ink before and after (a vertical move: the same
 columns). A theme without them bakes the same bytes as before; an older player
 draws such a bar to the right and such a text still, so deploy the players with

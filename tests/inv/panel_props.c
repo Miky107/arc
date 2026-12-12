@@ -438,14 +438,18 @@ static int cmd_anim(const char *dir) {
 
 struct box { int x0, x1, y0, y1; long ink; uint32_t miss; };
 
-/* Same geometry as draw_text(), without drawing. */
-static struct box text_box(const struct bundle *b, const struct widget *w, const char *s) {
+/* Same geometry as draw_text(), without drawing, from the README's contract: the
+ * text's ink at its anchor moved by (ox, oy), then, if it lies past the region's
+ * right (bottom) edge, moved back in, and if then past its left (top) edge, moved
+ * so that edge holds (inside = 0: not moved back). */
+static struct box text_box_at(const struct bundle *b, const struct widget *w, const char *s, int ox, int oy, int inside) {
     const struct font *f = &b->fonts[w->ref];
     struct box bx = {INT_MAX, INT_MIN, INT_MAX, INT_MIN, 0, 0};
     int width = 0;
     for (const char *p = s; *p;) { const struct glyph *g = find_glyph(f, utf8_next(&p)); if (g) width += g->adv; }
-    int pen = w->halign == A_LEFT ? w->x : w->halign == A_MID ? w->x - width / 2 : w->x - width;
-    int base = w->valign == V_ASC ? w->y + f->ascent : w->valign == V_MID ? w->y + (f->ascent - f->descent) / 2 : w->y;
+    int x = w->x + ox, y = w->y + oy;
+    int pen = w->halign == A_LEFT ? x : w->halign == A_MID ? x - width / 2 : x - width;
+    int base = w->valign == V_ASC ? y + f->ascent : w->valign == V_MID ? y + (f->ascent - f->descent) / 2 : y;
     for (const char *p = s; *p;) {
         uint32_t cp = utf8_next(&p);
         const struct glyph *g = find_glyph(f, cp);
@@ -458,16 +462,35 @@ static struct box text_box(const struct bundle *b, const struct widget *w, const
             if (gy0 + g->h > bx.y1) bx.y1 = gy0 + g->h;
             unsigned char a[GLYPH_W_MAX];
             const unsigned char *q = g->rle;
-            for (int y = 0; y < g->h; y++) {
+            for (int yy = 0; yy < g->h; yy++) {
                 q = rle_row(q, g->rle + g->rle_len, g->w, a);
-                for (int x = 0; x < g->w; x++) bx.ink += a[x];
+                for (int xx = 0; xx < g->w; xx++) bx.ink += a[xx];
             }
         }
         pen += g->adv;
     }
-    if ((w->w || w->h) && bx.x1 > bx.x0) { /* a travelling text: its ink at 0 % and at 100 %, and so everywhere between */
-        if (w->w < 0) bx.x0 += w->w; else bx.x1 += w->w;
-        if (w->h < 0) bx.y0 += w->h; else bx.y1 += w->h;
+    if (inside && bx.x1 > bx.x0) {
+        int cw = b->reg[w->region].w, dx = 0, dy = 0;
+        if (bx.x1 > cw) dx = cw - bx.x1;
+        if (bx.x0 + dx < 0) dx = -bx.x0;
+        if (bx.y1 > b->lh) dy = b->lh - bx.y1;
+        if (bx.y0 + dy < 0) dy = -bx.y0;
+        bx.x0 += dx; bx.x1 += dx; bx.y0 += dy; bx.y1 += dy;
+    }
+    return bx;
+}
+
+/* The box a text's ink can take for string s: at 0 %, and for a travelling text
+ * also at 100 % (the move back inside is monotone in the offset, so the two
+ * bound every position between). */
+static struct box text_box(const struct bundle *b, const struct widget *w, const char *s) {
+    struct box bx = text_box_at(b, w, s, 0, 0, 1);
+    if ((w->w || w->h) && bx.x1 > bx.x0) {
+        struct box e = text_box_at(b, w, s, w->w, w->h, 1);
+        if (e.x0 < bx.x0) bx.x0 = e.x0;
+        if (e.x1 > bx.x1) bx.x1 = e.x1;
+        if (e.y0 < bx.y0) bx.y0 = e.y0;
+        if (e.y1 > bx.y1) bx.y1 = e.y1;
     }
     return bx;
 }
@@ -1356,6 +1379,47 @@ static int cmd_rise(const char *dir) {
     }
     PROP("rise-draw", bad == 0, "%d rising bars and %d travelling texts at 0..100 %% and none: the bar fills the bottom H p / 100 rows of its box and nothing else, the text is drawn as without travel at its anchor moved by (dx, dy) p / 100, chunks of 1..16 columns equal one pass (%ld pixels)%s%s",
          nb, nt, px_checked, bad ? "; first: " : "", bad ? first : "");
+    /* every text stays inside its region: the player's ink box is the contract's
+     * (text_box_at at the travel's offset), and lies inside, over each metric's domain */
+    bad = 0;
+    long cases = 0, moved = 0;
+    for (int i = 0; i < b.nwid; i++) {
+        struct widget *w = &b.wid[i];
+        if (w->type != W_TEXT) continue;
+        int clock = w->metric == M_CLOCK || w->metric == M_DATE;
+        double lo = clock ? 0 : dom_lo(&b, w->metric), hi = clock ? 0 : dom_hi(&b, w->metric);
+        for (int k = -1; k <= 2000; k++) {
+            struct metrics v = m;
+            if (!clock) v.v[w->metric] = k < 0 ? NAN : lo + (hi - lo) * (k % 2 ? k : 2000 - k) / 2000.0;
+            struct placed p; char t[48];
+            place(&b, w, &v, &p);
+            widget_text(w, &v, t, sizeof t);
+            int pc = widget_pct(w, &v);
+            struct box want = text_box_at(&b, w, t, toward_zero(w->w, pc), toward_zero(w->h, pc), 1);
+            struct box raw = text_box_at(&b, w, t, toward_zero(w->w, pc), toward_zero(w->h, pc), 0); /* to count the moves */
+            struct box got = {INT_MAX, INT_MIN, INT_MAX, INT_MIN, 0, 0};
+            for (int g = 0; g < p.n; g++) {
+                const struct glyph *gl = p.g[g];
+                if (!gl->w || !gl->h) continue;
+                int x0 = p.pen[g] + gl->x0, y0 = p.base + gl->y0;
+                if (x0 < got.x0) got.x0 = x0;
+                if (x0 + gl->w > got.x1) got.x1 = x0 + gl->w;
+                if (y0 < got.y0) got.y0 = y0;
+                if (y0 + gl->h > got.y1) got.y1 = y0 + gl->h;
+            }
+            cases++;
+            if (got.x1 <= got.x0) continue;
+            int cw = b.reg[w->region].w;
+            int wide = want.x1 - want.x0 > cw || want.y1 - want.y0 > b.lh;
+            if ((got.x0 != want.x0 || got.x1 != want.x1 || got.y0 != want.y0 || got.y1 != want.y1
+                 || (!wide && (got.x0 < 0 || got.x1 > cw || got.y0 < 0 || got.y1 > b.lh))) && !bad++)
+                snprintf(first, sizeof first, "widget %d \"%s\": ink %d..%d x %d..%d, want %d..%d x %d..%d inside %dx%d",
+                         i, t, got.x0, got.x1, got.y0, got.y1, want.x0, want.x1, want.y0, want.y1, cw, b.lh);
+            moved += raw.x0 != want.x0 || raw.y0 != want.y0;
+        }
+    }
+    PROP("text-inside", bad == 0 && moved > 0, "%ld texts over each metric's domain (2 000 values and none; clock and date at one time): the player's ink box is the README's (anchor moved by the travel, then moved back inside the region past an edge) and lies inside it; %ld were moved back in%s%s",
+         cases, moved, bad ? "; first: " : "", bad ? first : "");
     long steps = 0, bands_inc = 0, bands_full = 0;
     bad = walk_incremental(&b, &m, is_rise, &steps, &bands_inc, &bands_full, first, sizeof first);
     PROP("rise-incremental", bad == 0, "%ld steps of a random walk (steps of up to 3, jumps, none, out of range) on the metrics of every rising bar and travelling text: re-encoding only the bands the change ranges mark gives the scan a full render gives (%ld bands encoded against %ld for full renders)%s%s",
