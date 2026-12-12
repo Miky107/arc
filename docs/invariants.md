@@ -1,7 +1,7 @@
 # arctl invariants
 
-Every rule the players, arctl and the builder rely on without saying so, how
-each is established, and what broke. Re-check all of them with one command:
+Known rules for the players, arctl and the builder, how each is checked,
+and what broke. Run the executable properties with
 
     tests/invariants.sh        # Docker (linux/amd64) + uv on the Mac; ~5 min; exit 1 on any FAIL
 
@@ -27,6 +27,7 @@ named commit fixes it.
 
 | Rule | Status | How | Counterexample → fix |
 |---|---|---|---|
+| **band-address** | proved in the [integer model](../tests/inv/bands.smt2) and checked in C | A clipped pixel takes three bytes within the band. A dirty interval selects precisely the bands it intersects. | At 90°, region width 17, framebuffer width 1, band 1, the old intermediate pointer was 48 bytes before the allocation. Form the integer offset first. |
 | **splice-rst**: in a spliced frame the restart marker after framebuffer MCU row *j* is RST(*j* mod 8), for any layout of ≤ 8 regions tiling 2400 px on 16-px steps | proved + checked | Region *i* (start row *s*, *r* rows) is encoded alone with `restart_in_rows=1`, so its scan holds *r*−1 markers, renumbered from *s* (`renumber(scan, n, s)`, also in `bake`); `assemble` puts RST((*s*+*r*−1) mod 8) between regions. By induction over regions every row boundary *j* gets *j* mod 8. Checked on 222 layouts (every 1- and 2-region split, 72 random 3–8-region) and every frame of the fixture `full` (24): markers in sequence, libjpeg decodes with 0 warnings, each region's pixels equal its own strip decoded alone | — |
 | **splice-tables**: every strip shares DQT/DHT/SOF/DRI except the SOF height | proved (enforced) | `load_strips` and `render_region` compare each header with `same_tables` and refuse the bundle (reload) or stop on a mismatch; strips baked by another libjpeg cannot be spliced silently. All 150 strip heights 16…2400 give equal tables | — |
 | **frame-budget**: every frame ≤ 266 240 B | checked | Worst frame = header + markers + largest animation strip (exact, every frame) + stats strip. Fixture `full` (with its two-series graph): stats strip at domain extremes, per-metric most-ink values and the largest graph history found 92 265 B; envelope (every text widget's widest box filled with random pixels, rings and bars full, the graph at that history) 131 411 B, a frame of 192 221 B, 28 % under budget. The envelope is the bound this rests on; it is not a proof: it assumes no text content compresses worse than noise in its box, and a graph's part is the largest of an adversarial search, not noise (a graph box filled with noise would not fit any budget, and a graph cannot draw noise: its pixels are the background, its fill and its line). **check-covers-worst**: `arc-panel check` sizes the stats strip as the largest over its candidate vectors (the two `sample_worst` vectors; then every metric, built-in or source, at each class: unavailable, domain top, domain bottom, full ring or bar, each text widget's most-ink value), then sweeps the time by bytes for the largest (every minute of its day, every day of the year from there, the same day in each of 100 years) and re-sizes every vector at that time. Graphs first get their worst history, graph by graph: the largest of 77 shapes (`graph_shape`: full; square waves with the second series in and out of phase and sawtooths with it rising and falling, periods 2..12 samples; 24 seeds of uniform noise, 8 of noise at 0 or 1). The property: check's figure in bytes ≥ every adversarial candidate the test builds (domain ends, the exhaustive most-ink vector, unavailable; for graphs 200 random histories, each graph its own kind with random parameters: noise, binary noise, gaps, square waves of period 2..16 at random levels and phases, sawtooth, triangle, random walk, lone samples, half empty, check's own shapes; the 3 largest with every vector). Fixtures: `full` 92 407 ≥ 92 265, `sources` 76 510 ≥ 76 368, `strip90` 8 110 ≥ 8 086, `strip270` 8 218 ≥ 8 215, `left` 8 042 ≥ 8 018. The search runs only in `check` (build time), never on load or reload | `check` under-reported (77 378 vs 81 326 B of stats) → `b58e3db`; a single vector tuned to one theme's font under-reported others (fixture `full`: 74 164 vs 74 403 B) → two candidates; on the 428x142 strip the domain top at 06:00 encoded 11 B more than both (ink is not bytes) → classes for built-ins and the time sweep; graphs sized at 5 fixed histories (bottom/top alternating, every two samples, noise, full) under-reported (`full`: 90 130 vs 91 601 B): a sawtooth with the second series falling costs more than the alternation → the 77 shapes per graph. Seeded fault: check with only the full history gives 77 554 B against 92 265 |
@@ -103,6 +104,11 @@ named commit fixes it.
 | **arctl-executable**: deploy ships a runnable arctl | fixed | tracked mode | 100644 → `6208c66` |
 | **system-install**: `sudo arctl system install` renders the system units and the screens udev rule for the sudo user and installs them; it refuses non-root, a missing `SUDO_USER` and root | checked | Stubbed systemctl and udevadm, a test user: `User=`, `Before=user@UID.service`, the `ExecStop` path, no placeholder left, `systemd-analyze verify` passes, `system check` 1 before and 0 after | — |
 | **deploy-restarts-changed**: deploy restarts a running player when its binary changed since the last deploy, and only then; a stopped player is left to start with the new binary; arc-strip runs the arc-panel binary | checked | `arctl restart-changed` with stubbed systemctl: first run (nothing recorded) restarts all three, same binaries none, arc-panel replaced (renamed over, as rsync does) arc-panel and arc-strip, a stopped one none. `arctl-strip-player`: `use` signals arc-panel, arc-strip and arc-lights; `status` shows arc-strip and says when the profile has no strip design. Seeded faults (never restart, always restart) fail it | deploy only ran daemon-reload; the old players refused the bundle v6 profile on reload → this change |
+| **deploy-link-dest** | checked | Exercise the build-side deploy with a new and an existing profile, substituting local programs for both transports. Only the existing profile supplies hard links. | Before `3e0349a`, both transfers specified a link destination. |
+| **builder-single-conversion**, **textfmt-single-conversion** | checked | Generate escaped percent sequences before, between and after conversions. Accept one conversion and reject two. Test the player on glibc and musl. | Before `5b60492`, the player accepted `%d %d`. The builder also rejected `%% %d` by unescaping too early. |
+| **builder-strftime-glyphs** | exhaustive over the reference timestamps | Compare each supported time conversion and padding variant separately with the union over every day of 2026–2125 at noon and every second of one day. | Naive datetimes gave no glyphs for `%z %Z`. The two player units use Bogotá time and print `-0500 -05`. |
+| **builder-row-codecs** | proved by row decomposition and checked | Exact packets at lengths adjacent to 64 and 128, plus seeded mixed alpha and ring round trips. | — |
+| **video-cache** | checked | After replacing a red frame with blue, compare the cached blue strips with a fresh bake. | Two different 781-byte PPM frames with the same name shared strips. The key now includes a digest of the source. |
 | **builder-static-kinds**: every static kind (text, line, rect, image) is baked into the stats background at its position | fixed | `build_panel` on a stats-only theme with one of each; pixels checked at each element | a static `image` crashed the build (a local dict shadowed `used()`); found by the `full` fixture → this split's builder commit |
 | **builder-vars**: `[vars]` and `${...}` resolve after `extends`; a whole-string expression is a number (an integral one an int), one inside a string is replaced by it; anything but numbers, vars declared above, `+ - * / // %`, unary minus and brackets is refused | checked | Two themes on disk, the child changing only `split`: the regions, a widget's `at` and the ffmpeg filter follow it; 9 malformed uses (a var used above its declaration, a non-number var, a call, an attribute, division by zero, a syntax error, a bad name, an undeclared name in a list and in a longer string) refused. Seeded fault (resolving each file before merging) fails it | — |
 
@@ -118,6 +124,38 @@ named commit fixes it.
 | **effect-py-needs-opt-in**: a theme's effect.py runs only with `run_effect_py = true` in the theme's own theme.toml | checked | Without the key, with it only in the extended theme, and with `"yes"`: refused and the script (which writes a marker when executed) never runs; with it: runs and bakes exactly `frame(t, ctx)`, no `__pycache__` written. A wrong colour count, an unclosed loop and a missing `frame` are refused | — |
 | **effect-py-fixture-refused**: a real theme folder that sets `effect = "effect.py"` and ships one, without the opt-in, is refused | checked | Fixture `fx` (extends `full`): refused naming `run_effect_py`, its effect.py (which leaves a marker when run) never runs, no table is written | — |
 | **layers-example-builds**: the layered fixture (`full`: every layer kind, an `off` layer and every blend) builds a valid ARCL table that loops | checked | Header, size and player limits; last→first step ≤ largest step inside; rebuild byte-identical; the stack uses every kind in `LAYER_KEYS` and every blend in `BLENDS`. In Docker, `lights-packets` and `lights-seamless-loop` replay it through arc-lights (and `[aurora]` the preset's table) | — |
+
+## Proof scope
+
+Run `z3 tests/inv/bands.smt2` separately. The first query is satisfiable
+with base −48. The next two queries ask for a pixel outside the rows read
+and a mismatch between dirty selection and geometric overlap. Both return
+`unsat` for either rotation, dimensions 1 through 2400 and 16-row bands,
+including a partial last band. The model assumes a valid band index and
+clipped pixel coordinates. With these limits even the sum of absolute
+offset terms is below 35 million bytes, within signed 32-bit range.
+`band-address` compares the actual C functions with direct rotation at
+both ends of each column, pairing each width with one height. The model
+does not verify callers, the allocator or the C compiler.
+
+For an alpha row, partition bytes into zero, 255 and the remaining values.
+The alternatives are disjoint and cover every byte. Each match consumes
+the longest prefix of its class up to 64, 64 or 128 bytes respectively.
+Subtracting the tag and adding one recovers that length. The first two
+tags specify the repeated byte and the last carries the exact prefix.
+Induction on the remaining length gives exact reconstruction, with an
+empty row as the base case. For a ring row the decoder starts with 255
+everywhere and copies each maximal non-255 interval to its original
+position. The intervals are disjoint and cover every changed byte.
+This assumes a complete input raster, representable coordinates and at
+most 255 spans per row.
+
+For clocks, concatenation of formatted fields corresponds to union of
+their character sets. Consequently equality for each conversion suffices
+for any combination of those conversions and literal text in the same
+locale and zone. The reference check batches fields separated by `|`,
+which no field emits in the deployment locale. It checks glyph membership,
+not the width of a particular rendered string.
 
 ## Assumptions and what is not covered
 

@@ -119,8 +119,11 @@ docker run --rm -i --platform linux/amd64 arc-musl:3.20 sh -euc '
   gcc -O2 -w -o pp tests/inv/panel_props.c -l:libjpeg.a -lm
   ./pp textfmt musl 2>/dev/null | grep -E "^(PASS|FAIL)" || true
 ' | tee -a "$out"
-uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tests/inv/builder_props.py" | tee -a "$out" || true
-uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tests/inv/layers_props.py" | tee -a "$out" || true
+for suite in builder_props layers_props video_cache; do
+  { uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tests/inv/$suite.py" ||
+    echo "FAIL $suite exited unsuccessfully"; } | tee -a "$out"
+done
+(cd "$here" && sh tests/inv/deploy_props.sh || echo "FAIL deploy_props exited unsuccessfully") | tee -a "$out"
 [ -x "$here/arc/arctl" ] && echo "PASS arctl-executable arc/arctl keeps its exec bit, so deploy's scp ships a runnable arctl" | tee -a "$out" \
   || echo "FAIL arctl-executable arc/arctl is not executable: deploy copies it as mode 644 and the profile timers cannot run it" | tee -a "$out"
 pass=$(grep -c '^PASS' "$out" || true); fail=$(grep -c '^FAIL' "$out" || true)

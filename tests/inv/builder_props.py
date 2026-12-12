@@ -22,19 +22,26 @@ def prop(name, ok, detail):
 
 
 # strftime: every day for 100 years at noon and every second of one day
-bad = []
-for fmt in ["%H:%M", "%a %-d %b", "%Y", "%S", "%H:%M:%S", "%d/%m/%Y", "%A %B %-d, %Y", "%j"]:
-    cs = set(ab.strftime_charset(fmt))
-    t = dt.datetime(2026, 1, 1, 12)
-    seen = set()
-    while t.year < 2126:
-        seen |= set(t.strftime(fmt)); t += dt.timedelta(days=1)
-    t = dt.datetime(2026, 1, 1)
-    for _ in range(86400):
-        seen |= set(t.strftime(fmt)); t += dt.timedelta(seconds=1)
-    if not seen <= cs:
-        bad.append(f"{fmt!r} misses {''.join(sorted(seen - cs))!r}")
-prop("builder-strftime-glyphs", not bad, f"8 formats over 2026..2125 and every second of a day; {'; '.join(bad) or 'every character is in the baked set'}")
+# Test each accepted conversion separately so digits in one cannot mask
+# a missing character in another. Batch them in one strftime call per time.
+formats = ["%" + c for c in "aAbBcCdDeFgGhHIjmMnprRsStTuUVwWxXyYzZ%"]
+formats += ["%" + pad + c for pad in "-_0" for c in "CdegGHIjmMsSuUVwWyY"]
+formats += ["%H:%M", "%a %-d %b", "%H:%M:%S", "%d/%m/%Y", "%A %B %-d, %Y"]
+batch = "|".join(formats)
+seen = [set() for _ in formats]
+# Both player units use America/Bogota. An independent fixed offset also
+# checks that the builder has the zone data for the deployment.
+zone = dt.timezone(dt.timedelta(hours=-5), "-05")
+start = dt.datetime(2026, 1, 1, tzinfo=zone)
+for delta, count in [(dt.timedelta(days=1), (start.replace(year=2126) - start).days),
+                     (dt.timedelta(seconds=1), 86400)]:
+    t = start.replace(hour=12 if delta.days else 0)
+    for _ in range(count):
+        for chars, field in zip(seen, t.strftime(batch).split("|"), strict=True):
+            chars.update(field)
+        t += delta
+bad = [fmt for fmt, chars in zip(formats, seen) if ab.strftime_charset(fmt) != "".join(sorted(chars))]
+prop("builder-strftime-glyphs", not bad, f"{len(formats)} formats over 2026..2125 and every second of a day, differences {bad}")
 
 # printf: the domain of each numeric metric, every value at the format's precision (sampled when huge)
 bad = []
@@ -50,6 +57,42 @@ for fmt in ["%d%%", "%d°", "%7.1f Mb/s", "%7d %%", "up %d h", "%+.2f", "%5.0f"]
                 bad.append(f"{fmt!r} prints {s!r}")
                 break
 prop("builder-printf-glyphs", not bad, f"7 formats over every metric domain; {'; '.join(bad[:2]) or 'every character is in the baked set'}")
+
+# 5b60492: exactly one conversion, even when escaped percents touch it.
+bad = []
+for left in ("", "%%", "%%%%", "%%d "):
+    for right in ("", "%%", "%%f", " %%%%"):
+        for conv in ("%d", "%+.2f", "% 04d"):
+            fmt = left + conv + right
+            try:
+                if not set(fmt % 7) <= set(ab.printf_charset(fmt)):
+                    bad.append(fmt)
+            except ab.ThemeError:
+                bad.append(fmt)
+            for second in ("%d", " %f", "%%%d"):
+                try:
+                    ab.printf_charset(fmt + second)
+                    bad.append(fmt + second)
+                except ab.ThemeError:
+                    pass
+prop("builder-single-conversion", not bad, f"escaped percents and repeated conversions, failures {bad[:3]}")
+
+# Maximal runs split at the packet limit or the end of the row, whichever comes first.
+bad = []
+for width in (1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257):
+    for value, tag, limit in [(0, 0, 64), (255, 64, 64), (42, 128, 128)]:
+        row = bytes([value]) * width
+        expected = b""
+        for x in range(0, width, limit):
+            chunk = row[x:x + limit]
+            expected += bytes([tag + len(chunk) - 1]) + (chunk if tag == 128 else b"")
+        if ab.alpha_rle(row * 2, width, 2) != expected * 2:
+            bad.append((width, value))
+    alpha = bytes(rng.choice([0, 255, rng.randrange(256)]) for _ in range(width * 3))
+    ring = bytes(rng.choice([255, rng.randint(1, 100)]) for _ in range(width * width))
+    if ab.alpha_unrle(ab.alpha_rle(alpha, width, 3), width, 3) != alpha or ab.ring_unspans(ab.ring_spans(ring, width), width) != ring:
+        bad.append(width)
+prop("builder-row-codecs", not bad, f"packet boundaries and mixed rows, failures {bad}")
 
 # static elements: every kind is baked into the stats background where the theme puts it
 import tempfile  # noqa: E402

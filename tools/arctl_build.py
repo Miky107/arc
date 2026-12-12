@@ -38,6 +38,7 @@ import tomllib
 import types
 import urllib.request
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
@@ -285,30 +286,27 @@ def is_label(fmt: str) -> bool:
 
 
 def printf_charset(fmt: str) -> str:
-    lit = fmt.replace("%%", "%")
     if is_label(fmt):
-        return lit
-    i = lit.find("%")
-    # the conversion spec (flags, width, precision, d|f) is replaced by digits, sign, point and padding
-    j = i + 1
-    while j < len(lit) and lit[j] in "-+ #0123456789.":
-        j += 1
-    if i < 0 or j >= len(lit) or lit[j] not in "df":
+        return fmt.replace("%%", "%")
+    literal = r"(?:[^%]|%%)*"
+    match = re.fullmatch(fr"({literal})(%[-+ #0]*[0-9]*(?:[.][0-9]*)?[df])({literal})", fmt)
+    if not match:
         raise ThemeError(f"format {fmt!r} needs exactly one %d or %f")
-    return lit[:i] + lit[j + 1:] + "0123456789-. " + ("+" if "+" in lit[i:j] else "")
+    left, conv, right = match.groups()
+    return (left + right).replace("%%", "%") + "0123456789-. " + ("+" if "+" in conv else "")
+
+
+# A glyph set is a union, so fields need not take every combination.
+# First 100 days cover weekdays, day numbers and weeks 01..10. Walk
+# hours, minutes and seconds alongside them. Include every month and
+# two-digit year (including space padding), and both centuries.
+_PANEL_TZ = ZoneInfo("America/Bogota")  # arc-panel.service and arc-strip.service
+_CLOCK_SAMPLES = [dt.datetime(2026, 1, 1, tzinfo=_PANEL_TZ) + dt.timedelta(days=i, hours=i % 24, minutes=i % 60, seconds=i % 60)
+                  for i in range(100)] + [dt.datetime(2026 + i, 1 + i % 12, 15, tzinfo=_PANEL_TZ) for i in range(100)]
 
 
 def strftime_charset(fmt: str) -> str:
-    chars = set()
-    t = dt.datetime(2026, 1, 1, 12)
-    while t.year < 2126:  # every day for 100 years (years, weekdays, day numbers), then every second of a day
-        chars |= set(t.strftime(fmt))
-        t += dt.timedelta(days=1)
-    t = dt.datetime(2026, 1, 1)
-    for _ in range(24 * 3600):
-        chars |= set(t.strftime(fmt))
-        t += dt.timedelta(seconds=1)
-    return "".join(sorted(chars))
+    return "".join(sorted(set("".join(t.strftime(fmt) for t in _CLOCK_SAMPLES))))
 
 
 def ring_map(radius: int, width: int, start: float = 135, sweep: float = 270) -> bytes:
@@ -330,22 +328,12 @@ def alpha_rle(a: bytes, w: int, h: int) -> bytes:
     out = bytearray()
     for y in range(h):
         row = a[y * w:(y + 1) * w]
-        x = 0
-        while x < w:
-            v = row[x]
-            if v in (0, 255):
-                n = 1
-                while x + n < w and row[x + n] == v and n < 64:
-                    n += 1
-                out.append((0x00 if v == 0 else 0x40) + n - 1)
-                x += n
-            else:
-                n = 1
-                while x + n < w and row[x + n] not in (0, 255) and n < 128:
-                    n += 1
-                out.append(0x80 + n - 1)
-                out += row[x:x + n]
-                x += n
+        for run in re.finditer(rb"\x00{1,64}|\xff{1,64}|[^\x00\xff]{1,128}", row):
+            data = run[0]
+            tag = 0 if data[0] == 0 else 0x40 if data[0] == 255 else 0x80
+            out.append(tag + len(data) - 1)
+            if tag == 0x80:
+                out += data
     return bytes(out)
 
 
@@ -378,15 +366,7 @@ def ring_spans(m: bytes, side: int) -> bytes:
     out = bytearray()
     for y in range(side):
         row = m[y * side:(y + 1) * side]
-        spans, x = [], 0
-        while x < side:
-            if row[x] == 255:
-                x += 1
-                continue
-            s = x
-            while x < side and row[x] != 255:
-                x += 1
-            spans.append((s, row[s:x]))
+        spans = [(run.start(), run[0]) for run in re.finditer(rb"[^\xff]+", row)]
         if len(spans) > 255:
             raise ThemeError("ring row has too many spans")
         out.append(len(spans))
