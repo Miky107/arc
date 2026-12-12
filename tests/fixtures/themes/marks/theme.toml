@@ -1,0 +1,111 @@
+# Test fixture: bars drawn as marks (kind = "bar", style = "marks"), beside a
+# filled bar. Not pinned: its own invariants (tests/inv/panel_props.c marks) and
+# the size, fuzz and envelope checks. Sprites: dot.png (10x10 antialiased disc),
+# end.png (24x24, alpha falling off left to right), head.png (40x40 diamond with
+# a translucent rim and a transparent hole), so every alpha path is drawn.
+#   cpu:  mark, last and head        ram:  mark only (no head: the cut is X + W pct/100)
+#   temp: mark and head, odd pitch   disk: mark and last on a track
+# The clip is full's (made by tests/fixtures/stage.sh).
+
+[panel]
+fps = 12
+brightness = 70
+quality = 80
+size = [2400, 1080]
+font_dir = "../../fonts"
+
+[panel.fonts]
+clock = { file = "Fredoka.ttf", size = 120, weight = 500, tabular = true }
+row = { file = "Fredoka.ttf", size = 34, weight = 400, tabular = true }
+
+[[panel.regions]]
+kind = "video"
+x = 0
+width = 1200
+source = "../full/clip.mkv"
+start = 0
+duration = 1
+filter = "scale=1200:1080:flags=lanczos,format=rgb24"
+intermediate_q = 4
+
+[[panel.regions]]
+kind = "stats"
+x = 1200
+width = 1200
+gradient = ["#000000", "#10141c"]
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "clock"
+format = "%H:%M"
+font = "clock"
+at = [80, 40]
+anchor = "la"
+color = "#ffffff"
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+style = "marks"
+metric = "cpu"
+at = [80, 260]
+size = [1000, 48]
+mark = "dot.png"
+last = "end.png"
+head = "head.png"
+pitch = 36
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "cpu"
+format = "%03d"
+font = "row"
+at = [1080, 220]
+anchor = "rm"
+color = "#ffffff"
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+style = "marks"
+metric = "ram"
+at = [80, 400]
+size = [1000, 16]
+mark = "dot.png"
+pitch = 20
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+style = "marks"
+metric = "temp"
+at = [83, 520]
+size = [997, 41]
+mark = "dot.png"
+head = "head.png"
+pitch = 37
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+style = "marks"
+metric = "disk"
+at = [80, 660]
+size = [1000, 30]
+track = "#1a243c"
+mark = "dot.png"
+last = "end.png"
+pitch = 50
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+metric = "net_up"
+at = [80, 800]
+size = [1000, 20]
+colors = ["#304e87", "#d6e4f8"]
+
+[lights]
+kind = "off"

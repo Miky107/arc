@@ -272,6 +272,7 @@ struct graph {
 };
 struct widget {
     uint8_t type, region, metric, ref, halign, valign;
+    uint8_t marks;        /* a bar drawn as marks: its index in bundle.mk (0xFF: a filled bar) */
     int16_t x, y, w, h;
     uint8_t a[3], b[3];
     int16_t lo, hi;
@@ -281,6 +282,17 @@ struct widget {
     char drawn[48];       /* the same, as encoded in the region's cached bands */
     int32_t dlo, dhi;     /* landscape x range it touched there */
 };
+
+/* A bar drawn as marks (panel.bin v6, an optional section after the graphs, with
+ * sprites.bin): sprite `mark` repeated every `pitch` px along the box for the
+ * part the value has not reached, sprite `last` (or none, 0xFF: mark) in the
+ * final place, sprite `head` (or none) at the value. Sprites are straight-alpha
+ * RGBA, each within the box. */
+#define MARKS_REC 8
+#define MAX_SPRITES 16
+#define SPRITE_MAX 256
+struct marks { uint8_t wid, mark, last, head; uint16_t pitch; };
+struct sprite { uint16_t w, h; const unsigned char *px; };
 
 struct region {
     uint8_t kind;
@@ -323,6 +335,9 @@ struct bundle {
     unsigned char hdr[HDR_CAP]; size_t hdr_len; uint32_t hdr_sum;
     struct msource src[MAX_SOURCES]; int nsrc;
     struct graph gr[MAX_GRAPHS]; int ngr;
+    struct marks mk[MAX_WIDGETS]; int nmk;
+    struct sprite spr[MAX_SPRITES]; int nspr;
+    unsigned char *sprite_blob;
 };
 
 static void bundle_free(struct bundle *b) {
@@ -334,7 +349,7 @@ static void bundle_free(struct bundle *b) {
     for (int i = 0; i < MAX_FONTS; i++) free(b->fonts[i].g);
     for (int i = 0; i < b->nsrc; i++) if (b->src[i].fd >= 0) close(b->src[i].fd);
     for (int i = 0; i < b->ngr; i++) free(b->gr[i].hist);
-    free(b->glyph_blob); free(b->ring_blob);
+    free(b->glyph_blob); free(b->ring_blob); free(b->sprite_blob);
     memset(b, 0, sizeof *b);
 }
 
@@ -432,6 +447,28 @@ static int load_rings(struct bundle *b) {
             }
         }
     }
+    return 0;
+}
+
+/* sprites.bin: "ARCI", a count, then per sprite its width, height (1..SPRITE_MAX)
+ * and width x height RGBA pixels, straight alpha. Only a bundle with marks has it. */
+static int load_sprites(struct bundle *b) {
+    size_t n;
+    if (!(b->sprite_blob = slurp_at(b->dir, "sprites.bin", &n))) return -1;
+    const unsigned char *q = b->sprite_blob, *end = q + n;
+    if (n < 5 || memcmp(q, "ARCI", 4)) return fail("bad", "sprites.bin");
+    int ns = q[4]; q += 5;
+    if (!ns || ns > MAX_SPRITES) return fail("bad sprite count", "sprites.bin");
+    for (int i = 0; i < ns; i++) {
+        struct sprite *s = &b->spr[i];
+        if (end - q < 4) return fail("truncated", "sprites.bin");
+        RD(s->w, q, 2); RD(s->h, q, 2);
+        if (!s->w || !s->h || s->w > SPRITE_MAX || s->h > SPRITE_MAX) return fail("bad sprite size", "sprites.bin");
+        if ((size_t)(end - q) < (size_t)s->w * s->h * 4) return fail("truncated", "sprites.bin");
+        s->px = q; q += (size_t)s->w * s->h * 4;
+    }
+    if (q != end) return fail("trailing bytes in", "sprites.bin");
+    b->nspr = ns;
     return 0;
 }
 
@@ -597,7 +634,7 @@ static int load_bundle(const char *path, struct bundle *b) {
         RD(w->x, q, 2); RD(w->y, q, 2); RD(w->w, q, 2); RD(w->h, q, 2);
         RD(w->a, q, 3); RD(w->b, q, 3); RD(w->lo, q, 2); RD(w->hi, q, 2);
         RD(w->fmt, q, 32); RD(w->missing, q, 8);
-        w->fmt[31] = 0; w->missing[7] = 0;
+        w->fmt[31] = 0; w->missing[7] = 0; w->marks = 0xFF;
         if (w->region >= nr || b->reg[w->region].kind != R_STATS) { fail("bad widget", NULL); goto out; }
     }
     if (q + 1 > end) { fail("truncated", "panel.bin"); goto out; }
@@ -636,6 +673,21 @@ static int load_bundle(const char *path, struct bundle *b) {
         if (!(g->hist = malloc((size_t)g->n * 2 * sizeof *g->hist))) { fail("out of memory", NULL); goto out; }
         for (int k = 0; k < 2 * g->n; k++) g->hist[k] = G_NONE;
     }
+    if (q < end) { /* bars drawn as marks: only a bundle that has them carries the section */
+        uint8_t nm; RD(nm, q, 1);
+        if (!nm || nm > nw || (size_t)(end - q) < (size_t)nm * MARKS_REC) { fail("bad marks section", "panel.bin"); goto out; }
+        if (load_sprites(b)) goto out;
+        for (int i = 0; i < nm; i++) {
+            struct marks *k = &b->mk[i];
+            RD(k->wid, q, 1); RD(k->mark, q, 1); RD(k->last, q, 1); RD(k->head, q, 1); RD(k->pitch, q, 2); q += 2;
+            b->nmk = i + 1;
+            if (k->wid >= nw || b->wid[k->wid].type != W_BAR || b->wid[k->wid].marks != 0xFF || k->mark >= b->nspr
+                || (k->last != 0xFF && k->last >= b->nspr) || (k->head != 0xFF && k->head >= b->nspr) || !k->pitch) {
+                fail("bad marks", NULL); goto out;
+            }
+            b->wid[k->wid].marks = (uint8_t)i;
+        }
+    }
     if (q != end) { fail("trailing bytes in", "panel.bin"); goto out; }
     for (int i = 0; i < nw; i++)
         if (b->wid[i].metric >= M_COUNT + ns) { fail("widget names a metric source the bundle lacks", NULL); goto out; }
@@ -662,6 +714,12 @@ static int load_bundle(const char *path, struct bundle *b) {
             if (w->x - r < 0 || w->x + r >= rw || w->y - r < 0 || w->y + r >= lh) { fail("ring outside region", NULL); goto out; }
         } else if (w->type == W_BAR) {
             if (w->x < 0 || w->y < 0 || w->x + w->w > b->reg[w->region].w || w->y + w->h > lh) { fail("bar outside region", NULL); goto out; }
+            if (w->marks != 0xFF) { /* every sprite within the box */
+                const struct marks *k = &b->mk[w->marks];
+                uint8_t ids[3] = {k->mark, k->last, k->head};
+                for (int j = 0; j < 3; j++)
+                    if (ids[j] != 0xFF && (b->spr[ids[j]].w > w->w || b->spr[ids[j]].h > w->h)) { fail("a mark larger than its bar", NULL); goto out; }
+            }
         } else if (w->type == W_GRAPH) {
             if (w->ref >= ng || b->gr[w->ref].wid != i) { fail("graph widget without its graph", NULL); goto out; }
             if (w->x < 0 || w->y < 0 || w->w < 2 || w->h < 2 || w->x + w->w > b->reg[w->region].w || w->y + w->h > lh) { fail("graph outside region", NULL); goto out; }
@@ -1047,6 +1105,7 @@ static void ramp(const struct widget *w, int pct, unsigned char col[3]) {
 /* A widget resolved once per render: text laid out, value and colour fixed. */
 struct placed {
     int pct, lo, hi;              /* lo..hi: landscape x range it can touch */
+    int clo, chi;                 /* the part of it that depends on the value (marks: around the head; else lo..hi) */
     double top;                   /* graph: the scale's top (graph_top) */
     unsigned char col[3];
     int base, n;                  /* text: baseline and glyph count */
@@ -1084,6 +1143,26 @@ static void bands_of(const struct bundle *b, const struct region *r, int lo, int
     else { *k0 = lo / BAND; *k1 = (hi - 1) / BAND + 1; }
 }
 
+/* A bar drawn as marks, at pct: places k = 0..n-1 have centres c2 (doubled
+ * landscape x) lastc2 - 2 (n - 1 - k) pitch, so that the last sprite (or the
+ * mark) ends at the box's right edge and the first mark starts in it; the head's
+ * left edge travels X .. X + W - its width. A place shows its sprite while its
+ * centre is right of the head's (of X + W pct / 100 without a head); the head is
+ * drawn over the marks. Sprites are centred vertically, at left (c2 - width) / 2.
+ * reach: the widest mark, so a value change touches only hx - reach .. hx + hw + reach
+ * at the old and new value and what lies between. */
+struct mgeom { int n, lastc2, hx, hw, hc2, reach; };
+static void marks_geom(const struct bundle *b, const struct widget *w, int pct, struct mgeom *g) {
+    const struct marks *k = &b->mk[w->marks];
+    int mw = b->spr[k->mark].w, e = k->last != 0xFF ? b->spr[k->last].w : mw;
+    g->hw = k->head != 0xFF ? b->spr[k->head].w : 0;
+    g->n = (2 * w->w - e - mw) / (2 * k->pitch) + 1;
+    g->lastc2 = 2 * (w->x + w->w) - e;
+    g->hx = w->x + (w->w - g->hw) * pct / 100;
+    g->hc2 = 2 * g->hx + g->hw;
+    g->reach = mw > e ? mw : e;
+}
+
 static void place(struct bundle *b, const struct widget *w, const struct metrics *m, struct placed *p) {
     if (w->type == W_TEXT) {
         char s[48];
@@ -1107,6 +1186,13 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
         ramp(w, p->pct, p->col);
         int r = b->rings[w->ref].r;
         p->lo = p->pct > 0 ? w->x - r : 0; p->hi = p->pct > 0 ? w->x + r + 1 : 0;
+    } else if (w->type == W_BAR && w->marks != 0xFF) {
+        struct mgeom g;
+        p->pct = widget_pct(w, m);
+        marks_geom(b, w, p->pct, &g);
+        p->lo = w->x; p->hi = w->x + w->w;
+        p->clo = g.hx - g.reach; p->chi = g.hx + g.hw + g.reach;
+        return;
     } else if (w->type == W_BAR) {
         p->pct = widget_pct(w, m);
         ramp(w, p->pct, p->col);
@@ -1115,6 +1201,7 @@ static void place(struct bundle *b, const struct widget *w, const struct metrics
         p->top = graph_top(&b->gr[w->ref]);
         p->lo = w->x; p->hi = w->x + w->w;
     }
+    p->clo = p->lo; p->chi = p->hi;
 }
 
 static void draw_text(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
@@ -1156,6 +1243,39 @@ static void draw_ring(struct bundle *b, int xa, int xb, const struct widget *w, 
                 if (q[px - s0] <= pct) { unsigned char *d = at(px, py); d[0] = c0; d[1] = c1; d[2] = c2; }
             q += sn;
         }
+    }
+}
+
+/* Sprite s with its top-left at (x, y), in the band's columns [xa, xb): straight
+ * alpha over the pixel, rounded as text is. */
+static void blit(const struct sprite *s, int x, int y, int xa, int xb) {
+    int lo = xa > x ? xa : x, hi = xb < x + s->w ? xb : x + s->w;
+    for (int sy = 0; sy < s->h; sy++) {
+        const unsigned char *q = s->px + ((size_t)sy * s->w + (size_t)(lo - x)) * 4;
+        for (int px = lo; px < hi; px++, q += 4) {
+            if (!q[3]) continue;
+            unsigned char *d = at(px, y + sy);
+            if (q[3] == 255) { d[0] = q[0]; d[1] = q[1]; d[2] = q[2]; continue; }
+            for (int c = 0; c < 3; c++) d[c] = d[c] + ((int)(q[c] - d[c]) * (int)q[3] + 127) / 255;
+        }
+    }
+}
+
+static void draw_marks(const struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
+    const struct marks *k = &b->mk[w->marks];
+    struct mgeom g;
+    marks_geom(b, w, p->pct, &g);
+    for (int j = 0; j < g.n; j++) {
+        int c2 = g.lastc2 - 2 * (g.n - 1 - j) * k->pitch;
+        if (c2 <= g.hc2) continue; /* reached */
+        const struct sprite *s = &b->spr[j == g.n - 1 && k->last != 0xFF ? k->last : k->mark];
+        int x = (c2 - s->w) / 2;
+        if (x >= xb || x + s->w <= xa) continue;
+        blit(s, x, w->y + (w->h - s->h) / 2, xa, xb);
+    }
+    if (k->head != 0xFF) {
+        const struct sprite *s = &b->spr[k->head];
+        if (g.hx < xb && g.hx + s->w > xa) blit(s, g.hx, w->y + (w->h - s->h) / 2, xa, xb);
     }
 }
 
@@ -1277,6 +1397,7 @@ static void draw_graph(struct bundle *b, int xa, int xb, const struct widget *w,
 static void draw_widget(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
     if (w->type == W_TEXT) draw_text(b, xa, xb, w, p);
     else if (w->type == W_RING) draw_ring(b, xa, xb, w, p);
+    else if (w->type == W_BAR && w->marks != 0xFF) draw_marks(b, xa, xb, w, p);
     else if (w->type == W_BAR) draw_bar(xa, xb, w, p);
     else draw_graph(b, xa, xb, w, p);
 }
@@ -1343,14 +1464,18 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
         place(b, w, m, &placed[i]);
         widget_key(b, w, m, t, sizeof t);
         if (r->cached && !strcmp(t, w->drawn)) continue;
-        int lo[2] = {w->dlo, placed[i].lo}, hi[2] = {w->dhi, placed[i].hi};
+        int lo[2] = {w->dlo, placed[i].clo}, hi[2] = {w->dhi, placed[i].chi};
+        if (w->marks != 0xFF && r->cached) { /* marks: what lies between the old and the new head changes too */
+            lo[0] = lo[0] < lo[1] ? lo[0] : lo[1]; hi[0] = hi[0] > hi[1] ? hi[0] : hi[1];
+            lo[1] = hi[1] = 0;
+        }
         for (int k = 0; k < 2; k++) {
             int k0, k1;
             bands_of(b, r, lo[k], hi[k], &k0, &k1);
             memset(dirty + k0, 1, (size_t)(k1 - k0));
         }
         memcpy(w->drawn, t, sizeof w->drawn);
-        w->dlo = placed[i].lo; w->dhi = placed[i].hi;
+        w->dlo = placed[i].clo; w->dhi = placed[i].chi;
     }
     int k0 = 0;
     while (k0 < nb && !dirty[k0]) k0++;

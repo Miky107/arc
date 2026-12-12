@@ -56,7 +56,7 @@ above it. Build one folder with
 The schema, by example: `tests/fixtures/themes/full/theme.toml` uses every
 region, static, widget and layer kind, a graph with two series among them
 (`dim` and `aurora` show `extends`, lights off and the aurora preset; `sources`
-declares metric sources and graphs one; `strip90` and `strip270` are a 428x142
+declares metric sources and graphs one; `marks` draws bars as marks; `strip90` and `strip270` are a 428x142
 screen at both rotations, `left` the same with the stats region first and its
 split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
 `off` is `full` with the panel and the fans off).
@@ -72,7 +72,7 @@ split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
                        # or "stats" (gradient = [top, bottom])
 [panel.sources.NAME]   # a metric read from a file: path, key?, field?, scale?, offset?, rate?, range
 [[panel.static]]       # baked into a stats region: text, line, rect, image
-[[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar, graph;
+[[panel.widgets]]      # live: text (printf or strftime format, missing), ring, bar (filled or marks), graph;
                        # metric: cpu temp ram disk net_down net_up uptime_h clock date, or a source
 [strip]                # optional: a second screen, the same keys as [panel] (strip.device required)
 [lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
@@ -225,6 +225,38 @@ swings between the bottom and the top every sample or two; `arc-panel check`
 sizes every graph at its worst history, so a theme with large graphs may need
 a longer period, a lower box or a thinner line to fit (`winter` in
 arc-themes is sized this way).
+
+A bar may instead be drawn as marks (`style = "marks"`; the default, `"fill"`,
+is the coloured bar): a small image repeated along the box for the part the
+value has not reached, another in the final place, and one at the value, like
+a row of beads that something walks along and picks up:
+
+```toml
+[[panel.widgets]]
+region = 0
+kind = "bar"
+style = "marks"
+metric = "cpu"
+at = [190, 420]
+size = [1096, 52]             # every image fits in the box, centred on its height
+mark = "dot.png"              # RGBA, repeated every `pitch` px
+pitch = 38
+last = "big-dot.png"          # optional: the final place (default: mark)
+head = "walker.png"           # optional: at the value
+track = "#101010"             # optional, as for a filled bar
+```
+
+The places run from the box's right edge (the last image ends there) back to
+its left, `pitch` apart; the head's left edge moves from the box's left edge
+at 0 to its right edge minus the head's width at 100. A place keeps its image
+while its centre is right of the head's centre (without a head, right of
+`x + width * value / 100`); the head is drawn over them. Images are
+straight-alpha RGBA, at most 256x256 and 16 per theme (one file is stored
+once, in the bundle's `sprites.bin`); the box takes no `colors` or `ramp`. A
+change of value re-encodes only the bands between the old and the new head
+(plus the widest mark either side). A theme without a marked bar bakes the same
+bytes as before; a player older than marks refuses a bundle that has them
+(`trailing bytes in panel.bin`).
 
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the

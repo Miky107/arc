@@ -52,6 +52,8 @@ DOMAIN = {"cpu": (0, 100), "temp": (-50, 150), "ram": (0, 100), "disk": (0, 100)
           "net_down": (0, 100000), "net_up": (0, 100000), "uptime_h": (0, 1e6)}
 MAX_SOURCES = 8
 MAX_GRAPHS = 8
+MAX_SPRITES = 16  # arc-panel's MAX_SPRITES and SPRITE_MAX: the images of bars drawn as marks
+SPRITE_MAX = 256
 PANEL_VERSION = 6
 DISPLAY_PORTS = ["hongtai-cdc"]  # arc-panel's display_ports[], in order
 HALIGN = {"l": 0, "m": 1, "r": 2}
@@ -536,6 +538,48 @@ def graph_record(g: dict, wi: int, metric_names: list) -> bytes:
     return rec
 
 
+def marks_spec(w: dict, wi: int, base: Path, sprites: list, sprite_ids: dict) -> tuple:
+    """A bar with style = "marks": sprite `mark` every `pitch` px along the box for the part
+    the value has not reached, `last` in the final place, `head` at the value (arc-panel's
+    marks_geom). Images are RGBA, each within the box; one file is stored once."""
+    unknown = set(w) - {"region", "kind", "metric", "at", "size", "style", "mark", "last", "head", "pitch", "track"}
+    if unknown:
+        raise ThemeError(f"widget {wi}: a bar with style \"marks\" takes no {sorted(unknown)}")
+    pitch = w.get("pitch")
+    if not isinstance(pitch, int) or isinstance(pitch, bool) or not 1 <= pitch <= 0xFFFF:
+        raise ThemeError(f"widget {wi}: pitch, an integer number of pixels from one mark to the next, is required")
+    W, H = w["size"]
+    ids = []
+    for key in ("mark", "last", "head"):
+        if key not in w:
+            if key == "mark":
+                raise ThemeError(f"widget {wi}: a bar with style \"marks\" needs mark (an image)")
+            ids.append(0xFF)
+            continue
+        path = used(base / w[key]).resolve()
+        if path not in sprite_ids:
+            with Image.open(path) as im:
+                im = im.convert("RGBA")
+            if not (1 <= im.width <= SPRITE_MAX and 1 <= im.height <= SPRITE_MAX):
+                raise ThemeError(f"widget {wi}: {w[key]} is {im.width}x{im.height}, at most {SPRITE_MAX}x{SPRITE_MAX}")
+            if len(sprites) >= MAX_SPRITES:
+                raise ThemeError(f"at most {MAX_SPRITES} mark images")
+            sprite_ids[path] = len(sprites)
+            sprites.append(im)
+        im = sprites[sprite_ids[path]]
+        if im.width > W or im.height > H:
+            raise ThemeError(f"widget {wi}: {key} {w[key]} ({im.width}x{im.height}) does not fit the bar's {W}x{H}")
+        ids.append(sprite_ids[path])
+    return (*ids, pitch)
+
+
+def sprite_blob(sprites: list) -> bytes:
+    out = bytearray(b"ARCI") + struct.pack("<B", len(sprites))
+    for im in sprites:
+        out += struct.pack("<HH", im.width, im.height) + im.tobytes()
+    return bytes(out)
+
+
 def fixed(s: str, n: int) -> bytes:
     b = s.encode()
     if len(b) >= n:
@@ -627,6 +671,9 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     rings: list[tuple[int, int]] = []
     records = []
     graphs: list[tuple[int, dict]] = []  # (widget index, spec)
+    marks: list[bytes] = []  # bars drawn as marks: their records, and the sprites they name
+    sprites: list = []
+    sprite_ids: dict = {}
     domains = {**DOMAIN, **{n: tuple(struct.unpack_from("<4d", rec, 128 + 32 + 4)[2:]) for n, rec in sources}}
     for wi, w in enumerate(widgets):
         ri = w["region"]
@@ -652,7 +699,15 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             X, Y = w["at"]
             a = colour(w["color"])
             kind = 0
+        elif w["kind"] == "bar" and w.get("style", "fill") == "marks":
+            mark, last, head, pitch = marks_spec(w, wi, base, sprites, sprite_ids)
+            marks.append(struct.pack("<BBBBHH", wi, mark, last, head, pitch, 0))
+            X, Y = w["at"]
+            W, H = w["size"]
+            kind = 2
         elif w["kind"] in ("ring", "bar"):
+            if w["kind"] == "bar" and w.get("style", "fill") != "fill":
+                raise ThemeError(f"widget {wi}: bar style {w['style']!r} is \"fill\" or \"marks\"")
             a, b = (colour(c) for c in w["colors"])
             lo, hi = w.get("ramp", [0, 100])
             if w["kind"] == "ring":
@@ -755,6 +810,9 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             + dev["record"])
     tail = (struct.pack("<B", len(sources)) + b"".join(rec for _, rec in sources)
             + struct.pack("<B", len(graphs)) + b"".join(graph_record(g, wi, metric_names) for wi, g in graphs))
+    if marks:  # only a bundle with marks carries the section and sprites.bin: others keep their bytes
+        tail += struct.pack("<B", len(marks)) + b"".join(marks)
+        (dest / "sprites.bin").write_bytes(sprite_blob(sprites))
     (dest / "panel.bin").write_bytes(head + b"".join(region_recs) + b"".join(records) + tail)
     return {"fps": fps, "brightness": brightness, "quality": quality, "regions": len(regions), "widgets": len(records),
             "fonts": {n: i for n, i in font_ids.items()}, "rings": rings,

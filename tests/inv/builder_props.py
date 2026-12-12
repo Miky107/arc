@@ -235,4 +235,36 @@ except ab.ThemeError as e:
 prop("builder-panel-off", not bad, f"kind off recognised (also over a designed parent's keys), other kinds refused, a strip beside it not checked against the panel; "
      f"{'; '.join(bad[:3]) or 'all as expected'}")
 
+# bars drawn as marks: the section and sprites.bin only when a bar has style = "marks"; malformed ones refused
+bad = []
+from PIL import Image  # noqa: E402
+for name, size in (("dot.png", (8, 8)), ("big.png", (60, 60)), ("head.png", (20, 20))):
+    Image.new("RGBA", size, (255, 200, 0, 255)).save(work / name)
+bar = {"region": 0, "kind": "bar", "style": "marks", "metric": "cpu", "at": [10, 60], "size": [400, 30], "mark": "dot.png", "pitch": 16}
+def marks_panel(*bars):
+    return {"panel": {**stats, "device": dev, "widgets": list(bars)}}
+try:
+    ab.build_panel(marks_panel(), work, work / "m0", work)
+    ab.build_panel(marks_panel({**bar, "head": "head.png", "last": "head.png"}, {**bar, "metric": "ram", "at": [10, 100]}), work, work / "m1", work)
+    pb, sp = (work / "m1" / "panel.bin").read_bytes(), (work / "m1" / "sprites.bin").read_bytes()
+    if (work / "m0" / "sprites.bin").exists():
+        bad.append("a bundle without marks has sprites.bin")
+    if pb[-17:] != struct.pack("<B", 2) + struct.pack("<BBBBHH", 0, 0, 1, 1, 16, 0) + struct.pack("<BBBBHH", 1, 0, 255, 255, 16, 0):
+        bad.append(f"marks section {pb[-17:].hex()}")
+    if sp != b"ARCI\x02" + struct.pack("<HH", 8, 8) + b"\xff\xc8\x00\xff" * 64 + struct.pack("<HH", 20, 20) + b"\xff\xc8\x00\xff" * 400:
+        bad.append("sprites.bin: not two sprites (one file stored once), RGBA")
+except ab.ThemeError as e:
+    bad.append(f"valid marks refused: {e}")
+refused = {"no mark": {k: v for k, v in bar.items() if k != "mark"}, "no pitch": {k: v for k, v in bar.items() if k != "pitch"},
+           "pitch 0": {**bar, "pitch": 0}, "pitch 1.5": {**bar, "pitch": 1.5}, "a head taller than the bar": {**bar, "head": "big.png"},
+           "colors on marks": {**bar, "colors": ["#000000", "#ffffff"]}, "an unknown style": {**bar, "style": "dots"}}
+for what, w in refused.items():
+    try:
+        ab.build_panel(marks_panel(w), work, work / f"mr-{len(bad)}-{what.replace(' ', '-')}", work)
+        bad.append(f"{what}: accepted")
+    except ab.ThemeError:
+        pass
+prop("builder-marks-schema", not bad, f"a bundle without marks has no sprites.bin; two marked bars give the section (wid, mark, last, head, pitch) and one RGBA sprite per file; "
+     f"{len(refused)} malformed ones refused (no mark or pitch, a bad pitch, a sprite larger than the bar, fill keys, an unknown style); {'; '.join(bad[:3]) or 'all as expected'}")
+
 sys.exit(1 if failures else 0)
