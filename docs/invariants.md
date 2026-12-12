@@ -1,5 +1,15 @@
 # arctl invariants
 
+`make test` uses the historical Python compiler as a reference. Its builder
+properties, including the effect.py opt-in below, apply to that reference.
+`make native-test` builds the same declarative fixtures with Rust and
+compares portable records when the reference profiles exist. Font rasterization,
+ring edges and static backgrounds can differ. To exercise the players on
+these native bundles, run `ARC_PROFILES="$PWD/build/native-profiles" tests/invariants.sh`.
+The host-side Python properties in that run still exercise the reference.
+`tests/alloc.sh` checks direct player allocation calls over 40 steady frames
+with file outputs. Startup, reload and internal libc calls are outside that check.
+
 Known rules for the players, arctl and the builder, how each is checked,
 and what broke. Run the executable properties with
 

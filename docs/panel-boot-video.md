@@ -21,9 +21,9 @@ On arc (the player holds the port, so stop it first):
 ```sh
 ffmpeg -f lavfi -i color=black:s=1080x2400:r=30:d=2 -c:v libx264 -pix_fmt yuv420p black.mp4
 systemctl --user stop arc-panel arc-strip
-python3 -I tools/panel_boot_video.py info  /dev/ttyACM1             # must print "width":2400
-python3 -I tools/panel_boot_video.py start /dev/ttyACM1 black.mp4
-python3 -I tools/panel_boot_video.py sleep /dev/ttyACM1 black.mp4
+arc-boot info  /dev/ttyACM1             # must print "width":2400
+arc-boot start /dev/ttyACM1 black.mp4
+arc-boot sleep /dev/ttyACM1 black.mp4
 systemctl --user start arc-panel arc-strip
 ```
 

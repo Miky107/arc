@@ -16,10 +16,11 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
 step() { printf '== %s\n' "$*"; }
+tests/reference.sh
 step "build regressions"; uv run -q --python '>=3.12' --with 'pillow==13.0.0' python tests/inv/build_props.py
 step "players";  ./arctl bin >/dev/null
-step "profiles"; tests/fixtures/stage.sh >/dev/null
-for t in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do ./arctl build build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done
+step "reference profiles"; tests/fixtures/stage.sh >/dev/null
+for t in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do uv run -q --python '>=3.12' --with pillow==13.0.0 python build/reference/arctl_build.py build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done
 now=$(mktemp); log=$(mktemp); trap 'rm -f "$now" "$log"' EXIT
 step "invariants"; tests/invariants.sh > "$log" 2>&1 || { cat "$log"; exit 1; }; tail -1 "$log"
 step "pin"

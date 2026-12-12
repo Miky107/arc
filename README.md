@@ -1,33 +1,62 @@
 # arc display stack
 
-Drives the cooler LCD (HONGTAI 6.67", 2400x1080) and the ARGB fans (ASUS Aura
-USB, Direct mode) of a headless Linux server, with two small static C players
-and a theme builder that runs on another machine.
+Arc drives a 2400×1080 cooler LCD, a 428×142 strip and ASUS Aura ARGB fans
+on a headless Linux x86-64 PC. GitHub Actions builds two archives on pushes
+to main, version tags and manual runs. Download the artifact for the
+desired commit and unpack the artifact ZIP on the build host.
 
-- `panel/arc-panel.c`: plays a bundle on the LCD (and, as a second instance,
-  the profile's strip design on the 428x142 strip). Animation strips are
-  pre-encoded and sent by sendfile; the stats strip's bands are re-encoded only
-  when a value they show changes (or a history graph scrolls). A static musl
-  binary, about 0.4 MB RSS (docs/players-small.md).
-- `panel/arc-bake.c`: build-machine tool that bakes video frames into
-  animation strips; only it links the JPEG decoder.
-- `lights/arc-lights.c`: plays a baked colour loop on the Aura controller
-  through hidraw. About 0.07 MB RSS.
-- `tools/arctl_build.py`: compiles a theme folder (`<dir>/theme.toml`, kept
-  anywhere) into a profile.
-- `arc/arctl`: on the server, `arctl use|list|status|schedule`.
+## Use the prebuilt packages
 
-## Build and deploy (from the build machine)
-
-Needs Docker (linux/amd64), `uv` and `ffmpeg`.
+On a Linux x86-64 build host (Ubuntu 24.04), with ffmpeg for video, curl
+for remote sources and SSH and rsync for deployment, run
 
 ```sh
-make                        # static players, then one profile per theme folder in ../arc-themes
-make THEMES=~/my-themes     # or any folder of theme folders
-make test                   # invariants and the byte-for-byte pin (on test fixtures)
-make deploy HOST=arc        # players, units and profiles (only changed files travel);
-                            # a running player whose binary changed is restarted
-ssh arc 'arctl list'        # the deployed profiles; then: arctl use PROFILE
+sha256sum -c SHA256SUMS
+tar xzf arc-builder.tar.gz
+arc-builder/arctl build ../arc-themes/winter --out profiles
+arc-builder/arctl deploy arc profiles winter
+ssh arc '~/.local/bin/arctl use winter'
+```
+
+Deploy copies the players, service templates and selected profiles. It
+refreshes changed running players and prints any remaining system setup.
+The CI artifact excludes private themes. Supply them only on the build host.
+
+For an offline installation, copy the verified `arc-runtime.tar.gz` to
+Arc and run the following as the player user.
+
+```sh
+tar xzf arc-runtime.tar.gz
+./arc-runtime/install.sh
+```
+
+The installer leaves profiles and running services untouched. Import a
+built profile under `~/.local/share/arc/profiles/` before selecting it.
+The runtime needs a shell and systemd for management. It requires no
+compiler, Python, Docker, ffmpeg or theme sources.
+
+## Components
+
+- Rust compiles theme inheritance, expressions, fonts, graphics, animation
+  metadata and LED layers into checked bundles. The build host uses
+  `arc-bake` (C) for JPEG strips and the shipped panel player for previews.
+- Zig handles pacing, reloads and changed HID windows with fixed buffers.
+  C handles Linux device access, signals and service notifications.
+- The C panel player streams pre-encoded animation and re-encodes only
+  dirty bands. A second instance handles the strip. C helpers exchange
+  profiles and optionally upload boot clips.
+
+## Build from source
+
+Development requires Rust stable, Zig 0.14.1, Docker (linux/amd64), make
+and ffmpeg. Tests use uv and a full Git checkout. `tests/reference.sh` stages
+the historical Python/Pillow compiler in `build/reference`. Neither archive includes it.
+
+```sh
+make THEMES=../arc-themes
+make test                 # reference fixtures, invariants and byte pins
+make native-test          # native fixtures and portable record comparisons
+make package              # on Linux x86-64, write both kits to out/dist
 ```
 
 `make` stops with an error if `THEMES` holds no folder with a `theme.toml`.
@@ -78,7 +107,7 @@ split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
                        # ring (any arc, optionally with a head), bar (filled, upwards or marks), graph;
                        # metric: cpu temp ram disk net_down net_up uptime_h clock date, or a source
 [strip]                # optional: a second screen, the same keys as [panel] (strip.device required)
-[lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
+[lights]               # kind = "baked" or "off"; effect = layers | aurora
 [[lights.layers]]      # docs/lights.md
 ```
 
@@ -370,9 +399,9 @@ older than heads refuses it.
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the
 loop; the `aurora` preset is three of them.
-A theme may instead ship `effect.py`, which runs on the build machine only with
-`run_effect_py = true` in its own theme.toml. Schema and the trust boundary:
-`docs/lights.md`.
+Migrate legacy `effect.py` themes to layers or the aurora preset before
+building. The native compiler rejects executable effects even when the
+old opt-in is set. See [light effects](docs/lights.md).
 
 ## Screens off
 

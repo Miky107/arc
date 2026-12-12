@@ -14,7 +14,7 @@ THEMES ?= ../arc-themes
 OUT ?= build/profiles
 HOST ?= arc
 
-BIN := out/bin/arc-panel out/bin/arc-lights out/bin/arc-bake out/bin/arc-swap
+BIN := out/bin/arc-panel out/bin/arc-lights out/bin/arc-bake out/bin/arc-swap out/bin/arc-boot
 NAMES := $(notdir $(patsubst %/theme.toml,%,$(wildcard $(THEMES)/*/theme.toml)))
 PROFILES := $(NAMES:%=$(OUT)/%/manifest.json)
 
@@ -33,11 +33,14 @@ ifneq ($(filter-out $(wildcard $(BIN)),$(BIN)),)
 .PHONY: missing-bin
 out/bin/arc-panel: missing-bin
 endif
-out/bin/arc-panel: $(wildcard panel/*.c panel/*.h) lights/arc-lights.c tools/arc-swap.c
+out/bin/arc-panel: $(wildcard panel/*.c panel/*.h) $(wildcard lights/*.zig) lights/arc-lights.c $(wildcard tools/arc-*.c)
 	./arctl bin >/dev/null
 $(filter-out out/bin/arc-panel,$(BIN)): out/bin/arc-panel
 
-$(OUT)/%/manifest.json: $(THEMES)/%/theme.toml $(BIN) tools/arctl_build.py
+out/bin/arc-compile: $(wildcard native/src/*.rs native/Cargo.* tools/linux-run)
+	./arctl compiler
+
+$(OUT)/%/manifest.json: $(THEMES)/%/theme.toml $(BIN) out/bin/arc-compile
 	./arctl build $(THEMES)/$* --out $(OUT) >/dev/null
 
 -include $(foreach n,$(NAMES),$(OUT)/.$(n).d)
@@ -50,3 +53,11 @@ deploy: all
 
 clean:
 	rm -rf out build
+
+.PHONY: package native-test
+package: bin out/bin/arc-compile
+	tools/package.sh
+
+native-test: bin out/bin/arc-compile
+	cargo test --manifest-path native/Cargo.toml --locked
+	tests/native.sh

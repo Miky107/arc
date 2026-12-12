@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path("tools").resolve()))
+sys.path.insert(0, str(Path("build/reference").resolve()))
 import arctl_build as ab
 
 
@@ -109,11 +109,11 @@ class Build(unittest.TestCase):
         # Use Make's real deploy recipe, with a current manifest and a stale sibling.
         for name in ("active", "stale"):
             (self.root / "profiles" / name).mkdir(parents=True)
-        for src in ("tools/arc-swap.c", "tools/arctl_build.py", "lights/arc-lights.c", "themes/active/theme.toml"):
+        for src in ("tools/arc-swap.c", "native/src/main.rs", "lights/arc-lights.c", "themes/active/theme.toml"):
             path = self.root / src
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
-        for name in ("arc-panel", "arc-lights", "arc-bake", "arc-swap"):
+        for name in ("arc-panel", "arc-lights", "arc-bake", "arc-swap", "arc-boot", "arc-compile"):
             (self.bin / name).touch()
         (self.root / "profiles/active/manifest.json").touch()
         for src in ("Makefile", "arctl"):

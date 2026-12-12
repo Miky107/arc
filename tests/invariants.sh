@@ -11,11 +11,11 @@ if ! docker image inspect "$img" >/dev/null 2>&1; then
   printf 'FROM --platform=linux/amd64 arc-build:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 systemd >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
     | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
 fi
-for p in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do [ -f "$here/build/test/profiles/$p/manifest.json" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
+P=${ARC_PROFILES:-$here/build/test/profiles}
+for p in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do [ -f "$P/$p/manifest.json" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 # A second screen ([strip]) adds <profile>/strip and changes nothing else: duo is full plus a strip.
-P=$here/build/test/profiles
 d=$(diff -r "$P/full/panel" "$P/duo/panel" 2>&1; diff -r "$P/full/lights" "$P/duo/lights" 2>&1)
 if [ -z "$d" ] && [ ! -e "$P/full/strip" ] && [ -f "$P/duo/strip/panel.bin" ] \
    && [ "$(ls "$P/duo" | tr '\n' ' ')" = "lights manifest.json panel strip " ] && grep -q '"strip"' "$P/duo/manifest.json" && ! grep -q '"strip"' "$P/full/manifest.json"; then
@@ -37,12 +37,13 @@ fi
 # show what it showed with this one (lights-same-frames-as-reference).
 mkdir -p "$here/build/test/ref"
 git -C "$here" show 2fc9f8b:lights/arc-lights.c > "$here/build/test/ref/arc-lights.c"
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel tools/arc-swap.c lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel build/test/profiles/duo/strip build/test/profiles/off build/test/profiles/marks/panel build/test/profiles/rise/panel build/test/profiles/orbit/panel |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel tools/arc-swap.c out/player.o lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv -C "$P" full dim aurora sources strip90 strip270 left duo off marks rise orbit |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
-  mkdir -p /w && cd /w && tar -xf -
+  mkdir -p /w/build/test/profiles && cd /w && tar -xf -
+  mv full dim aurora sources strip90 strip270 left duo off marks rise orbit build/test/profiles/
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
   gcc $F -o arc-panel panel/arc-panel.c -lm
-  gcc $F -o arc-lights lights/arc-lights.c
+  gcc $F -o arc-lights lights/arc-lights.c out/player.o
   gcc $F -o arc-lights-ref build/test/ref/arc-lights.c
   gcc $F -w -o pp tests/inv/panel_props.c -l:libjpeg.a -lm
   gcc -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -o ppa tests/inv/panel_props.c -l:libjpeg.a -lm

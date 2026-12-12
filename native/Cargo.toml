@@ -1,0 +1,19 @@
+[package]
+name = "arc-compile"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ab_glyph = { version = "0.2.32", features = ["variable-fonts"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+toml = { version = "0.8", features = ["preserve_order"] }
+
+[profile.release]
+lto = "thin"
+strip = true

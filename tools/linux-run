@@ -1,0 +1,24 @@
+#!/bin/sh
+# On non-Linux builders, run only the two shipped helpers in the build image.
+# Inputs travel as a stream because the Docker VM may not share the checkout.
+set -eu
+exe=$1
+shift
+case $1 in
+  run) result=once.jpg ;;
+  strips.bin) result=strips.bin ;;
+  *) exit 2 ;;
+esac
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - . -C "$(dirname "$exe")" "$(basename "$exe")" |
+docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota arc-build:24.04 sh -ec '
+  mkdir /w; cd /w; tar xf -
+  file=$1; shift
+  if [ "$file" = once.jpg ]; then ./arc-panel check . >.stdout; fi
+  "$@" >>.stdout || { cat .stdout >&2; exit 1; }
+  tar cf - .stdout $file
+' sh "$result" "./$(basename "$exe")" "$@" >"$tmp/out.tar"
+tar -C "$tmp" -xf "$tmp/out.tar"
+[ -z "$result" ] || mv "$tmp/$result" .
+cat "$tmp/.stdout"

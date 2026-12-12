@@ -3,13 +3,12 @@
 The fans play a baked loop: `arctl build` samples the effect at `fps` for
 `loop_seconds` and writes every LED of every frame into `lights/lights.bin`
 (the ARCL table arc-lights plays; the player never computes colour). A theme
-describes the effect in one of three ways, chosen by `[lights] effect`:
+describes the effect in one of two ways, chosen by `[lights] effect`:
 
 | `effect` | What runs | Where it is described |
 |---|---|---|
 | `"layers"` (default) | the builder's layer engine | `[[lights.layers]]` in theme.toml |
 | `"aurora"` | the same engine, a built-in stack | `[lights.params]` (kept for older themes) |
-| `"effect.py"` | Python shipped in the theme folder | `effect.py`, with `run_effect_py = true` |
 
 `kind = "off"` instead of `"baked"` turns the fans off.
 
@@ -192,46 +191,4 @@ repeats aurora's floating-point operations in the same order:
   decimal of 1/1.4).
 - Glints draw from the random generator in aurora's order.
 
-## effect.py: theme code (a trust boundary)
-
-When layers are not enough, a theme folder may ship `effect.py`:
-
-```toml
-[lights]
-kind = "baked"
-effect = "effect.py"
-run_effect_py = true   # required: I have read effect.py and let the builder run it
-fps = 25
-loop_seconds = 60
-[lights.params]        # free-form, passed to the script as ctx.params
-speed = 2.0
-```
-
-```python
-# <theme folder>/effect.py
-import math
-
-def frame(t, ctx):
-    """Colours at time t (seconds, 0 <= t <= ctx.loop_seconds).
-
-    Return zones*leds (r, g, b) values, zone by zone, LED by LED, as numbers in 0..255
-    (the builder applies level, rounds and clamps). frame(ctx.loop_seconds) must equal
-    frame(0): use ctx.snap(period) for every period.
-    ctx: fps, loop_seconds, zones, leds, frames, seed, params, snap(period).
-    """
-    v = 127.5 + 127.5 * math.sin(2 * math.pi * t / ctx.snap(10.0))
-    return [(0, v / 3, v)] * (ctx.zones * ctx.leds)
-```
-
-**This runs Python from the theme on the build machine**, with your user's
-permissions: it can read and write your files and reach the network. A theme
-is code once it ships `effect.py`. The builder therefore runs it only when the
-theme's **own** `theme.toml` (the folder being built, not a theme it extends)
-sets `run_effect_py = true` (the boolean, nothing else); otherwise the build
-stops before reading the file. The key makes the choice visible in the theme;
-it does not make an untrusted script safe. Read `effect.py` before building a
-theme you did not write. Nothing of it reaches arc: only the baked table does.
-
-The script is executed, not imported (no `__pycache__` is written into the
-theme), and is a make dependency of the profile. The same checks as for layers
-apply: the count of colours per frame, and a loop that closes within one step.
+Legacy `effect.py` themes must be translated to layers. The native compiler never executes Python from a theme.

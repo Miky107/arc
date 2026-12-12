@@ -1,5 +1,5 @@
 #!/bin/sh
-# arctl (Mac side): build themes into profiles and ship them to arc.
+# arctl (build host): build themes into profiles and ship them to arc.
 #   ./arctl bin                      compile arc-panel / arc-lights (and the build tool arc-bake) for linux/amd64
 #   ./arctl build DIR [--out OUT]    build the theme folder DIR (anywhere) into OUT/<folder name>
 #   ./arctl deploy [HOST] [OUT] [NAME...]      copy players, arctl, units and the profiles in OUT
@@ -23,16 +23,17 @@ image() { # name, Dockerfile body
 }
 CFLAGS="-O2 -pipe -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -fno-plt -D_FORTIFY_SOURCE=2"
 build_bin() {
+  mkdir -p "$here/out/bin"
+  "${ZIG:-zig}" build-obj "$here/lights/player.zig" -target x86_64-linux-musl -O ReleaseSmall -fPIC -femit-bin="$here/out/player.o"
   image arc-build:24.04 'FROM --platform=linux/amd64 ubuntu:24.04
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev libjpeg-turbo8-dev >/dev/null && rm -rf /var/lib/apt/lists/*'
   image arc-musl:3.20 'FROM --platform=linux/amd64 alpine:3.20
 RUN apk add --no-cache gcc musl-dev libjpeg-turbo-dev libjpeg-turbo-static binutils >/dev/null'
-  mkdir -p "$here/out/bin"
-  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights |
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights out/player.o tools/arc-swap.c tools/arc-boot.c |
   docker run --rm -i --platform linux/amd64 -e CFLAGS="$CFLAGS" arc-musl:3.20 sh -euc '
     mkdir -p /w/out && cd /w && tar -xf -
     gcc $CFLAGS -static -o out/arc-panel panel/arc-panel.c -lm -Wl,-Map,out/panel.map 1>&2
-    gcc $CFLAGS -static -o out/arc-lights lights/arc-lights.c -Wl,-Map,out/lights.map 1>&2
+    gcc $CFLAGS -static -o out/arc-lights lights/arc-lights.c out/player.o -Wl,-Map,out/lights.map 1>&2
     # the players link no printf, scanf, FILE or glob code (panel/textfmt.h): in the
     # panel that was ~45 kB of text, in the lights ~14 kB of its 37 kB
     for p in panel lights; do
@@ -40,27 +41,34 @@ RUN apk add --no-cache gcc musl-dev libjpeg-turbo-dev libjpeg-turbo-static binut
         echo "arc-$p links stdio again (above)" >&2; exit 1
       fi
     done
-    strip out/arc-panel out/arc-lights
-    tar -C /w/out -cf - arc-panel arc-lights
+    gcc $CFLAGS -static -o out/arc-swap tools/arc-swap.c 1>&2
+    gcc $CFLAGS -static -o out/arc-boot tools/arc-boot.c 1>&2
+    strip out/arc-panel out/arc-lights out/arc-swap out/arc-boot
+    tar -C /w/out -cf - arc-panel arc-lights arc-swap arc-boot
   ' | tar -C "$here/out/bin" -xf -
-  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel tools/arc-swap.c |
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel |
   docker run --rm -i --platform linux/amd64 -e CFLAGS="$CFLAGS" arc-build:24.04 sh -euc '
     mkdir -p /w/out && cd /w && tar -xf -
     gcc $CFLAGS -static -o out/arc-bake panel/arc-bake.c -l:libjpeg.a -lm 1>&2
-    gcc $CFLAGS -static -o out/arc-swap tools/arc-swap.c 1>&2
-    strip out/arc-bake out/arc-swap
-    tar -C /w/out -cf - arc-bake arc-swap
+    strip out/arc-bake
+    tar -C /w/out -cf - arc-bake
   ' | tar -C "$here/out/bin" -xf -
   ls -la "$here/out/bin"
 }
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
   bin) build_bin ;;
+  compiler)
+    cargo build --locked --release --manifest-path "$here/native/Cargo.toml"
+    mkdir -p "$here/out/bin"
+    cp "$here/tools/linux-run" "$here/out/bin/"
+    cp "$here/native/target/release/arc-compile" "$here/out/bin/" ;;
   build)
     for b in arc-panel arc-lights arc-bake; do
-      [ -x "$here/out/bin/$b" ] || { build_bin; break; }
+      [ -x "$here/out/bin/$b" ] || { build_bin >&2; break; }
     done
-    exec uv run -q --python '>=3.12' --with 'pillow==13.0.0' python "$here/tools/arctl_build.py" "$@" ;;
+    [ -x "$here/out/bin/arc-compile" ] || "$here/arctl" compiler
+    exec "$here/out/bin/arc-compile" "$@" ;;
   deploy)
     host=${1:-arc}
     profiles=${2:-$here/build/profiles}
@@ -81,7 +89,7 @@ case $cmd in
     # rsync --partial resumes a copy cut off by a weak link (up to 5 tries); it
     # writes to a temporary name, so a running player never reads a half-written file
     push() { for _ in 1 2 3 4 5; do rsync -a --partial --timeout=30 "$@" && return 0; done; return 1; }
-    push "$here/out/bin/arc-panel" "$here/out/bin/arc-lights" "$here/out/bin/arc-swap" "$here/arc/arctl" "$host:.local/bin/"
+    push "$here/out/bin/arc-panel" "$here/out/bin/arc-lights" "$here/out/bin/arc-swap" "$here/out/bin/arc-boot" "$here/arc/arctl" "$host:.local/bin/"
     push "$here/arc/units/"*.service "$host:.config/systemd/user/"
     # system units and the screens udev rule: templates for `sudo arctl system install`
     ssh "$host" 'rm -rf ~/.local/share/arc/system && mkdir -p ~/.local/share/arc/system'
