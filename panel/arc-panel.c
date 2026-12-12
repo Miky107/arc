@@ -1194,7 +1194,8 @@ static struct placed placed[MAX_WIDGETS];
 
 static ptrdiff_t at_base, at_dx, at_dy; /* set per band by band_cols() */
 static inline unsigned char *at(int px, int py) {
-    return band + at_base + px * at_dx + py * at_dy;
+    /* at_base alone may lie outside the band. Form only the final pointer. */
+    return band + (at_base + px * at_dx + py * at_dy);
 }
 
 /* Band k of region r: its landscape columns [*xa, *xb) and framebuffer rows
@@ -1629,6 +1630,20 @@ static void pack565(unsigned char *out, const unsigned char *rgb, size_t n, int 
     }
 }
 
+/* Both encodings draw the same RGB rows before packing or compression. */
+static int draw_band(struct bundle *b, int ri, int k) {
+    struct region *r = &b->reg[ri];
+    int xa, xb, rows = band_cols(b, r, k, &xa, &xb);
+    size_t bytes = (size_t)rows * b->dev.fb_w * 3;
+    if (pread(r->fd, band, bytes, (off_t)k * BAND * b->dev.fb_w * 3) != (ssize_t)bytes) return fail("background read", NULL);
+    for (int i = 0; i < b->nwid; i++) {
+        const struct widget *wd = &b->wid[i];
+        const struct placed *p = &placed[i];
+        if (wd->region == ri && p->hi > xa && p->lo < xb) draw_widget(b, xa, xb, wd, p);
+    }
+    return rows;
+}
+
 static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     struct region *r = &b->reg[ri];
     int nb = r->rows, fbw = b->dev.fb_w;
@@ -1674,15 +1689,9 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
     if (b->dev.pixels != PX_JPEG) { /* raw: each dirty band drawn and packed in place, no encoding */
         for (int k = k0; k < nb; k++) {
             if (!dirty[k]) continue;
-            int xa, xb, rows = band_cols(b, r, k, &xa, &xb);
+            int rows = draw_band(b, ri, k);
+            if (rows < 0) return -1;
             size_t px = (size_t)rows * fbw;
-            if (pread(r->fd, band, px * 3, (off_t)k * BAND * fbw * 3) != (ssize_t)(px * 3)) return fail("background read", NULL);
-            for (int i = 0; i < b->nwid; i++) {
-                const struct widget *wd = &b->wid[i];
-                const struct placed *p = &placed[i];
-                if (wd->region != ri || p->hi <= xa || p->lo >= xb) continue;
-                draw_widget(b, xa, xb, wd, p);
-            }
             pack565(r->scan + (size_t)k * BAND * fbw * 2, band, px, b->dev.pixels == PX_RGB565LE);
             bands_encoded++;
         }
@@ -1704,15 +1713,8 @@ static int render_region(struct bundle *b, int ri, const struct metrics *m) {
         if (!dirty[k]) {
             memmove(r->scan + w, r->scan + r->bands[k].off + delta, r->bands[k].len);
         } else {
-            int xa, xb, rows = band_cols(b, r, k, &xa, &xb);
-            size_t bytes = (size_t)rows * fbw * 3;
-            if (pread(r->fd, band, bytes, (off_t)k * BAND * fbw * 3) != (ssize_t)bytes) return fail("background read", NULL);
-            for (int i = 0; i < b->nwid; i++) {
-                const struct widget *wd = &b->wid[i];
-                const struct placed *p = &placed[i];
-                if (wd->region != ri || p->hi <= xa || p->lo >= xb) continue;
-                draw_widget(b, xa, xb, wd, p);
-            }
+            int rows = draw_band(b, ri, k);
+            if (rows < 0) return -1;
             size_t n = 0;
             for (;;) {
                 int c = nextc[k];

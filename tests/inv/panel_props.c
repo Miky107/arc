@@ -362,7 +362,35 @@ static int splice_layout(const int *wd, int n, unsigned seed, char *why, size_t 
     return ok;
 }
 
+/* Check the coordinate model in bands.smt2 on the player's functions. */
+static void check_band_addresses(void) {
+    static struct bundle b;
+    struct region *r = &b.reg[0];
+    int bad = 0;
+    if (band_reserve(BAND * FB_MAX * 3)) die("band allocation");
+    for (int rev = 0; rev < 2; rev++) {
+        b.dev.rot270 = rev;
+        for (int w = 1; w <= FB_MAX; w++) {
+            r->w = w;
+            int h = b.dev.fb_w = FB_MAX + 1 - w;
+            for (int x = 0; x < w; x++) {
+                int row = rev ? w - 1 - x : x, k = row / BAND;
+                int xa, xb, lo, hi;
+                int n = band_cols(&b, r, k, &xa, &xb);
+                bands_of(&b, r, x, x + 1, &lo, &hi);
+                if (lo != k || hi != k + 1 || xa > x || xb <= x || n != xb - xa) bad++;
+                for (int y = 0; y < h; y += h > 1 ? h - 1 : 1) {
+                    int col = rev ? y : h - 1 - y;
+                    if (at(x, y) != band + 3 * ((row % BAND) * h + col)) bad++;
+                }
+            }
+        }
+    }
+    PROP("band-address", !bad, "both rotations, every width and column, first and last pixel, %d errors", bad);
+}
+
 static int cmd_splice(void) {
+    check_band_addresses();
     char why[160] = "";
     int layouts = 0, bad = 0;
     char first_bad[400] = "";
@@ -1901,6 +1929,22 @@ static void gen_timefmt(char *f) {
 static int cmd_textfmt(const char *libc) {
     char name[64], first[256] = "";
     long cases = 0, bad = 0;
+    /* 5b60492: a second conversion must never reach the formatter. */
+    const char *spec[] = {"%d", "%+.2f", "%04d", "%.f"};
+    const char *gap[] = {"", " ", "%%", "%%%%", "%%d"};
+    for (size_t i = 0; i < sizeof spec / sizeof *spec; i++)
+        for (size_t j = 0; j < sizeof gap / sizeof *gap; j++) {
+            char f[64];
+            snprintf(f, sizeof f, "%s%s%s", gap[j], spec[i], gap[j]);
+            if (tf_num_conv(f) != spec[i][strlen(spec[i]) - 1]) bad++;
+            for (size_t k = 0; k < sizeof spec / sizeof *spec; k++) {
+                snprintf(f, sizeof f, "%s%s%s", spec[i], gap[j], spec[k]);
+                if (tf_num_conv(f) >= 0) bad++;
+            }
+        }
+    snprintf(name, sizeof name, "textfmt-single-conversion-%s", libc);
+    PROP(name, !bad, "20 single and 80 double conversions with escaped percents, %ld errors", bad);
+    bad = 0;
     /* numbers: tf_number against snprintf, every format the loader accepts */
     for (int i = 0; i < 200000; i++) {
         char f[64], a[128], b[128];
