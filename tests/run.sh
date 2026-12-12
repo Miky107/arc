@@ -23,7 +23,9 @@ step "reference profiles"; tests/fixtures/stage.sh >/dev/null
 for t in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do uv run -q --python '>=3.12' --with pillow==13.0.0 python build/reference/arctl_build.py build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done
 now=$(mktemp); log=$(mktemp); trap 'rm -f "$now" "$log"' EXIT
 step "invariants"; tests/invariants.sh > "$log" 2>&1 || { cat "$log"; exit 1; }; tail -1 "$log"
-step "pin"
+pin=tests/pin.sha256
+if [ "$(uname -s)" = Linux ]; then pin=tests/pin.linux.sha256; fi
+step "pin $pin"
 (cd build/test/profiles && find full dim aurora sources strip90 strip270 left -type f ! -name manifest.json | sort | xargs shasum -a 256) > "$now"
 # The frame comes from the sources (glibc, the test image); the shipped static
 # player (musl) must produce the same bytes for the same fixed metrics.
@@ -36,5 +38,5 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota arc-test:24.04 sh
   cmp -s frame.jpg shipped.jpg || { echo "shipped out/bin/arc-panel renders a different frame than the sources" >&2; exit 1; }
   sha256sum frame.jpg | sed "s/  frame.jpg/  frame (--once path, fixed metrics, graphs --graphs 3)/"' >> "$now"
 echo "shipped player: same frame as the sources"
-if [ "${1:-}" = --repin ]; then cp "$now" tests/pin.sha256; echo "pinned $(wc -l < tests/pin.sha256) outputs"; exit 0; fi
-if diff tests/pin.sha256 "$now"; then echo "pin: $(wc -l < "$now" | tr -d ' ') outputs identical"; else echo "pin: outputs changed" >&2; exit 1; fi
+if [ "${1:-}" = --repin ]; then cp "$now" "$pin"; echo "pinned $(wc -l < "$pin") outputs"; exit 0; fi
+if diff "$pin" "$now"; then echo "pin: $(wc -l < "$now" | tr -d ' ') outputs identical"; else echo "pin: outputs changed" >&2; exit 1; fi

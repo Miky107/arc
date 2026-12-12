@@ -2378,11 +2378,33 @@ static size_t check_stats_over(struct bundle *b, struct metrics *c, int nc) {
     size_t s = sweep_time(b, &m);
     if (!s) return 0;
     if (s > stats) stats = s;
+    struct metrics peak = m;
     for (int k = 0; k < nc; k++) {
         struct metrics v = c[k];
         v.now = m.now;
         if (prime(b, &v)) return 0;
-        if ((s = stats_bytes(b)) > stats) stats = s;
+        if ((s = stats_bytes(b)) > stats) { stats = s; peak = v; }
+    }
+    /* A graph can share JPEG blocks with the clock or other widgets. Refine
+     * the chosen shape at the largest measured vector, keeping only growth.
+     * Bound the search independently of the history length. Check only. */
+    if (b->ngr && prime(b, &peak)) return 0;
+    for (int i = 0; i < b->ngr; i++) {
+        struct graph *g = &b->gr[i];
+        int step = (g->n + 31) / 32;
+        for (int j = 0; j < g->n; j += step) {
+            uint16_t best = g->hist[j];
+            for (int level = 0; level <= 2; level++) {
+                g->hist[j] = g_enc(level * 0.5);
+                g->gen++;
+                detect_changes(b, &peak);
+                if (render_dirty(b, &peak)) return 0;
+                s = stats_bytes(b);
+                if (s > stats) { stats = s; best = g->hist[j]; }
+            }
+            g->hist[j] = best;
+            g->gen++;
+        }
     }
     return stats;
 }

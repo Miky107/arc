@@ -199,3 +199,18 @@ not the width of a particular rendered string.
   screens take `0x14` seconds after they enumerate, and the unit ordering at a
   real poweroff, are unchecked on arc.
 - The properties are a script, not registered as a Haydn lever.
+
+### Platform-specific reference outputs
+
+The frozen builder at `a1f2b42` rasterizes with Pillow and converts video
+with FFmpeg. Linux and macOS produce different pixels and video bytes.
+`tests/pin.linux.sha256` records all 43 baseline outputs on Ubuntu 24.04
+amd64 with Pillow 13 and FFmpeg 6.1. The macOS pins remain in
+`tests/pin.sha256`. Both include a frame rendered with fixed metrics and
+require the static player to match the reference player.
+
+On the Linux strip270 fixture the graph search selected a history giving
+8,225 bytes, below a sampled 8,236 bytes. The build-time size estimate now
+refines up to 32 samples per graph at the peak metrics and clock, retaining
+only increases. This remains an estimate. The independent search and the
+noise envelope still run.

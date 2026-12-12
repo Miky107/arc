@@ -20,7 +20,8 @@ with tempfile.TemporaryDirectory() as folder:
 
     def bake(color, cache):
         Image.new("RGB", (16, 16), color).save(source)
-        return ab.bake_video(region, 0, 1, 80, base, cache, dev, 0).read_bytes()
+        # Match the PPM demuxer rate. At 1 fps, FFmpeg 6 drops the only frame.
+        return ab.bake_video(region, 0, 25, 80, base, cache, dev, 0).read_bytes()
 
     red = bake("red", base)
     blue = bake("blue", base)
