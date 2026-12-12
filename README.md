@@ -213,7 +213,9 @@ A theme may instead ship `effect.py`, which runs on the build machine only with
 ## Screens off
 
 The players run as user services; a short system step keeps the HONGTAI
-screens from showing their factory animation (docs/screens-off.md). When
+screens from showing their factory animation (docs/screens-off.md); the
+6.67" panel's own start and sleep videos are black clips
+(docs/panel-boot-video.md). When
 `arc-panel` starts it sends 0x14 to every other screen of its USB id that no
 player drives, drawing nothing (`--keep-others` in the unit leaves them). The
 off step draws black frames only on a screen that reports a `--frames` size
