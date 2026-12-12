@@ -13,6 +13,7 @@
  *   panel_props graph DIR DIR2 [LABEL]  graph samples, ring, period, carry-over, scale, bounds, band independence
  *   panel_props marks DIR           bars drawn as marks: bounds, band independence, eaten and kept, incremental = full
  *   panel_props rise DIR            bars that fill upwards and texts that travel with their value: contract, bands, incremental = full
+ *   panel_props orbit DIR           ring heads, following texts, turned fonts: bounds, band independence, incremental = full
  *
  * Output: one line per property, "PASS name detail" or "FAIL name counterexample".
  */
@@ -438,24 +439,33 @@ static int cmd_anim(const char *dir) {
 
 struct box { int x0, x1, y0, y1; long ink; uint32_t miss; };
 
-/* Same geometry as draw_text(), without drawing, from the README's contract: the
- * text's ink at its anchor moved by (ox, oy), then, if it lies past the region's
- * right (bottom) edge, moved back in, and if then past its left (top) edge, moved
- * so that edge holds (inside = 0: not moved back). */
-static struct box text_box_at(const struct bundle *b, const struct widget *w, const char *s, int ox, int oy, int inside) {
+/* Same geometry as draw_text(), without drawing, from the README's contract
+ * rather than the player's lay_text: anchored at (x, y) with alignment ha; a
+ * turned font's pen runs from the anchor's point on the baseline along
+ * (cos, -sin), that point being v (ascent, half of ascent - descent, or 0 for
+ * a, m, s) along (sin, cos), cos and sin in Q14 rounded half up. ext: the
+ * x extent of every glyph's box, empty ones included (what a following text
+ * is mirrored on). */
+static struct box text_box_at(const struct bundle *b, const struct widget *w, const char *s, int x, int y, int ha, int *ext0, int *ext1) {
     const struct font *f = &b->fonts[w->ref];
     struct box bx = {INT_MAX, INT_MIN, INT_MAX, INT_MIN, 0, 0};
     int width = 0;
     for (const char *p = s; *p;) { const struct glyph *g = find_glyph(f, utf8_next(&p)); if (g) width += g->adv; }
-    int x = w->x + ox, y = w->y + oy;
-    int pen = w->halign == A_LEFT ? x : w->halign == A_MID ? x - width / 2 : x - width;
-    int base = w->valign == V_ASC ? y + f->ascent : w->valign == V_MID ? y + (f->ascent - f->descent) / 2 : y;
+    int pen = ha == A_LEFT ? 0 : ha == A_MID ? -(width / 2) : -width;
+    int v = w->valign == V_ASC ? f->ascent : w->valign == V_MID ? (f->ascent - f->descent) / 2 : 0;
+    double cs = f->turned ? f->cs : 16384, sn = f->turned ? f->sn : 0;
+    if (ext0) { *ext0 = INT_MAX; *ext1 = INT_MIN; }
     for (const char *p = s; *p;) {
         uint32_t cp = utf8_next(&p);
         const struct glyph *g = find_glyph(f, cp);
         if (!g) { if (!bx.miss) bx.miss = cp; continue; }
+        int ox = x + (int)floor((v * sn + pen * cs) / 16384 + 0.5), oy = y + (int)floor((v * cs - pen * sn) / 16384 + 0.5);
+        if (ext0) {
+            if (ox + g->x0 < *ext0) *ext0 = ox + g->x0;
+            if (ox + g->x0 + g->w > *ext1) *ext1 = ox + g->x0 + g->w;
+        }
         if (g->w && g->h) {
-            int gx0 = pen + g->x0, gy0 = base + g->y0;
+            int gx0 = ox + g->x0, gy0 = oy + g->y0;
             if (gx0 < bx.x0) bx.x0 = gx0;
             if (gx0 + g->w > bx.x1) bx.x1 = gx0 + g->w;
             if (gy0 < bx.y0) bx.y0 = gy0;
@@ -469,30 +479,96 @@ static struct box text_box_at(const struct bundle *b, const struct widget *w, co
         }
         pen += g->adv;
     }
-    if (inside && bx.x1 > bx.x0) {
-        int cw = b->reg[w->region].w, dx = 0, dy = 0;
-        if (bx.x1 > cw) dx = cw - bx.x1;
-        if (bx.x0 + dx < 0) dx = -bx.x0;
-        if (bx.y1 > b->lh) dy = b->lh - bx.y1;
-        if (bx.y0 + dy < 0) dy = -bx.y0;
-        bx.x0 += dx; bx.x1 += dx; bx.y0 += dy; bx.y1 += dy;
-    }
     return bx;
 }
 
-/* The box a text's ink can take for string s: at 0 %, and for a travelling text
- * also at 100 % (the move back inside is monotone in the offset, so the two
- * bound every position between). */
-static struct box text_box(const struct bundle *b, const struct widget *w, const char *s) {
-    struct box bx = text_box_at(b, w, s, 0, 0, 1);
-    if ((w->w || w->h) && bx.x1 > bx.x0) {
-        struct box e = text_box_at(b, w, s, w->w, w->h, 1);
-        if (e.x0 < bx.x0) bx.x0 = e.x0;
-        if (e.x1 > bx.x1) bx.x1 = e.x1;
-        if (e.y0 < bx.y0) bx.y0 = e.y0;
-        if (e.y1 > bx.y1) bx.y1 = e.y1;
-    }
+/* The README's move back inside: ink past the region's right (bottom) edge moves
+ * the whole text back in, and then past its left (top) edge, onto that edge. */
+static struct box inside(const struct bundle *b, const struct widget *w, struct box bx) {
+    if (bx.x1 <= bx.x0) return bx;
+    int cw = b->reg[w->region].w, dx = 0, dy = 0;
+    if (bx.x1 > cw) dx = cw - bx.x1;
+    if (bx.x0 + dx < 0) dx = -bx.x0;
+    if (bx.y1 > b->lh) dy = b->lh - bx.y1;
+    if (bx.y0 + dy < 0) dy = -bx.y0;
+    bx.x0 += dx; bx.x1 += dx; bx.y0 += dy; bx.y1 += dy;
     return bx;
+}
+
+/* A text that does not follow, its anchor moved by (ox, oy), moved back inside
+ * the region (in = 0: not moved back). */
+static struct box text_box_off(const struct bundle *b, const struct widget *w, const char *s, int ox, int oy, int in) {
+    struct box bx = text_box_at(b, w, s, w->x + ox, w->y + oy, w->halign, NULL, NULL);
+    return in ? inside(b, w, bx) : bx;
+}
+
+/* A following text at the followed ring's value pct (README: at is an offset
+ * from the head's centre; offset and alignment mirrored, for every text that
+ * follows the ring, when any of their extents would cross the region's edge).
+ * rel/mir: its boxes anchored at the offset and at the mirrored offset from
+ * (0, 0), with their extents. */
+struct fbox { struct box rel, mir; int e0, e1, m0, m1; };
+static void follow_boxes(const struct bundle *b, const struct widget *w, const char *s, struct fbox *f) {
+    f->rel = text_box_at(b, w, s, w->x, w->y, w->halign, &f->e0, &f->e1);
+    f->mir = text_box_at(b, w, s, -w->x, w->y, 2 - w->halign, &f->m0, &f->m1);
+}
+/* Whether its own extent at the offset crosses an edge at pct. */
+static int follow_crosses(const struct bundle *b, const struct widget *w, const struct fbox *f, int pct) {
+    int cx = b->hd[b->wid[w->follow].head].c[pct][0];
+    return f->e1 > f->e0 && (f->e0 + cx < 0 || f->e1 + cx > b->reg[w->region].w);
+}
+/* The mirror flag of ring ri's followers at metrics m. */
+static int follow_mirror_t(const struct bundle *b, int ri, const struct metrics *m) {
+    int pct = widget_pct(&b->wid[ri], m);
+    for (int j = 0; j < b->nwid; j++) {
+        const struct widget *f = &b->wid[j];
+        if (f->type != W_TEXT || f->follow != ri) continue;
+        char s[48]; widget_text(f, m, s, sizeof s);
+        struct fbox fb; follow_boxes(b, f, s, &fb);
+        if (follow_crosses(b, f, &fb, pct)) return 1;
+    }
+    return 0;
+}
+static struct box follow_at(const struct bundle *b, const struct widget *w, const struct fbox *f, int pct, int mir) {
+    const struct widget *t = &b->wid[w->follow];
+    int cx = b->hd[t->head].c[pct][0], cy = b->hd[t->head].c[pct][1];
+    struct box bx = mir ? f->mir : f->rel;
+    if (bx.x1 > bx.x0) { bx.x0 += cx; bx.x1 += cx; bx.y0 += cy; bx.y1 += cy; }
+    return inside(b, w, bx); /* mirrored first, then moved back inside */
+}
+
+/* The box a text's ink can take for string s. A text that does not follow: at
+ * 0 %, and for a travelling text also at 100 % (the move back inside is monotone
+ * in the offset, so the two bound every position between). */
+static struct box text_box(const struct bundle *b, const struct widget *w, const char *s) {
+    if (w->follow == 0xFF) {
+        struct box bx = text_box_off(b, w, s, 0, 0, 1);
+        if ((w->w || w->h) && bx.x1 > bx.x0) {
+            struct box e = text_box_off(b, w, s, w->w, w->h, 1);
+            if (e.x0 < bx.x0) bx.x0 = e.x0;
+            if (e.x1 > bx.x1) bx.x1 = e.x1;
+            if (e.y0 < bx.y0) bx.y0 = e.y0;
+            if (e.y1 > bx.y1) bx.y1 = e.y1;
+        }
+        return bx;
+    }
+    /* a following text: the union of its boxes at every value of the ring it follows,
+     * mirrored (a sibling may force it) and, where its own extent does not cross an
+     * edge, at the offset */
+    struct fbox f;
+    follow_boxes(b, w, s, &f);
+    struct box u = f.rel;
+    u.x0 = u.y0 = INT_MAX; u.x1 = u.y1 = INT_MIN;
+    for (int pct = 0; pct <= 100; pct++)
+        for (int mir = follow_crosses(b, w, &f, pct); mir < 2; mir++) {
+            struct box bx = follow_at(b, w, &f, pct, mir);
+            if (bx.x1 <= bx.x0) continue;
+            if (bx.x0 < u.x0) u.x0 = bx.x0;
+            if (bx.x1 > u.x1) u.x1 = bx.x1;
+            if (bx.y0 < u.y0) u.y0 = bx.y0;
+            if (bx.y1 > u.y1) u.y1 = bx.y1;
+        }
+    return u;
 }
 
 static const double DOM_LO[M_COUNT] = {0, -50, 0, 0, 0, 0, 0, 0, 0};
@@ -795,6 +871,34 @@ static int cmd_size(const char *dir) {
                         for (int x = sx; x < sx + sn; x++)
                             if (q[x - sx] <= 100) memcpy(canvas + ((size_t)(Y0 + y) * cw + X0 + x) * 3, col, 3);
                         q += sn;
+                    }
+                }
+                if (w->type == W_RING && w->head != 0xFF) { /* its head: noise over its box at every value */
+                    const struct head *h = &b.hd[w->head];
+                    const struct sprite *sp = &b.spr[h->spr];
+                    for (int pc = 0; pc <= 100; pc++)
+                        for (int y = 0; y < sp->h; y++)
+                            for (int x = 0; x < sp->w; x++) {
+                                unsigned char *d = canvas + ((size_t)(h->c[pc][1] - sp->h / 2 + y) * cw + h->c[pc][0] - sp->w / 2 + x) * 3;
+                                uint32_t v = rnd();
+                                d[0] = v; d[1] = v >> 8; d[2] = v >> 16;
+                            }
+                }
+                continue;
+            }
+            if (w->follow != 0xFF) { /* a following text: noise over its box at each candidate and every value */
+                for (int k = 0; k < nc; k++) {
+                    char t[48]; widget_text(w, &c[k], t, sizeof t);
+                    struct fbox f; follow_boxes(&b, w, t, &f);
+                    for (int pc = 0; pc <= 100; pc++)
+                      for (int mir = follow_crosses(&b, w, &f, pc); mir < 2; mir++) {
+                        struct box bx = follow_at(&b, w, &f, pc, mir);
+                        for (int y = bx.y0 < 0 ? 0 : bx.y0; y < (bx.y1 > lh ? lh : bx.y1); y++)
+                            for (int x = bx.x0 < 0 ? 0 : bx.x0; x < (bx.x1 > cw ? cw : bx.x1); x++) {
+                                unsigned char *d = canvas + ((size_t)y * cw + x) * 3;
+                                uint32_t v = rnd();
+                                d[0] = v; d[1] = v >> 8; d[2] = v >> 16;
+                            }
                     }
                 }
                 continue;
@@ -1270,12 +1374,30 @@ static int cmd_marks(const char *dir) {
         int cw = r->w, lh = b.lh, hw = k->head != 0xFF ? b.spr[k->head].w : 0;
         int reach = b.spr[k->mark].w;
         if (k->last != 0xFF && b.spr[k->last].w > reach) reach = b.spr[k->last].w;
+        if (k->reached != 0xFF && b.spr[k->reached].w > reach) reach = b.spr[k->reached].w;
         size_t bytes = (size_t)cw * lh * 3;
-        unsigned char *bg = land_canvas(&b, r), *zero = malloc(bytes), *one = malloc(bytes), *parts = malloc(bytes);
+        unsigned char *bg = land_canvas(&b, r), *zero = malloc(bytes), *one = malloc(bytes), *parts = malloc(bytes), *full = malloc(bytes);
         struct metrics v = m;
+        v.v[w->metric] = 100;
+        memcpy(full, bg, bytes);
+        draw_at(&b, full, cw, w, &v, 0, cw);
         v.v[w->metric] = 0;
         memcpy(zero, bg, bytes);
         draw_at(&b, zero, cw, w, &v, 0, cw);
+        if (k->stagger) { /* at 0 the first two places (pitch apart, the 2nd moved by the stagger) show the same sprite */
+            const struct sprite *s0 = &b.spr[k->mark];
+            int e = k->last != 0xFF ? b.spr[k->last].w : s0->w, n = (2 * w->w - e - s0->w) / (2 * k->pitch) + 1;
+            int top[2] = {-1, -1};
+            for (int j = 0; j < 2 && n > 2; j++) {
+                int c2 = 2 * (w->x + w->w) - e - 2 * (n - 1 - j) * k->pitch, x0 = (c2 - s0->w) / 2;
+                for (int y = 0; y < lh && top[j] < 0; y++)
+                    for (int x = x0; x < x0 + s0->w; x++)
+                        if (memcmp(zero + ((size_t)y * cw + x) * 3, bg + ((size_t)y * cw + x) * 3, 3)) { top[j] = y; break; }
+            }
+            if (top[0] < 0 || top[1] - top[0] != k->stagger) {
+                if (!bad++) snprintf(first, sizeof first, "widget %d: the 2nd place's ink starts %d rows below the 1st's, not the stagger %d", i, top[1] - top[0], k->stagger);
+            }
+        }
         for (int pct = -1; pct <= 100; pct++) {
             v.v[w->metric] = pct < 0 ? NAN : pct;
             int pc = pct < 0 ? 0 : pct, hx = w->x + (w->w - hw) * pc / 100;
@@ -1292,8 +1414,8 @@ static int cmd_marks(const char *dir) {
                         snprintf(first, sizeof first, "widget %d at %d%%: pixel %d,%d outside the box changed", i, pct, x, y);
                     if (memcmp(one + o, parts + o, 3) && !bad++)
                         snprintf(first, sizeof first, "widget %d at %d%%: pixel %d,%d differs drawn in chunks", i, pct, x, y);
-                    if (x < hx - reach && memcmp(one + o, bg + o, 3) && !bad++)
-                        snprintf(first, sizeof first, "widget %d at %d%%: pixel %d,%d left of the head (%d) is not the background", i, pct, x, y, hx);
+                    if (x < hx - reach && (memcmp(one + o, full + o, 3) || (k->reached == 0xFF && memcmp(one + o, bg + o, 3))) && !bad++)
+                        snprintf(first, sizeof first, "widget %d at %d%%: pixel %d,%d left of the head (%d) is not as at 100 (without reached: the background)", i, pct, x, y, hx);
                     if (x >= hx + hw + reach && memcmp(one + o, zero + o, 3) && !bad++)
                         snprintf(first, sizeof first, "widget %d at %d%%: pixel %d,%d right of the head (%d) is not as at 0", i, pct, x, y, hx);
                     if (hw && x >= hx && x < hx + hw && inside) {
@@ -1308,14 +1430,166 @@ static int cmd_marks(const char *dir) {
             if (hw && head_seen != head_ink && !bad++)
                 snprintf(first, sizeof first, "widget %d at %d%%: %d of the head's %d opaque pixels show it", i, pct, head_seen, head_ink);
         }
-        free(bg); free(zero); free(one); free(parts);
+        free(bg); free(zero); free(one); free(parts); free(full);
     }
-    PROP("marks-draw", bad == 0, "%d bars drawn as marks at 0..100 %% and none: nothing outside the box, chunks of 1..16 columns equal one pass, background left of the head, as at 0 right of it, the head's opaque pixels shown (%ld pixels)%s%s",
+    PROP("marks-draw", bad == 0, "%d bars drawn as marks at 0..100 %% and none: nothing outside the box, chunks of 1..16 columns equal one pass, left of the head as at 100 (the background without a reached sprite), as at 0 right of it, the head's opaque pixels shown, a stagger moves every second place (%ld pixels)%s%s",
          b.nmk, px_checked, bad ? "; first: " : "", bad ? first : "");
     /* incremental re-encoding equals a full render */
     long steps = 0, bands_inc = 0, bands_full = 0;
     bad = walk_incremental(&b, &m, is_marks, &steps, &bands_inc, &bands_full, first, sizeof first);
     PROP("marks-incremental", bad == 0, "%ld steps of a random walk (steps of up to 3, jumps, none, out of range) on every marked metric: re-encoding only the bands the change ranges mark gives the scan a full render gives (%ld bands encoded against %ld for full renders)%s%s",
+         steps, bands_inc, bands_full, bad ? "; first: " : "", bad ? first : "");
+    bundle_free(&b);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- orbit */
+
+static int is_orbit(const struct widget *w) { return w->head != 0xFF || w->follow != 0xFF; }
+
+/* Rings with a head and the texts that follow them, at every value 0..100 and
+ * none, against the README: nothing is drawn outside the ring's box (when the
+ * value is above 0) and the head's box (centred at c[pct]); chunks of 1..16
+ * columns equal one pass; the head's opaque pixels show it; the head sits at the
+ * arc's tip (within the ring's width plus 1.5 px of a pixel the value just
+ * covered, the first one at 0). A following text draws inside its region and
+ * inside the box the README's offset (or its mirror) gives, never nothing.
+ * Turned fonts: chunks equal one pass, and a text in a turned font has the ink of
+ * the same text in its upright twin (the widget after it, same face and size),
+ * its centroid turned by the font's angle (within 1.5 px). Then incremental =
+ * full over a random walk of those metrics. */
+static int cmd_orbit(const char *dir) {
+    static struct bundle b;
+    struct metrics m; fixed_metrics(&m);
+    if (load_bundle(dir, &b) || prime(&b, &m) || !b.nhd) { PROP("orbit-draw", 0, "bundle did not load or has no ring heads"); return 0; }
+    int bad = 0, nfollow = 0, nturn = 0; char first[300] = "";
+    long px_checked = 0;
+    for (int i = 0; i < b.nwid; i++) {
+        struct widget *w = &b.wid[i];
+        const struct region *r = &b.reg[w->region];
+        int cw = r->w, lh = b.lh;
+        size_t bytes = (size_t)cw * lh * 3;
+        if (w->type == W_RING && w->head != 0xFF) {
+            const struct head *h = &b.hd[w->head];
+            const struct sprite *sp = &b.spr[h->spr];
+            const struct ringmap *rm = &b.rings[w->ref];
+            int side = 2 * rm->r + 1, X0 = w->x - rm->r, Y0 = w->y - rm->r;
+            unsigned char *th = malloc((size_t)side * side);
+            memset(th, 255, (size_t)side * side);
+            const unsigned char *q = rm->spans;
+            for (int y = 0; y < side; y++)
+                for (int k = 0, ns = *q++; k < ns; k++) {
+                    uint16_t sx, sn; memcpy(&sx, q, 2); memcpy(&sn, q + 2, 2); q += 4;
+                    memcpy(th + (size_t)y * side + sx, q, sn); q += sn;
+                }
+            /* the ring's width: thresholds along the row through the centre, from the right edge in */
+            int width = 0;
+            for (int x = side - 1; x >= 0 && (th[(size_t)rm->r * side + x] != 255 || !width); x--) width += th[(size_t)rm->r * side + x] != 255;
+            unsigned char *bg = land_canvas(&b, r), *one = malloc(bytes), *parts = malloc(bytes);
+            for (int pct = -1; pct <= 100; pct++) {
+                struct metrics v = m;
+                v.v[w->metric] = pct < 0 ? NAN : pct;
+                int pc = pct < 0 ? 0 : pct, cx = h->c[pc][0], cy = h->c[pc][1], hx = cx - sp->w / 2, hy = cy - sp->h / 2;
+                memcpy(one, bg, bytes); memcpy(parts, bg, bytes);
+                draw_at(&b, one, cw, w, &v, 0, cw);
+                for (int a = 0; a < cw;) { int e = a + 1 + rnd() % 16; if (e > cw) e = cw; draw_at(&b, parts, cw, w, &v, a, e); a = e; }
+                int ink = 0, seen = 0;
+                for (int y = 0; y < lh; y++)
+                    for (int x = 0; x < cw; x++) {
+                        size_t o = ((size_t)y * cw + x) * 3;
+                        int in_ring = pc > 0 && x >= X0 && x < X0 + side && y >= Y0 && y < Y0 + side;
+                        int in_head = x >= hx && x < hx + sp->w && y >= hy && y < hy + sp->h;
+                        px_checked++;
+                        if (!in_ring && !in_head && memcmp(one + o, bg + o, 3) && !bad++)
+                            snprintf(first, sizeof first, "ring %d at %d%%: pixel %d,%d outside the ring and the head changed", i, pct, x, y);
+                        if (memcmp(one + o, parts + o, 3) && !bad++)
+                            snprintf(first, sizeof first, "ring %d at %d%%: pixel %d,%d differs drawn in chunks", i, pct, x, y);
+                        if (in_head && sp->px[((size_t)(y - hy) * sp->w + (x - hx)) * 4 + 3] == 255) {
+                            ink++;
+                            seen += !memcmp(one + o, sp->px + ((size_t)(y - hy) * sp->w + (x - hx)) * 4, 3);
+                        }
+                    }
+                if (ink != seen && !bad++)
+                    snprintf(first, sizeof first, "ring %d at %d%%: %d of the head's %d opaque pixels show it", i, pct, seen, ink);
+                double best = 1e9;
+                int want = pc ? pc : 1;
+                for (int y = 0; y < side; y++)
+                    for (int x = 0; x < side; x++)
+                        if (th[(size_t)y * side + x] == want) {
+                            double d = hypot(X0 + x - cx, Y0 + y - cy);
+                            if (d < best) best = d;
+                        }
+                if (best > width + 1.5 && !bad++)
+                    snprintf(first, sizeof first, "ring %d at %d%%: the head's centre %d,%d is %.1f px from the arc's tip (width %d)", i, pct, cx, cy, best, width);
+            }
+            free(th); free(bg); free(one); free(parts);
+        } else if (w->type == W_TEXT && (w->follow != 0xFF || b.fonts[w->ref].turned)) {
+            unsigned char *bg = land_canvas(&b, r), *one = malloc(bytes), *parts = malloc(bytes);
+            nfollow += w->follow != 0xFF; nturn += b.fonts[w->ref].turned;
+            const struct widget *t = w->follow != 0xFF ? &b.wid[w->follow] : NULL;
+            for (int pct = -1; pct <= 100; pct++) {
+                struct metrics v = m;
+                if (t) v.v[t->metric] = pct < 0 ? NAN : pct;
+                if (w->metric != M_CLOCK && w->metric != M_DATE && (!t || w->metric != t->metric)) v.v[w->metric] = pct < 0 ? NAN : pct;
+                char s[48]; widget_text(w, &v, s, sizeof s);
+                struct box bx;
+                if (t) { struct fbox f; follow_boxes(&b, w, s, &f); bx = follow_at(&b, w, &f, widget_pct(t, &v), follow_mirror_t(&b, w->follow, &v)); }
+                else bx = text_box_off(&b, w, s, 0, 0, 1);
+                memcpy(one, bg, bytes); memcpy(parts, bg, bytes);
+                draw_at(&b, one, cw, w, &v, 0, cw);
+                for (int a = 0; a < cw;) { int e = a + 1 + rnd() % 16; if (e > cw) e = cw; draw_at(&b, parts, cw, w, &v, a, e); a = e; }
+                long changed = 0;
+                for (int y = 0; y < lh; y++)
+                    for (int x = 0; x < cw; x++) {
+                        size_t o = ((size_t)y * cw + x) * 3;
+                        px_checked++;
+                        if (memcmp(one + o, parts + o, 3) && !bad++)
+                            snprintf(first, sizeof first, "text %d at %d%%: pixel %d,%d differs drawn in chunks", i, pct, x, y);
+                        if (!memcmp(one + o, bg + o, 3)) continue;
+                        changed++;
+                        if ((x < bx.x0 || x >= bx.x1 || y < bx.y0 || y >= bx.y1) && !bad++)
+                            snprintf(first, sizeof first, "text %d \"%s\" at %d%%: pixel %d,%d outside the README's box x %d..%d y %d..%d", i, s, pct, x, y, bx.x0, bx.x1, bx.y0, bx.y1);
+                    }
+                if (bx.x1 > bx.x0 && (bx.x0 < 0 || bx.x1 > cw || bx.y0 < 0 || bx.y1 > lh) && !bad++)
+                    snprintf(first, sizeof first, "text %d \"%s\" at %d%%: box x %d..%d y %d..%d leaves the region", i, s, pct, bx.x0, bx.x1, bx.y0, bx.y1);
+                if (!changed && !bad++) snprintf(first, sizeof first, "text %d \"%s\" at %d%%: nothing drawn", i, s, pct);
+            }
+            if (b.fonts[w->ref].turned && i + 1 < b.nwid && b.wid[i + 1].type == W_TEXT && !b.fonts[b.wid[i + 1].ref].turned
+                && !strcmp(b.wid[i + 1].fmt, w->fmt) && w->follow == 0xFF) {
+                /* the upright twin: ink and centroid relative to each anchor, turned */
+                const struct widget *u = &b.wid[i + 1];
+                const struct font *f = &b.fonts[w->ref];
+                double sx[2] = {0}, sy[2] = {0}, sw[2] = {0};
+                for (int k = 0; k < 2; k++) {
+                    const struct widget *ww = k ? u : w;
+                    unsigned char *c = land_canvas(&b, &b.reg[ww->region]);
+                    unsigned char *base = land_canvas(&b, &b.reg[ww->region]);
+                    draw_at(&b, c, b.reg[ww->region].w, ww, &m, 0, b.reg[ww->region].w);
+                    for (int y = 0; y < lh; y++)
+                        for (int x = 0; x < b.reg[ww->region].w; x++) {
+                            size_t o = ((size_t)y * b.reg[ww->region].w + x) * 3;
+                            /* coverage: the change over the text colour's distance from the background */
+                            int full = abs(ww->a[0] - base[o]) + abs(ww->a[1] - base[o + 1]) + abs(ww->a[2] - base[o + 2]);
+                            double d = full ? (double)(abs(c[o] - base[o]) + abs(c[o + 1] - base[o + 1]) + abs(c[o + 2] - base[o + 2])) / full : 0;
+                            sx[k] += d * (x - ww->x); sy[k] += d * (y - ww->y); sw[k] += d;
+                        }
+                    free(c); free(base);
+                }
+                double a = atan2(f->sn, f->cs), ux = sx[1] / sw[1], uy = sy[1] / sw[1];
+                double ex = ux * cos(a) + uy * sin(a), ey = -ux * sin(a) + uy * cos(a), tx = sx[0] / sw[0], ty = sy[0] / sw[0];
+                if ((hypot(ex - tx, ey - ty) > 1.5 || fabs(sw[0] / sw[1] - 1) > 0.05) && !bad++)
+                    snprintf(first, sizeof first, "text %d: centroid %.1f,%.1f and ink %.0f; its upright twin's turned gives %.1f,%.1f and %.0f", i, tx, ty, sw[0], ex, ey, sw[1]);
+                nturn += 100; /* marks that the twin was compared */
+            }
+            free(bg); free(one); free(parts);
+        }
+    }
+    PROP("orbit-draw", bad == 0 && nfollow && nturn > 100, "%d rings with a head at 0..100 %% and none: nothing outside the ring and the head's box, chunks of 1..16 columns equal one pass, the head's opaque pixels shown, at the arc's tip; %d following texts inside the README's box and the region; %d texts in turned fonts, the twin's ink and centroid turned (%ld pixels)%s%s",
+         b.nhd, nfollow, nturn % 100, px_checked, bad ? "; first: " : "", bad ? first : "");
+    /* incremental re-encoding equals a full render */
+    long steps = 0, bands_inc = 0, bands_full = 0;
+    bad = walk_incremental(&b, &m, is_orbit, &steps, &bands_inc, &bands_full, first, sizeof first);
+    PROP("orbit-incremental", bad == 0, "%ld steps of a random walk (steps of up to 3, jumps, none, out of range) on every metric a ring head or a following text shows: re-encoding only the bands the change ranges mark gives the scan a full render gives (%ld bands encoded against %ld for full renders)%s%s",
          steps, bands_inc, bands_full, bad ? "; first: " : "", bad ? first : "");
     bundle_free(&b);
     return 0;
@@ -1395,8 +1669,8 @@ static int cmd_rise(const char *dir) {
             place(&b, w, &v, &p);
             widget_text(w, &v, t, sizeof t);
             int pc = widget_pct(w, &v);
-            struct box want = text_box_at(&b, w, t, toward_zero(w->w, pc), toward_zero(w->h, pc), 1);
-            struct box raw = text_box_at(&b, w, t, toward_zero(w->w, pc), toward_zero(w->h, pc), 0); /* to count the moves */
+            struct box want = text_box_off(&b, w, t, toward_zero(w->w, pc), toward_zero(w->h, pc), 1);
+            struct box raw = text_box_off(&b, w, t, toward_zero(w->w, pc), toward_zero(w->h, pc), 0); /* to count the moves */
             struct box got = {INT_MAX, INT_MIN, INT_MAX, INT_MIN, 0, 0};
             for (int g = 0; g < p.n; g++) {
                 const struct glyph *gl = p.g[g];
@@ -1729,6 +2003,7 @@ int main(int argc, char **argv) {
     else if (argc >= 5 && !strcmp(argv[1], "fuzz")) cmd_fuzz(argv[2], atol(argv[3]), (unsigned)atoi(argv[4]));
     else if (argc >= 3 && !strcmp(argv[1], "marks")) cmd_marks(argv[2]);
     else if (argc >= 3 && !strcmp(argv[1], "rise")) cmd_rise(argv[2]);
+    else if (argc >= 3 && !strcmp(argv[1], "orbit")) cmd_orbit(argv[2]);
     else if (argc >= 4 && !strcmp(argv[1], "graph")) { if (argc >= 5) prop_suffix = argv[4]; cmd_graph(argv[2], argv[3]); }
     else { fprintf(stderr, "usage: see the header\n"); return 2; }
     return failures ? 1 : 0;

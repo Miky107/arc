@@ -248,7 +248,10 @@ enum { V_ASC, V_MID, V_BASE };
 #define GLYPH_W_MAX 1024
 #define BUNDLE_VERSION 6
 struct glyph { uint32_t cp; int16_t adv, x0, y0; uint16_t w, h; const unsigned char *rle; uint32_t rle_len; };
-struct font { int present; int16_t ascent, descent; int n; struct glyph *g; };
+/* A font whose glyphs the builder turned by an angle (glyphs.bin: the font id
+ * with bit 7 set, then cos and sin in Q14): each glyph's bitmap is turned about
+ * its origin, and the pen runs along the turned baseline. */
+struct font { int present, turned; int16_t ascent, descent, cs, sn; int n; struct glyph *g; };
 struct ringmap { int r; const unsigned char *spans; };
 
 /* A history graph (panel.bin v6): the widget's box (x, y, w, h), line colour a
@@ -280,6 +283,8 @@ struct graph {
 struct widget {
     uint8_t type, region, metric, ref, halign, valign;
     uint8_t marks;        /* a bar drawn as marks: its index in bundle.mk (0xFF: a filled bar) */
+    uint8_t head;         /* a ring with a head: its index in bundle.hd (0xFF: none) */
+    uint8_t follow;       /* a text that follows a ring's head: that widget's index (0xFF: fixed) */
     int16_t x, y, w, h;
     uint8_t a[3], b[3];
     int16_t lo, hi;
@@ -298,7 +303,16 @@ struct widget {
 #define MARKS_REC 8
 #define MAX_SPRITES 16
 #define SPRITE_MAX 256
-struct marks { uint8_t wid, mark, last, head; uint16_t pitch; };
+/* reached (or none, 0xFF): the sprite shown at the places the value has reached
+ * (stored + 1, 0 none); stagger: every second place (the 2nd, 4th, ...) is drawn
+ * that many px lower (negative: higher). */
+struct marks { uint8_t wid, mark, last, head, reached; int8_t stagger; uint16_t pitch; };
+
+/* A ring with a head (an optional section after the marks): sprite spr centred
+ * at c[pct] for pct 0..100, the point of the ring's centre line at that value,
+ * baked by the builder. Text widgets may follow it (widget.follow). */
+#define HEAD_REC (4 + 101 * 4)
+struct head { uint8_t wid, spr; int16_t c[101][2]; };
 struct sprite { uint16_t w, h; const unsigned char *px; };
 
 struct region {
@@ -343,6 +357,7 @@ struct bundle {
     struct msource src[MAX_SOURCES]; int nsrc;
     struct graph gr[MAX_GRAPHS]; int ngr;
     struct marks mk[MAX_WIDGETS]; int nmk;
+    struct head hd[MAX_RINGS]; int nhd;
     struct sprite spr[MAX_SPRITES]; int nspr;
     unsigned char *sprite_blob;
 };
@@ -405,12 +420,18 @@ static int load_glyphs(struct bundle *b) {
     int nf = q[4]; q += 5;
     for (int i = 0; i < nf; i++) {
         if (q + 7 > end) return fail("truncated", "glyphs.bin");
-        int fid = q[0];
-        if (fid >= MAX_FONTS) return fail("font id out of range", NULL);
+        int fid = q[0] & 0x7F, turned = q[0] >> 7;
+        if (fid >= MAX_FONTS || b->fonts[fid].present) return fail("font id out of range", NULL);
         struct font *f = &b->fonts[fid];
         q++; RD(f->ascent, q, 2); RD(f->descent, q, 2);
         uint16_t cnt; RD(cnt, q, 2);
-        f->n = cnt; f->present = 1;
+        f->cs = 16384; f->sn = 0;
+        if (turned) {
+            if (end - q < 4) return fail("truncated", "glyphs.bin");
+            RD(f->cs, q, 2); RD(f->sn, q, 2);
+            if (f->cs < -16384 || f->cs > 16384 || f->sn < -16384 || f->sn > 16384) return fail("bad font angle", "glyphs.bin");
+        }
+        f->n = cnt; f->present = 1; f->turned = turned;
         f->g = calloc(cnt ? cnt : 1, sizeof *f->g);
         for (int k = 0; k < cnt; k++) {
             struct glyph *g = &f->g[k];
@@ -641,7 +662,12 @@ static int load_bundle(const char *path, struct bundle *b) {
         RD(w->x, q, 2); RD(w->y, q, 2); RD(w->w, q, 2); RD(w->h, q, 2);
         RD(w->a, q, 3); RD(w->b, q, 3); RD(w->lo, q, 2); RD(w->hi, q, 2);
         RD(w->fmt, q, 32); RD(w->missing, q, 8);
-        w->fmt[31] = 0; w->missing[7] = 0; w->marks = 0xFF;
+        w->fmt[31] = 0; w->missing[7] = 0; w->marks = 0xFF; w->head = 0xFF;
+        w->follow = 0xFF; /* a text's hi: the widget it follows + 1 (0: fixed) */
+        if (w->type == W_TEXT && w->hi) {
+            if (w->hi < 1 || w->hi > nw) { fail("bad widget", NULL); goto out; }
+            w->follow = (uint8_t)(w->hi - 1);
+        }
         if (w->region >= nr || b->reg[w->region].kind != R_STATS) { fail("bad widget", NULL); goto out; }
     }
     if (q + 1 > end) { fail("truncated", "panel.bin"); goto out; }
@@ -680,19 +706,35 @@ static int load_bundle(const char *path, struct bundle *b) {
         if (!(g->hist = malloc((size_t)g->n * 2 * sizeof *g->hist))) { fail("out of memory", NULL); goto out; }
         for (int k = 0; k < 2 * g->n; k++) g->hist[k] = G_NONE;
     }
-    if (q < end) { /* bars drawn as marks: only a bundle that has them carries the section */
+    if (q < end) { /* sprites: only a bundle that has them carries these sections and sprites.bin */
+        /* bars drawn as marks: a count (0 only when ring heads follow), then the records */
         uint8_t nm; RD(nm, q, 1);
-        if (!nm || nm > nw || (size_t)(end - q) < (size_t)nm * MARKS_REC) { fail("bad marks section", "panel.bin"); goto out; }
+        if (nm > nw || (size_t)(end - q) < (size_t)nm * MARKS_REC || (!nm && q == end)) { fail("bad marks section", "panel.bin"); goto out; }
         if (load_sprites(b)) goto out;
         for (int i = 0; i < nm; i++) {
             struct marks *k = &b->mk[i];
-            RD(k->wid, q, 1); RD(k->mark, q, 1); RD(k->last, q, 1); RD(k->head, q, 1); RD(k->pitch, q, 2); q += 2;
+            uint8_t reached;
+            RD(k->wid, q, 1); RD(k->mark, q, 1); RD(k->last, q, 1); RD(k->head, q, 1); RD(k->pitch, q, 2);
+            RD(reached, q, 1); RD(k->stagger, q, 1);
+            k->reached = reached ? (uint8_t)(reached - 1) : 0xFF;
             b->nmk = i + 1;
             if (k->wid >= nw || b->wid[k->wid].type != W_BAR || b->wid[k->wid].marks != 0xFF || k->mark >= b->nspr
-                || (k->last != 0xFF && k->last >= b->nspr) || (k->head != 0xFF && k->head >= b->nspr) || !k->pitch) {
+                || (k->last != 0xFF && k->last >= b->nspr) || (k->head != 0xFF && k->head >= b->nspr)
+                || (k->reached != 0xFF && k->reached >= b->nspr) || !k->pitch) {
                 fail("bad marks", NULL); goto out;
             }
             b->wid[k->wid].marks = (uint8_t)i;
+        }
+        if (q < end) { /* rings with a head: a count, then per ring its sprite and 101 centres */
+            uint8_t nh; RD(nh, q, 1);
+            if (!nh || nh > MAX_RINGS || (size_t)(end - q) < (size_t)nh * HEAD_REC) { fail("bad heads section", "panel.bin"); goto out; }
+            for (int i = 0; i < nh; i++) {
+                struct head *h = &b->hd[i];
+                RD(h->wid, q, 1); RD(h->spr, q, 1); q += 2; RD(h->c, q, sizeof h->c);
+                b->nhd = i + 1;
+                if (h->wid >= nw || b->wid[h->wid].type != W_RING || b->wid[h->wid].head != 0xFF || h->spr >= b->nspr) { fail("bad head", NULL); goto out; }
+                b->wid[h->wid].head = (uint8_t)i;
+            }
         }
     }
     if (q != end) { fail("trailing bytes in", "panel.bin"); goto out; }
@@ -713,21 +755,36 @@ static int load_bundle(const char *path, struct bundle *b) {
             if (w->metric == M_CLOCK || w->metric == M_DATE) {
                 w->conv = 0;
                 if (!tf_time_ok(w->fmt)) { fail("clock/date format: a conversion this player does not support (no widths, + or E/O)", w->fmt); goto out; }
-            } else if ((w->conv = tf_num_conv(w->fmt)) < 0) { fail("widget format needs exactly one %[-+ #0][width<=99][.prec<=9]d or f", w->fmt); goto out; }
+            } else if (tf_literal(w->fmt)) w->conv = 'l'; /* a label: no conversion, printed as it is */
+            else if ((w->conv = tf_num_conv(w->fmt)) < 0) { fail("widget format needs exactly one %[-+ #0][width<=99][.prec<=9]d or f", w->fmt); goto out; }
             if (!covered(&b->fonts[w->ref], w->missing)) { fail("missing text not covered", w->missing); goto out; }
             if ((w->w || w->h) && (w->metric == M_CLOCK || w->metric == M_DATE)) { fail("a clock or date text does not travel", w->fmt); goto out; }
+            if (w->follow != 0xFF) {
+                const struct widget *t = &b->wid[w->follow];
+                if (t->type != W_RING || t->head == 0xFF || t->region != w->region) { fail("a text follows a widget that is not a ring with a head in its region", w->fmt); goto out; }
+                if (w->w || w->h) { fail("a text that follows a ring's head does not travel", w->fmt); goto out; }
+            }
         } else if (w->type == W_RING) {
             if (w->ref >= MAX_RINGS || !b->rings[w->ref].spans) { fail("widget ring missing", NULL); goto out; }
             int r = b->rings[w->ref].r, rw = b->reg[w->region].w;
             if (w->x - r < 0 || w->x + r >= rw || w->y - r < 0 || w->y + r >= lh) { fail("ring outside region", NULL); goto out; }
+            if (w->head != 0xFF) { /* the head inside the region at every value */
+                const struct head *h = &b->hd[w->head];
+                const struct sprite *s = &b->spr[h->spr];
+                for (int k = 0; k <= 100; k++) {
+                    int x0 = h->c[k][0] - s->w / 2, y0 = h->c[k][1] - s->h / 2;
+                    if (x0 < 0 || y0 < 0 || x0 + s->w > rw || y0 + s->h > lh) { fail("a ring's head outside its region", NULL); goto out; }
+                }
+            }
         } else if (w->type == W_BAR) {
             if (w->x < 0 || w->y < 0 || w->x + w->w > b->reg[w->region].w || w->y + w->h > lh) { fail("bar outside region", NULL); goto out; }
             if (w->valign > BAR_UP || (w->valign == BAR_UP && w->marks != 0xFF)) { fail("bad bar direction (up: filled bars only)", NULL); goto out; }
             if (w->marks != 0xFF) { /* every sprite within the box */
                 const struct marks *k = &b->mk[w->marks];
-                uint8_t ids[3] = {k->mark, k->last, k->head};
-                for (int j = 0; j < 3; j++)
-                    if (ids[j] != 0xFF && (b->spr[ids[j]].w > w->w || b->spr[ids[j]].h > w->h)) { fail("a mark larger than its bar", NULL); goto out; }
+                uint8_t ids[4] = {k->mark, k->last, k->head, k->reached};
+                int st = k->stagger < 0 ? -k->stagger : k->stagger;
+                for (int j = 0; j < 4; j++) /* places (all but the head) staggered: their height plus the stagger */
+                    if (ids[j] != 0xFF && (b->spr[ids[j]].w > w->w || b->spr[ids[j]].h + (j == 2 ? 0 : st) > w->h)) { fail("a mark larger than its bar", NULL); goto out; }
             }
         } else if (w->type == W_GRAPH) {
             if (w->ref >= ng || b->gr[w->ref].wid != i) { fail("graph widget without its graph", NULL); goto out; }
@@ -1119,7 +1176,8 @@ struct placed {
     unsigned char col[3];
     int base, n;                  /* text: baseline and glyph count */
     const struct glyph *g[47];
-    int16_t pen[47];
+    int16_t pen[47], peny[47];    /* text: each glyph's origin (peny: base, but for a turned font) */
+    int hx, hy;                   /* ring with a head: the head's top-left */
 };
 static struct placed placed[MAX_WIDGETS];
 
@@ -1157,9 +1215,11 @@ static void bands_of(const struct bundle *b, const struct region *r, int lo, int
  * mark) ends at the box's right edge and the first mark starts in it; the head's
  * left edge travels X .. X + W - its width. A place shows its sprite while its
  * centre is right of the head's (of X + W pct / 100 without a head); the head is
- * drawn over the marks. Sprites are centred vertically, at left (c2 - width) / 2.
- * reach: the widest mark, so a value change touches only hx - reach .. hx + hw + reach
- * at the old and new value and what lies between. */
+ * drawn over the marks; a reached place shows the reached sprite, if any. Sprites
+ * are centred vertically (a place's with the stagger: the places' sprite and the
+ * stagger centred, every second place moved by it), at left (c2 - width) / 2.
+ * reach: the widest place sprite, so a value change touches only hx - reach ..
+ * hx + hw + reach at the old and new value and what lies between. */
 struct mgeom { int n, lastc2, hx, hw, hc2, reach; };
 static void marks_geom(const struct bundle *b, const struct widget *w, int pct, struct mgeom *g) {
     const struct marks *k = &b->mk[w->marks];
@@ -1170,51 +1230,105 @@ static void marks_geom(const struct bundle *b, const struct widget *w, int pct, 
     g->hx = w->x + (w->w - g->hw) * pct / 100;
     g->hc2 = 2 * g->hx + g->hw;
     g->reach = mw > e ? mw : e;
+    if (k->reached != 0xFF && b->spr[k->reached].w > g->reach) g->reach = b->spr[k->reached].w;
+}
+
+/* Text s laid out from the anchor (x, y) with horizontal alignment ha: each
+ * glyph's origin and the landscape x range of its ink. A turned font's pen runs
+ * along u = (cos, -sin) from the anchor's point on the baseline, v (the distance
+ * from the anchor down to the baseline) along n = (sin, cos), in Q14, rounded
+ * half up; an upright font keeps integer pens and one baseline. */
+static void lay_text(const struct bundle *b, const struct widget *w, const char *s, int x, int y, int ha, struct placed *p) {
+    const struct font *f = &b->fonts[w->ref];
+    int width = 0;
+    for (const char *q = s; *q;) { const struct glyph *g = find_glyph(f, utf8_next(&q)); if (g) width += g->adv; }
+    int s0 = ha == A_LEFT ? 0 : ha == A_MID ? -(width / 2) : -width;
+    int v = w->valign == V_ASC ? f->ascent : w->valign == V_MID ? (f->ascent - f->descent) / 2 : 0;
+    p->base = y + v;
+    p->n = 0; p->lo = INT32_MAX; p->hi = INT32_MIN;
+    for (const char *q = s; *q;) {
+        const struct glyph *g = find_glyph(f, utf8_next(&q));
+        if (!g) continue;
+        int ox = x + s0, oy = p->base;
+        if (f->turned) {
+            ox = x + (int)(((int64_t)v * f->sn + (int64_t)s0 * f->cs + 8192) >> 14);
+            oy = y + (int)(((int64_t)v * f->cs - (int64_t)s0 * f->sn + 8192) >> 14);
+        }
+        p->g[p->n] = g; p->pen[p->n] = (int16_t)ox; p->peny[p->n++] = (int16_t)oy;
+        if (ox + g->x0 < p->lo) p->lo = ox + g->x0;
+        if (ox + g->x0 + g->w > p->hi) p->hi = ox + g->x0 + g->w;
+        s0 += g->adv;
+    }
+}
+
+/* The texts that follow ring ri are mirrored together: when any of them, at its
+ * offset from the head's centre, would cross the region's left or right edge. */
+static int follow_mirror(const struct bundle *b, int ri, const struct metrics *m) {
+    const struct widget *t = &b->wid[ri];
+    const int16_t *c = b->hd[t->head].c[widget_pct(t, m)];
+    for (int j = 0; j < b->nwid; j++) {
+        const struct widget *f = &b->wid[j];
+        if (f->type != W_TEXT || f->follow != ri) continue;
+        char s[48];
+        struct placed q;
+        widget_text(f, m, s, sizeof s);
+        lay_text(b, f, s, c[0] + f->x, c[1] + f->y, f->halign, &q);
+        if (q.n && (q.lo < 0 || q.hi > b->reg[f->region].w)) return 1;
+    }
+    return 0;
+}
+
+/* A text stays inside its region: ink past the right or bottom edge moves the
+ * whole text back in, then past the left or top edge, onto that edge (followers
+ * after their mirroring). */
+static void keep_inside(const struct bundle *b, const struct widget *w, struct placed *p) {
+    int ix0 = INT32_MAX, ix1 = INT32_MIN, iy0 = INT32_MAX, iy1 = INT32_MIN; /* the ink's box */
+    for (int k = 0; k < p->n; k++) {
+        const struct glyph *g = p->g[k];
+        if (!g->w || !g->h) continue;
+        if (p->pen[k] + g->x0 < ix0) ix0 = p->pen[k] + g->x0;
+        if (p->pen[k] + g->x0 + g->w > ix1) ix1 = p->pen[k] + g->x0 + g->w;
+        if (p->peny[k] + g->y0 < iy0) iy0 = p->peny[k] + g->y0;
+        if (p->peny[k] + g->y0 + g->h > iy1) iy1 = p->peny[k] + g->y0 + g->h;
+    }
+    if (ix1 <= ix0) return;
+    int rw = b->reg[w->region].w, dx = 0, dy = 0;
+    if (ix1 > rw) dx = rw - ix1;
+    if (ix0 + dx < 0) dx = -ix0;
+    if (iy1 > b->lh) dy = b->lh - iy1;
+    if (iy0 + dy < 0) dy = -iy0;
+    for (int k = 0; k < p->n; k++) { p->pen[k] = (int16_t)(p->pen[k] + dx); p->peny[k] = (int16_t)(p->peny[k] + dy); }
+    p->lo += dx; p->hi += dx; p->base += dy;
 }
 
 static void place(struct bundle *b, const struct widget *w, const struct metrics *m, struct placed *p) {
     if (w->type == W_TEXT) {
         char s[48];
         widget_text(w, m, s, sizeof s);
-        const struct font *f = &b->fonts[w->ref];
-        int width = 0;
-        for (const char *q = s; *q;) { const struct glyph *g = find_glyph(f, utf8_next(&q)); if (g) width += g->adv; }
-        int tx = w->x, ty = w->y;
-        if (w->w || w->h) { int pc = widget_pct(w, m); tx += w->w * pc / 100; ty += w->h * pc / 100; } /* travel */
-        int pen = w->halign == A_LEFT ? tx : w->halign == A_MID ? tx - width / 2 : tx - width;
-        p->base = w->valign == V_ASC ? ty + f->ascent : w->valign == V_MID ? ty + (f->ascent - f->descent) / 2 : ty;
-        p->n = 0; p->lo = INT32_MAX; p->hi = INT32_MIN;
-        int ix0 = INT32_MAX, ix1 = INT32_MIN, iy0 = INT32_MAX, iy1 = INT32_MIN; /* the ink's box */
-        for (const char *q = s; *q;) {
-            const struct glyph *g = find_glyph(f, utf8_next(&q));
-            if (!g) continue;
-            p->g[p->n] = g; p->pen[p->n++] = pen;
-            if (pen + g->x0 < p->lo) p->lo = pen + g->x0;
-            if (pen + g->x0 + g->w > p->hi) p->hi = pen + g->x0 + g->w;
-            if (g->w && g->h) {
-                if (pen + g->x0 < ix0) ix0 = pen + g->x0;
-                if (pen + g->x0 + g->w > ix1) ix1 = pen + g->x0 + g->w;
-                if (p->base + g->y0 < iy0) iy0 = p->base + g->y0;
-                if (p->base + g->y0 + g->h > iy1) iy1 = p->base + g->y0 + g->h;
-            }
-            pen += g->adv;
+        if (w->follow == 0xFF) {
+            int tx = w->x, ty = w->y;
+            if (w->w || w->h) { int pc = widget_pct(w, m); tx += w->w * pc / 100; ty += w->h * pc / 100; } /* travel */
+            lay_text(b, w, s, tx, ty, w->halign, p);
+        } else {
+            /* following a ring's head: at is an offset from the head's centre, mirrored
+             * (the offset and the alignment) with the ring's other followers */
+            const int16_t *c = b->hd[b->wid[w->follow].head].c[widget_pct(&b->wid[w->follow], m)];
+            if (follow_mirror(b, w->follow, m)) lay_text(b, w, s, c[0] - w->x, c[1] + w->y, 2 - w->halign, p);
+            else lay_text(b, w, s, c[0] + w->x, c[1] + w->y, w->halign, p);
         }
-        /* a text stays inside its region: ink past an edge moves the whole text back
-         * in (past the right or bottom edge first, then the left or top edge wins) */
-        if (ix1 > ix0) {
-            int rw = b->reg[w->region].w, dx = 0, dy = 0;
-            if (ix1 > rw) dx = rw - ix1;
-            if (ix0 + dx < 0) dx = -ix0;
-            if (iy1 > b->lh) dy = b->lh - iy1;
-            if (iy0 + dy < 0) dy = -iy0;
-            for (int k = 0; dx && k < p->n; k++) p->pen[k] = (int16_t)(p->pen[k] + dx);
-            p->lo += dx; p->hi += dx; p->base += dy;
-        }
+        keep_inside(b, w, p);
     } else if (w->type == W_RING) {
         p->pct = widget_pct(w, m);
         ramp(w, p->pct, p->col);
         int r = b->rings[w->ref].r;
         p->lo = p->pct > 0 ? w->x - r : 0; p->hi = p->pct > 0 ? w->x + r + 1 : 0;
+        if (w->head != 0xFF) { /* the head is drawn at every value, 0 too */
+            const struct head *h = &b->hd[w->head];
+            const struct sprite *sp = &b->spr[h->spr];
+            p->hx = h->c[p->pct][0] - sp->w / 2; p->hy = h->c[p->pct][1] - sp->h / 2;
+            if (p->pct == 0 || p->hx < p->lo) p->lo = p->hx;
+            if (p->pct == 0 || p->hx + sp->w > p->hi) p->hi = p->hx + sp->w;
+        }
     } else if (w->type == W_BAR && w->marks != 0xFF) {
         struct mgeom g;
         p->pct = widget_pct(w, m);
@@ -1248,7 +1362,7 @@ static void draw_text(struct bundle *b, int xa, int xb, const struct widget *w, 
         unsigned char a[GLYPH_W_MAX];
         const unsigned char *q = g->rle, *qend = q + g->rle_len;
         for (int gy = 0; gy < g->h; gy++) {
-            int py = p->base + g->y0 + gy, in = py >= 0 && py < b->lh;
+            int py = p->peny[k] + g->y0 + gy, in = py >= 0 && py < b->lh;
             q = rle_row(q, qend, g->w, in ? a : NULL); /* checked at load: never NULL */
             if (!in) continue;
             for (int px = lo; px < hi; px++) {
@@ -1261,14 +1375,14 @@ static void draw_text(struct bundle *b, int xa, int xb, const struct widget *w, 
     }
 }
 
+static void blit(const struct sprite *s, int x, int y, int xa, int xb);
 static void draw_ring(struct bundle *b, int xa, int xb, const struct widget *w, const struct placed *p) {
     const struct ringmap *rm = &b->rings[w->ref];
     int side = 2 * rm->r + 1, x0 = w->x - rm->r;
     int lo = xa > x0 ? xa : x0, hi = xb < x0 + side ? xb : x0 + side;
-    if (lo >= hi) return;
     const unsigned char *q = rm->spans;
     const unsigned char c0 = p->col[0], c1 = p->col[1], c2 = p->col[2], pct = (unsigned char)p->pct; /* locals, as in draw_bar */
-    for (int y = 0; y < side; y++) {
+    for (int y = 0; lo < hi && y < side; y++) {
         int py = w->y - rm->r + y, ns = *q++;
         for (int k = 0; k < ns; k++) {
             uint16_t sx, sn;
@@ -1278,6 +1392,10 @@ static void draw_ring(struct bundle *b, int xa, int xb, const struct widget *w, 
                 if (q[px - s0] <= pct) { unsigned char *d = at(px, py); d[0] = c0; d[1] = c1; d[2] = c2; }
             q += sn;
         }
+    }
+    if (w->head != 0xFF) { /* over the arc */
+        const struct sprite *sp = &b->spr[b->hd[w->head].spr];
+        if (p->hx < xb && p->hx + sp->w > xa) blit(sp, p->hx, p->hy, xa, xb);
     }
 }
 
@@ -1300,13 +1418,17 @@ static void draw_marks(const struct bundle *b, int xa, int xb, const struct widg
     const struct marks *k = &b->mk[w->marks];
     struct mgeom g;
     marks_geom(b, w, p->pct, &g);
+    int st = k->stagger < 0 ? -k->stagger : k->stagger;
     for (int j = 0; j < g.n; j++) {
         int c2 = g.lastc2 - 2 * (g.n - 1 - j) * k->pitch;
-        if (c2 <= g.hc2) continue; /* reached */
-        const struct sprite *s = &b->spr[j == g.n - 1 && k->last != 0xFF ? k->last : k->mark];
+        const struct sprite *s;
+        if (c2 <= g.hc2) { /* reached */
+            if (k->reached == 0xFF) continue;
+            s = &b->spr[k->reached];
+        } else s = &b->spr[j == g.n - 1 && k->last != 0xFF ? k->last : k->mark];
         int x = (c2 - s->w) / 2;
         if (x >= xb || x + s->w <= xa) continue;
-        blit(s, x, w->y + (w->h - s->h) / 2, xa, xb);
+        blit(s, x, w->y + (w->h - s->h - st) / 2 + (k->stagger < 0 ? st : 0) + (j & 1 ? k->stagger : 0), xa, xb);
     }
     if (k->head != 0xFF) {
         const struct sprite *s = &b->spr[k->head];
@@ -1442,9 +1564,14 @@ static void draw_widget(struct bundle *b, int xa, int xb, const struct widget *w
  * keys draw equal pixels. */
 static void widget_key(const struct bundle *b, const struct widget *w, const struct metrics *m, char *t, size_t n) {
     char d[24];
-    if (w->type == W_TEXT && (w->w || w->h)) { char s[48]; widget_text(w, m, s, sizeof s); join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), "@", s, NULL); }
-    else if (w->type == W_TEXT) widget_text(w, m, t, n);
-    else if (w->type == W_GRAPH) join(t, n, "g", tf_u64(d, b->gr[w->ref].gen), NULL);
+    if (w->type == W_TEXT) {
+        char s[48];
+        widget_text(w, m, s, sizeof s);
+        if (w->w || w->h) join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), "@", s, NULL); /* travel: where it is */
+        else if (w->follow != 0xFF) /* where it is: the value of the ring it follows, and whether its texts are mirrored */
+            join(t, n, tf_u64(d, (unsigned)widget_pct(&b->wid[w->follow], m)), follow_mirror(b, w->follow, m) ? "m" : "", "@", s, NULL);
+        else join(t, n, s, NULL);
+    } else if (w->type == W_GRAPH) join(t, n, "g", tf_u64(d, b->gr[w->ref].gen), NULL);
     else join(t, n, tf_u64(d, (unsigned)widget_pct(w, m)), NULL);
 }
 

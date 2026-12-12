@@ -1,6 +1,6 @@
 #!/bin/sh
 # Re-check every invariant in docs/invariants.md. Needs Docker and the built
-# fixture profiles (build/test/profiles/{full,dim,aurora,sources,strip90,strip270,left,duo,off,marks,rise} from tests/fixtures/themes; tests/run.sh makes them).
+# fixture profiles (build/test/profiles/{full,dim,aurora,sources,strip90,strip270,left,duo,off,marks,rise,orbit} from tests/fixtures/themes; tests/run.sh makes them).
 # Players are compiled from the current sources in a linux/amd64 container.
 # Prints one PASS/FAIL line per property and exits 1 if any fails.
 set -eu
@@ -11,7 +11,7 @@ if ! docker image inspect "$img" >/dev/null 2>&1; then
   printf 'FROM --platform=linux/amd64 arc-build:24.04\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 systemd >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
     | docker build --platform linux/amd64 -q -t "$img" - >/dev/null
 fi
-for p in full dim aurora sources strip90 strip270 left duo off marks rise; do [ -f "$here/build/test/profiles/$p/manifest.json" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
+for p in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do [ -f "$here/build/test/profiles/$p/manifest.json" ] || { echo "build/test/profiles/$p missing: run tests/run.sh (it stages and builds the fixtures)" >&2; exit 2; }; done
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 # A second screen ([strip]) adds <profile>/strip and changes nothing else: duo is full plus a strip.
@@ -37,7 +37,7 @@ fi
 # show what it showed with this one (lights-same-frames-as-reference).
 mkdir -p "$here/build/test/ref"
 git -C "$here" show 2fc9f8b:lights/arc-lights.c > "$here/build/test/ref/arc-lights.c"
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel build/test/profiles/duo/strip build/test/profiles/off build/test/profiles/marks/panel build/test/profiles/rise/panel |
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$here" -cf - panel lights/arc-lights.c build/test/ref arc/arctl arc/units arc/udev tests/inv build/test/profiles/full build/test/profiles/dim build/test/profiles/aurora build/test/profiles/sources/panel build/test/profiles/strip90/panel build/test/profiles/strip270/panel build/test/profiles/left/panel build/test/profiles/duo/strip build/test/profiles/off build/test/profiles/marks/panel build/test/profiles/rise/panel build/test/profiles/orbit/panel |
 docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   mkdir -p /w && cd /w && tar -xf -
   F="-O2 -Wall -Wno-unused-parameter -Wno-format-truncation"
@@ -73,6 +73,9 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   # bars that fill upwards and texts that travel with their value
   run ./pp rise build/test/profiles/rise/panel
   ./pp size build/test/profiles/rise/panel -rise 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true
+  # rings with a head, texts that follow them, turned fonts
+  run ./pp orbit build/test/profiles/orbit/panel
+  ./pp size build/test/profiles/orbit/panel -orbit 2>/dev/null | grep -E "^(PASS|FAIL)" | sort -u || true
   # the 428x142 strip, framebuffer 142x428 at rotation 90 and 270 (and left: the stats region first): device geometry from the bundle
   for t in strip90 strip270 left; do
     T=build/test/profiles/$t/panel
@@ -94,6 +97,9 @@ docker run --rm -i --platform linux/amd64 -e TZ=America/Bogota "$img" sh -euc '
   ASAN_OPTIONS=detect_leaks=0 ./ppa fuzz build/test/profiles/rise/panel 1500 3 > fzr.out 2> fzr.err || true
   if grep -qE "^(PASS|FAIL)" fzr.out; then grep -E "^(PASS|FAIL)" fzr.out | sed "s/^\(PASS\|FAIL\) load-refuses-malformed/\1 load-refuses-malformed-rise/"
   else echo "FAIL load-refuses-malformed-rise $(grep CASE fzr.err | tail -1 | cut -c6-): $(grep -m1 -E "ERROR: AddressSanitizer|runtime error" fzr.err | sed "s/^.*ERROR: //;s/ on address.*//")"; fi
+  ASAN_OPTIONS=detect_leaks=0 ./ppa fuzz build/test/profiles/orbit/panel 1500 3 > fzo.out 2> fzo.err || true
+  if grep -qE "^(PASS|FAIL)" fzo.out; then grep -E "^(PASS|FAIL)" fzo.out | sed "s/^\(PASS\|FAIL\) load-refuses-malformed/\1 load-refuses-malformed-orbit/"
+  else echo "FAIL load-refuses-malformed-orbit $(grep CASE fzo.err | tail -1 | cut -c6-): $(grep -m1 -E "ERROR: AddressSanitizer|runtime error" fzo.err | sed "s/^.*ERROR: //;s/ on address.*//")"; fi
   export PP=/w/pp; run python3 tests/inv/panel_tty.py /w/arc-panel $S /w/arc-panel-asan full dim
   export REF_LIGHTS=/w/arc-lights-ref; run python3 tests/inv/lights_props.py /w/arc-lights /w/build/test/profiles/full/lights/lights.bin /w/late.so /w/build/test/profiles/aurora/lights/lights.bin
   run sh tests/inv/arctl_props.sh arc/arctl full dim

@@ -73,6 +73,13 @@ static const char *tf_spec_parse(const char *p, struct tf_spec *s) {
     return p + 1;
 }
 
+/* 1 when fmt is literal text and %% only (a label: printed as it is, %% as %). */
+static int tf_literal(const char *fmt) {
+    for (const char *p = fmt; *p; p++)
+        if (*p == '%') { if (p[1] != '%') return 0; p++; }
+    return 1;
+}
+
 /* 'd' or 'f' when fmt is literal text, %% and exactly one supported conversion; else -1. */
 static int tf_num_conv(const char *fmt) {
     int conv = -1;

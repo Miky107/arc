@@ -2,9 +2,11 @@
 # filled bar. Not pinned: its own invariants (tests/inv/panel_props.c marks) and
 # the size, fuzz and envelope checks. Sprites: dot.png (10x10 antialiased disc),
 # end.png (24x24, alpha falling off left to right), head.png (40x40 diamond with
-# a translucent rim and a transparent hole), so every alpha path is drawn.
+# a translucent rim and a transparent hole), print.png / print-ink.png (30x34
+# outline and filled paw), so every alpha path is drawn.
 #   cpu:  mark, last and head        ram:  mark only (no head: the cut is X + W pct/100)
 #   temp: mark and head, odd pitch   disk: mark and last on a track
+#   net_down: mark and reached (outline and filled prints), stagger 9: no head
 # The clip is full's (made by tests/fixtures/stage.sh).
 
 [panel]
@@ -98,6 +100,18 @@ track = "#1a243c"
 mark = "dot.png"
 last = "end.png"
 pitch = 50
+
+[[panel.widgets]]
+region = 1
+kind = "bar"
+style = "marks"
+metric = "net_down"
+at = [80, 720]
+size = [600, 44]
+mark = "print.png"
+reached = "print-ink.png"
+stagger = 9
+pitch = 66
 
 [[panel.widgets]]
 region = 1

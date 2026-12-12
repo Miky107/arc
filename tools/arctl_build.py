@@ -52,7 +52,8 @@ DOMAIN = {"cpu": (0, 100), "temp": (-50, 150), "ram": (0, 100), "disk": (0, 100)
           "net_down": (0, 100000), "net_up": (0, 100000), "uptime_h": (0, 1e6)}
 MAX_SOURCES = 8
 MAX_GRAPHS = 8
-MAX_SPRITES = 16  # arc-panel's MAX_SPRITES and SPRITE_MAX: the images of bars drawn as marks
+MAX_RINGS = 8  # arc-panel's MAX_RINGS: ring geometries, and rings with a head
+MAX_SPRITES = 16  # arc-panel's MAX_SPRITES and SPRITE_MAX: the images of marks and heads
 SPRITE_MAX = 256
 PANEL_VERSION = 6
 DISPLAY_PORTS = ["hongtai-cdc"]  # arc-panel's display_ports[], in order
@@ -241,6 +242,11 @@ def fonts_of(panel: dict, base: Path) -> dict[str, ImageFont.FreeTypeFont]:
             out[name].set_variation_by_axes([spec["weight"] if a["name"] == b"Weight" else a["default"] for a in axes])
         # tabular = true: every digit gets the widest digit's advance, so changing values don't shift
         out[name].tabular = bool(spec.get("tabular", False))
+        # angle: the text turned that many degrees counterclockwise about its anchor (glyphs and baseline)
+        angle = spec.get("angle", 0)
+        if not isinstance(angle, (int, float)) or isinstance(angle, bool) or not -180 <= angle <= 180:
+            raise ThemeError(f"font {name}: angle is a number of degrees, -180..180")
+        out[name].angle = angle
     return out
 
 
@@ -256,8 +262,15 @@ def missing_glyph(font: ImageFont.FreeTypeFont, ch: str) -> bool:
     return raster(ch) == raster(probe)
 
 
+def is_label(fmt: str) -> bool:
+    """A format with no conversion (only text and %%): a label, printed as it is."""
+    return "%" not in fmt.replace("%%", "")
+
+
 def printf_charset(fmt: str) -> str:
     lit = fmt.replace("%%", "%")
+    if is_label(fmt):
+        return lit
     i = lit.find("%")
     # the conversion spec (flags, width, precision, d|f) is replaced by digits, sign, point and padding
     j = i + 1
@@ -281,12 +294,15 @@ def strftime_charset(fmt: str) -> str:
     return "".join(sorted(chars))
 
 
-def ring_map(radius: int, width: int) -> bytes:
+def ring_map(radius: int, width: int, start: float = 135, sweep: float = 270) -> bytes:
+    """Per pixel of the (2 radius + 1)^2 box, the smallest value (1..100) whose arc covers it,
+    255 for none: the arc runs from `start` degrees (clockwise from 3 o'clock) over `sweep`."""
     size = 2 * radius + 1
     best = Image.new("L", (size, size), 255)
     for p in range(1, 101):
         m = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(m).arc((0, 0, 2 * radius, 2 * radius), 135, 135 + 270 * p / 100, fill=255, width=width)
+        a0, a1 = sorted((start, start + sweep * p / 100))  # PIL draws clockwise: a negative sweep from its end
+        ImageDraw.Draw(m).arc((0, 0, 2 * radius, 2 * radius), a0, a1, fill=255, width=width)
         best = ImageChops.darker(best, m.point(lambda v, p=p: p if v else 255))
     return best.tobytes()
 
@@ -362,12 +378,43 @@ def ring_spans(m: bytes, side: int) -> bytes:
     return bytes(out)
 
 
+def turn_q14(angle: float) -> tuple[int, int]:
+    a = math.radians(angle)
+    return round(math.cos(a) * 16384), round(math.sin(a) * 16384)
+
+
+def turned_glyph(mask: Image.Image, x0: int, y0: int, angle: float) -> tuple:
+    """A glyph's alpha (top-left at x0, y0 from its origin) turned `angle` degrees
+    counterclockwise about the origin: the new alpha cropped to its ink, and its offset."""
+    c = 2 + max(abs(x0), abs(y0), abs(x0 + mask.width), abs(y0 + mask.height))
+    big = Image.new("L", (2 * c, 2 * c), 0)
+    big.paste(mask, (c + x0, c + y0))
+    big = big.rotate(angle, resample=Image.Resampling.BICUBIC, center=(c, c))
+    box = big.getbbox()
+    if not box:
+        return Image.new("L", (1, 1), 0), 0, 0
+    return big.crop(box), box[0] - c, box[1] - c
+
+
+def turned_text(img: Image.Image, at, text: str, font, fill, anchor: str) -> None:
+    """A static text in a turned font: drawn upright about its anchor, turned, laid over img."""
+    x0, y0, x1, y1 = font.getbbox(text, anchor=anchor)
+    c = 2 + max(abs(x0), abs(y0), abs(x1), abs(y1))
+    m = Image.new("L", (2 * c, 2 * c), 0)
+    ImageDraw.Draw(m).text((c, c), text, font=font, fill=255, anchor=anchor)
+    m = m.rotate(font.angle, resample=Image.Resampling.BICUBIC, center=(c, c))
+    img.paste(Image.new("RGB", m.size, fill), (at[0] - c, at[1] - c), m)
+
+
 def glyph_blob(used: dict[int, tuple[ImageFont.FreeTypeFont, str]]) -> bytes:
     out = bytearray(b"WGLY")
     out += struct.pack("<B", len(used))
     for fid, (font, chars) in sorted(used.items()):
         ascent, descent = font.getmetrics()
-        out += struct.pack("<BhhH", fid, ascent, descent, len(chars))
+        angle = getattr(font, "angle", 0)
+        out += struct.pack("<BhhH", fid | (0x80 if angle else 0), ascent, descent, len(chars))
+        if angle:  # a turned font: cos and sin in Q14, then glyphs turned about their origin
+            out += struct.pack("<hh", *turn_q14(angle))
         tab = max(round(font.getlength(d)) for d in "0123456789") if getattr(font, "tabular", False) else 0
         for ch in chars:
             adv = round(font.getlength(ch))
@@ -378,6 +425,9 @@ def glyph_blob(used: dict[int, tuple[ImageFont.FreeTypeFont, str]]) -> bytes:
                 ImageDraw.Draw(mask).text((-x0, -y0), ch, font=font, fill=255, anchor="ls")
             if tab and ch.isdigit():  # centre the digit in the tabular cell
                 adv, x0 = tab, x0 + (tab - adv) // 2
+            if angle and w and h:
+                mask, x0, y0 = turned_glyph(mask, x0, y0, angle)
+                w, h = mask.size
             alpha = mask.tobytes()[: w * h]
             rle = alpha_rle(alpha, w, h)
             if alpha_unrle(rle, w, h) != alpha:
@@ -538,39 +588,81 @@ def graph_record(g: dict, wi: int, metric_names: list) -> bytes:
     return rec
 
 
+def sprite_id(w: dict, key: str, wi: int, base: Path, sprites: list, sprite_ids: dict) -> int:
+    """The index in sprites.bin of the image w[key] (RGBA, at most SPRITE_MAX square); one file is stored once."""
+    path = used(base / w[key]).resolve()
+    if path not in sprite_ids:
+        with Image.open(path) as im:
+            im = im.convert("RGBA")
+        if not (1 <= im.width <= SPRITE_MAX and 1 <= im.height <= SPRITE_MAX):
+            raise ThemeError(f"widget {wi}: {w[key]} is {im.width}x{im.height}, at most {SPRITE_MAX}x{SPRITE_MAX}")
+        if len(sprites) >= MAX_SPRITES:
+            raise ThemeError(f"at most {MAX_SPRITES} images (marks and heads)")
+        sprite_ids[path] = len(sprites)
+        sprites.append(im)
+    return sprite_ids[path]
+
+
+def ring_geo(w: dict, wi: int) -> tuple:
+    """A ring's arc: (radius, width, start, sweep). start: degrees clockwise from 3 o'clock
+    (default 135, the gauge's lower left); sweep: degrees it covers at 100 (default 270)."""
+    start, sweep = w.get("start", 135), w.get("sweep", 270)
+    for k, v in (("start", start), ("sweep", sweep)):
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not -360 <= v <= 360:
+            raise ThemeError(f"widget {wi}: ring {k} is a number of degrees, -360..360")
+    if sweep == 0:
+        raise ThemeError(f"widget {wi}: ring sweep is not 0")
+    return (w["radius"], w["width"], start, sweep)
+
+
+def ring_head(w: dict, wi: int, geo: tuple, base: Path, sprites: list, sprite_ids: dict, rw: int, lh: int) -> tuple:
+    """A ring's head: image `head` centred on the arc's centre line at the value's angle,
+    start + sweep * pct / 100, for pct 0..100 (integer centres, rounded half up)."""
+    spr = sprite_id(w, "head", wi, base, sprites, sprite_ids)
+    sw, sh = sprites[spr].size
+    rad, width, start, sweep = geo
+    cx, cy = w["center"]
+    rc = rad - width / 2  # PIL draws an arc of width w inwards from the radius
+    cs = []
+    for pct in range(101):
+        a = math.radians(start + sweep * pct / 100)
+        x, y = math.floor(cx + rc * math.cos(a) + 0.5), math.floor(cy + rc * math.sin(a) + 0.5)
+        if x - sw // 2 < 0 or y - sh // 2 < 0 or x - sw // 2 + sw > rw or y - sh // 2 + sh > lh:
+            raise ThemeError(f"widget {wi}: the ring's head ({sw}x{sh}) leaves the region at {pct}")
+        cs.append((x, y))
+    return (wi, spr, cs)
+
+
 def marks_spec(w: dict, wi: int, base: Path, sprites: list, sprite_ids: dict) -> tuple:
     """A bar with style = "marks": sprite `mark` every `pitch` px along the box for the part
-    the value has not reached, `last` in the final place, `head` at the value (arc-panel's
-    marks_geom). Images are RGBA, each within the box; one file is stored once."""
-    unknown = set(w) - {"region", "kind", "metric", "at", "size", "style", "mark", "last", "head", "pitch", "track"}
+    the value has not reached, `last` in the final place, `head` at the value, `reached`
+    (optional) at the places it has reached; every second place moved `stagger` px down
+    (arc-panel's marks_geom). Images are RGBA, each within the box; one file is stored once."""
+    unknown = set(w) - {"region", "kind", "metric", "at", "size", "style", "mark", "last", "head", "pitch", "track",
+                        "reached", "stagger", "id"}
     if unknown:
         raise ThemeError(f"widget {wi}: a bar with style \"marks\" takes no {sorted(unknown)}")
     pitch = w.get("pitch")
     if not isinstance(pitch, int) or isinstance(pitch, bool) or not 1 <= pitch <= 0xFFFF:
         raise ThemeError(f"widget {wi}: pitch, an integer number of pixels from one mark to the next, is required")
+    stagger = w.get("stagger", 0)
+    if not isinstance(stagger, int) or isinstance(stagger, bool) or not -127 <= stagger <= 127:
+        raise ThemeError(f"widget {wi}: stagger, every second place moved down that many px, is an integer -127..127")
     W, H = w["size"]
     ids = []
-    for key in ("mark", "last", "head"):
+    for key in ("mark", "last", "head", "reached"):
         if key not in w:
             if key == "mark":
                 raise ThemeError(f"widget {wi}: a bar with style \"marks\" needs mark (an image)")
             ids.append(0xFF)
             continue
-        path = used(base / w[key]).resolve()
-        if path not in sprite_ids:
-            with Image.open(path) as im:
-                im = im.convert("RGBA")
-            if not (1 <= im.width <= SPRITE_MAX and 1 <= im.height <= SPRITE_MAX):
-                raise ThemeError(f"widget {wi}: {w[key]} is {im.width}x{im.height}, at most {SPRITE_MAX}x{SPRITE_MAX}")
-            if len(sprites) >= MAX_SPRITES:
-                raise ThemeError(f"at most {MAX_SPRITES} mark images")
-            sprite_ids[path] = len(sprites)
-            sprites.append(im)
-        im = sprites[sprite_ids[path]]
-        if im.width > W or im.height > H:
-            raise ThemeError(f"widget {wi}: {key} {w[key]} ({im.width}x{im.height}) does not fit the bar's {W}x{H}")
-        ids.append(sprite_ids[path])
-    return (*ids, pitch)
+        sid = sprite_id(w, key, wi, base, sprites, sprite_ids)
+        im = sprites[sid]
+        tall = im.height + (0 if key == "head" else abs(stagger))  # places move by the stagger
+        if im.width > W or tall > H:
+            raise ThemeError(f"widget {wi}: {key} {w[key]} ({im.width}x{im.height}, stagger {stagger}) does not fit the bar's {W}x{H}")
+        ids.append(sid)
+    return (*ids[:3], pitch, ids[3], stagger)
 
 
 def sprite_blob(sprites: list) -> bytes:
@@ -672,6 +764,8 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
     records = []
     graphs: list[tuple[int, dict]] = []  # (widget index, spec)
     marks: list[bytes] = []  # bars drawn as marks: their records, and the sprites they name
+    heads: list[tuple[int, int, list]] = []  # rings with a head: (widget, sprite, centres at 0..100)
+    follows: list[tuple[int, str]] = []  # texts that follow a ring's head: (widget, the ring's id)
     sprites: list = []
     sprite_ids: dict = {}
     domains = {**DOMAIN, **{n: tuple(struct.unpack_from("<4d", rec, 128 + 32 + 4)[2:]) for n, rec in sources}}
@@ -690,7 +784,8 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             if fname not in F:
                 raise ThemeError(f"widget {wi}: unknown font {fname!r}")
             ref = font_ids.setdefault(fname, len(font_ids))
-            fmt, missing = w["format"], w.get("missing", "--")
+            fmt = w["format"]
+            missing = w.get("missing", fmt.replace("%%", "%") if is_label(fmt) else "--")
             chars = strftime_charset(fmt) if metric in ("clock", "date") else printf_charset(fmt)
             chars += missing
             charsets.setdefault(ref, [F[fname], set()])[1].update(chars)
@@ -707,12 +802,16 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                     raise ThemeError(f"widget {wi}: travel is [dx, dy], integers, |dx| <= {lw} and |dy| <= {lh}")
                 if metric in ("clock", "date"):
                     raise ThemeError(f"widget {wi}: a clock or date text does not travel")
+                if "follow" in w:
+                    raise ThemeError(f"widget {wi}: a text that follows a ring's head does not travel")
                 W, H = t
+            if "follow" in w:  # at: an offset from the head of the ring it follows (resolved below)
+                follows.append((wi, w["follow"]))
         elif w["kind"] == "bar" and w.get("style", "fill") == "marks":
             if w.get("direction", "right") != "right":
                 raise ThemeError(f"widget {wi}: a bar with style \"marks\" runs to the right only")
-            mark, last, head, pitch = marks_spec({k: v for k, v in w.items() if k != "direction"}, wi, base, sprites, sprite_ids)
-            marks.append(struct.pack("<BBBBHH", wi, mark, last, head, pitch, 0))
+            mark, last, head, pitch, reached, stagger = marks_spec({k: v for k, v in w.items() if k != "direction"}, wi, base, sprites, sprite_ids)
+            marks.append(struct.pack("<BBBBHBb", wi, mark, last, head, pitch, 0 if reached == 0xFF else reached + 1, stagger))
             X, Y = w["at"]
             W, H = w["size"]
             kind = 2
@@ -722,12 +821,14 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             a, b = (colour(c) for c in w["colors"])
             lo, hi = w.get("ramp", [0, 100])
             if w["kind"] == "ring":
-                geo = (w["radius"], w["width"])
+                geo = ring_geo(w, wi)
                 if geo not in rings:
                     rings.append(geo)
                 ref = rings.index(geo)
                 X, Y = w["center"]
                 kind = 1
+                if "head" in w:
+                    heads.append(ring_head(w, wi, geo, base, sprites, sprite_ids, regions[ri]["width"], lh))
             else:
                 X, Y = w["at"]
                 W, H = w["size"]
@@ -746,8 +847,19 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                 raise ThemeError(f"at most {MAX_GRAPHS} graphs")
         else:
             raise ThemeError(f"widget {wi}: unknown kind {w['kind']!r}")
-        records.append(struct.pack("<6B4h3B3B2h", kind, ri, metric_names.index(metric), ref, ha, va, X, Y, W, H, *a, *b, lo, hi)
-                       + fixed(fmt, 32) + fixed(missing, 8))
+        records.append([kind, ri, metric_names.index(metric), ref, ha, va, X, Y, W, H, *a, *b, lo, hi, fmt, missing])
+    ids = {}
+    for wi, w in enumerate(widgets):
+        if "id" in w:
+            if not isinstance(w["id"], str) or w["id"] in ids:
+                raise ThemeError(f"widget {wi}: id {w.get('id')!r} is not a unique string")
+            ids[w["id"]] = wi
+    for wi, target in follows:  # a text that follows a ring's head: its record's hi is that widget + 1
+        t = ids.get(target)
+        if t is None or widgets[t]["kind"] != "ring" or "head" not in widgets[t] or widgets[t]["region"] != widgets[wi]["region"]:
+            raise ThemeError(f"widget {wi}: follow {target!r} names no ring with a head in its region (give the ring id = {target!r})")
+        records[wi][17] = t + 1
+    records = [struct.pack("<6B4h3B3B2h", *r[:18]) + fixed(r[18], 32) + fixed(r[19], 8) for r in records]
 
     glyph_sets = {}
     for fid, (font, chars) in charsets.items():
@@ -777,7 +889,11 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                     bad = sorted({c for c in s["text"] if missing_glyph(F[s["font"]], c)})
                     if bad:
                         raise ThemeError(f"static text {s['text']!r}: font {s['font']!r} lacks glyphs for {bad!r}")
-                    d.text(tuple(s["at"]), s["text"], font=F[s["font"]], fill=colour(s["color"]), anchor=s.get("anchor", "la"))
+                    if getattr(F[s["font"]], "angle", 0):
+                        turned_text(img, tuple(s["at"]), s["text"], F[s["font"]], colour(s["color"]), s.get("anchor", "la"))
+                        d = ImageDraw.Draw(img)
+                    else:
+                        d.text(tuple(s["at"]), s["text"], font=F[s["font"]], fill=colour(s["color"]), anchor=s.get("anchor", "la"))
                 elif s["kind"] == "line":
                     d.line((*s["from"], *s["to"]), fill=colour(s["color"]), width=s.get("width", 1))
                 elif s["kind"] == "rect":
@@ -790,9 +906,10 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
                     raise ThemeError(f"unknown static kind {s['kind']!r}")
             # widget tracks above the static layer, so a track on a card shows
             for w in widgets:
-                if w["region"] == i and w["kind"] == "ring":
+                if w["region"] == i and w["kind"] == "ring" and "track" in w:
                     cx, cy, rad = *w["center"], w["radius"]
-                    d.arc((cx - rad, cy - rad, cx + rad, cy + rad), 135, 405, fill=colour(w["track"]), width=w["width"])
+                    _, _, start, sweep = ring_geo(w, 0)
+                    d.arc((cx - rad, cy - rad, cx + rad, cy + rad), *sorted((start, start + sweep)), fill=colour(w["track"]), width=w["width"])
                 if w["region"] == i and w["kind"] == "bar" and "track" in w:
                     X, Y = w["at"]; W, H = w["size"]
                     d.rectangle((X, Y, X + W - 1, Y + H - 1), fill=colour(w["track"]))
@@ -813,9 +930,11 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
         region_recs.append(struct.pack("<BBHH", kind, 0, r["x"], r["width"]) + fixed(name, 64))
 
     (dest / "glyphs.bin").write_bytes(glyph_blob(glyph_sets))
+    if len(rings) > MAX_RINGS:
+        raise ThemeError(f"at most {MAX_RINGS} ring geometries (radius, width, start, sweep)")
     ring_blob = bytearray(b"ARCR") + struct.pack("<B", len(rings))
-    for rad, wid in rings:
-        m = ring_map(rad, wid)
+    for rad, wid, start, sweep in rings:
+        m = ring_map(rad, wid, start, sweep)
         spans = ring_spans(m, 2 * rad + 1)
         if ring_unspans(spans, 2 * rad + 1) != m:
             raise ThemeError(f"ring {rad}/{wid}: span round trip differs")
@@ -825,8 +944,11 @@ def build_panel(theme: dict, base: Path, dest: Path, cache: Path) -> dict:
             + dev["record"])
     tail = (struct.pack("<B", len(sources)) + b"".join(rec for _, rec in sources)
             + struct.pack("<B", len(graphs)) + b"".join(graph_record(g, wi, metric_names) for wi, g in graphs))
-    if marks:  # only a bundle with marks carries the section and sprites.bin: others keep their bytes
+    if marks or heads:  # only a bundle with sprites carries these sections and sprites.bin: others keep their bytes
         tail += struct.pack("<B", len(marks)) + b"".join(marks)
+        if heads:
+            tail += struct.pack("<B", len(heads)) + b"".join(
+                struct.pack("<BBH", wi, spr, 0) + b"".join(struct.pack("<hh", *c) for c in cs) for wi, spr, cs in heads)
         (dest / "sprites.bin").write_bytes(sprite_blob(sprites))
     (dest / "panel.bin").write_bytes(head + b"".join(region_recs) + b"".join(records) + tail)
     return {"fps": fps, "brightness": brightness, "quality": quality, "regions": len(regions), "widgets": len(records),

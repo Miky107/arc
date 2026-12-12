@@ -303,4 +303,84 @@ for what, ws in refused.items():
 prop("builder-rise-schema", not bad, f"direction = \"up\" is the bar record's valign byte 1, travel = [dx, dy] a text's w and h; the defaults keep the bytes; "
      f"{len(refused)} malformed ones refused (an unknown direction, marks that rise, a clock that travels, a travel not two integers or beyond the screen); {'; '.join(bad[:3]) or 'all as expected'}")
 
+# marks with a reached sprite and a stagger: the record's last two bytes (reached + 1, stagger)
+bad = []
+try:
+    ab.build_panel(marks_panel({**bar, "reached": "head.png", "stagger": -5}), work, work / "m2", work)
+    pb = (work / "m2" / "panel.bin").read_bytes()
+    if pb[-9:] != struct.pack("<B", 1) + struct.pack("<BBBBHBb", 0, 0, 255, 255, 16, 2, -5):
+        bad.append(f"marks record {pb[-9:].hex()}")
+except ab.ThemeError as e:
+    bad.append(f"valid reached/stagger refused: {e}")
+for what, w in {"stagger 1.5": {**bar, "stagger": 1.5}, "stagger 200": {**bar, "stagger": 200},
+                "a stagger taller than the bar": {**bar, "stagger": 23}}.items():
+    try:
+        ab.build_panel(marks_panel(w), work, work / f"ms-{len(bad)}-{what.replace(' ', '-')}", work)
+        bad.append(f"{what}: accepted")
+    except ab.ThemeError:
+        pass
+prop("builder-marks-reached-stagger", not bad, f"reached and stagger go in the marks record's last two bytes (reached + 1, stagger); a bad or too tall stagger is refused; "
+     f"{'; '.join(bad[:3]) or 'all as expected'}")
+
+# rings with a head and texts that follow them; turned fonts
+bad = []
+ring = {"region": 0, "kind": "ring", "id": "r", "metric": "cpu", "center": [70, 70], "radius": 60, "width": 4, "start": -90, "sweep": 360,
+        "colors": ["#ffffff", "#ffffff"], "head": "head.png"}
+label = {"region": 0, "kind": "text", "metric": "cpu", "format": "cpu", "follow": "r", "font": "f", "at": [14, 0], "color": "#ffffff"}
+fonts = {"f": {"file": "Fredoka.ttf", "size": 20}}
+fdir = Path(__file__).resolve().parents[1] / "fixtures" / "fonts"
+def ring_panel(*ws, fonts=fonts):
+    return {"panel": {**stats, "device": dev, "font_dir": str(fdir), "fonts": fonts, "widgets": list(ws)}}
+try:
+    ab.build_panel(ring_panel(ring, label), work, work / "o1", work)
+    pb = (work / "o1" / "panel.bin").read_bytes()
+    heads = pb[-(1 + 4 + 404):]
+    cs = [struct.unpack_from("<hh", heads, 5 + 4 * k) for k in range(101)]
+    if heads[:5] != struct.pack("<BBBH", 1, 0, 0, 0) or pb[-(2 + 4 + 404)] != 0:
+        bad.append(f"heads section {heads[:5].hex()} after a marks count of {pb[-(2 + 4 + 404)]}")
+    # centres on the arc's centre line (radius - width / 2) at -90 + 3.6 pct degrees, rounded half up
+    import math
+    want = [(math.floor(70 + 58 * math.cos(math.radians(-90 + 3.6 * k)) + 0.5), math.floor(70 + 58 * math.sin(math.radians(-90 + 3.6 * k)) + 0.5)) for k in range(101)]
+    if cs != want:
+        bad.append(f"centres {cs[:3]}.. not {want[:3]}..")
+    at = pb.index(b"cpu" + bytes(29)) - 24  # the label's record (its format at 24): hi is the ring's index + 1
+    text_rec = pb[at:at + 64]
+    if struct.unpack_from("<6B4h3B3B2h", text_rec)[17] != 1:
+        bad.append(f"the label's record does not name widget 0 + 1: {text_rec[:32].hex()}")
+    if (work / "o1" / "sprites.bin").read_bytes()[:5] != b"ARCI\x01":
+        bad.append("sprites.bin: not the head")
+    if ab.ring_map(20, 3) != ab.ring_map(20, 3, 135, 270):
+        bad.append("ring_map defaults")
+except (ab.ThemeError, ValueError) as e:
+    bad.append(f"valid ring head refused: {e}")
+refused = {"follow an unknown id": [ring, {**label, "follow": "x"}],
+           "follow a ring without a head": [{k: v for k, v in ring.items() if k != "head"}, label],
+           "two widgets with one id": [ring, {**ring, "metric": "ram"}],
+           "sweep 0": [{**ring, "sweep": 0}],
+           "a head that leaves the region": [{**ring, "center": [60, 70]}],
+           "a font angle of 400": [ring, label]}
+for what, ws in refused.items():
+    try:
+        f = {"f": {**fonts["f"], "angle": 400}} if "angle" in what else fonts
+        ab.build_panel(ring_panel(*ws, fonts=f), work, work / f"or-{len(bad)}-{what.replace(' ', '-')}", work)
+        bad.append(f"{what}: accepted")
+    except ab.ThemeError:
+        pass
+# a turned font: id with bit 7, cos and sin in Q14; angle 0 bakes the same bytes as none
+try:
+    t = {"region": 0, "kind": "text", "metric": "cpu", "format": "%d", "font": "f", "at": [20, 20], "color": "#ffffff"}
+    ab.build_panel(ring_panel(t), work, work / "t0", work)
+    ab.build_panel(ring_panel(t, fonts={"f": {**fonts["f"], "angle": 0}}), work, work / "t1", work)
+    ab.build_panel(ring_panel(t, fonts={"f": {**fonts["f"], "angle": 30}}), work, work / "t2", work)
+    g0, g1, g2 = ((work / d / "glyphs.bin").read_bytes() for d in ("t0", "t1", "t2"))
+    if g0 != g1:
+        bad.append("angle 0 changed glyphs.bin")
+    if g2[5] != 0x80 or struct.unpack_from("<hh", g2, 12) != (14189, 8192):
+        bad.append(f"turned font header {g2[5:16].hex()}")
+except ab.ThemeError as e:
+    bad.append(f"turned font refused: {e}")
+prop("builder-ring-heads", not bad, f"a ring with a head writes a marks count of 0 and the heads section (widget, sprite, 101 centres on the arc's centre line); "
+     f"a following text's record names the ring + 1; ring_map's defaults are the old gauge; {len(refused)} malformed ones refused; "
+     f"a turned font's id has bit 7 and Q14 cos, sin, angle 0 bakes the same glyphs.bin; {'; '.join(bad[:3]) or 'all as expected'}")
+
 sys.exit(1 if failures else 0)

@@ -6,7 +6,8 @@
 # dim, aurora, sources, strip90, strip270, left; duo: full plus a [strip], not pinned, its panel and
 # lights checked equal to full's; off: full with its panel and fans off, not pinned;
 # marks: bars drawn as marks, not pinned, checked by its own invariants;
-# rise: bars that fill upwards and texts that travel with their value, likewise), staged into build/test/fixtures with a test clip made by ffmpeg
+# rise: bars that fill upwards and texts that travel with their value, likewise; orbit: rings with a
+# head, texts that follow them and turned fonts, likewise), staged into build/test/fixtures with a test clip made by ffmpeg
 # (no network, no real theme); 3. every invariant in Docker
 # (tests/invariants.sh: packet replay, panel stream, reloads and refusals, ...);
 # 4. byte-for-byte pin of the built bundles and of a frame written by the
@@ -17,7 +18,7 @@ cd "$here"
 step() { printf '== %s\n' "$*"; }
 step "players";  ./arctl bin >/dev/null
 step "profiles"; tests/fixtures/stage.sh >/dev/null
-for t in full dim aurora sources strip90 strip270 left duo off marks rise; do ./arctl build build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done
+for t in full dim aurora sources strip90 strip270 left duo off marks rise orbit; do ./arctl build build/test/fixtures/themes/$t --out build/test/profiles >/dev/null; done
 now=$(mktemp); log=$(mktemp); trap 'rm -f "$now" "$log"' EXIT
 step "invariants"; tests/invariants.sh > "$log" 2>&1 || { cat "$log"; exit 1; }; tail -1 "$log"
 step "pin"

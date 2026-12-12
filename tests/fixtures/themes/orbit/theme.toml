@@ -1,0 +1,181 @@
+# Test fixture: rings with a head, texts that follow them, and turned fonts.
+# Not pinned: its own invariants (tests/inv/panel_props.c orbit) and the size,
+# text, fuzz and envelope checks. Sprites: planet.png (40x40, opaque with an
+# antialiased edge), moon.png (61x47, odd width, translucent with a hole and an
+# opaque bar), so every alpha path is drawn.
+#   cpu:      full circle from the top, clockwise, head, a label and a value that follow it
+#   ram:      full circle from the top, near the region's right edge: its value text is
+#             mirrored to the head's left when it would cross the edge, its label with it
+#   temp:     the default gauge (start 135, sweep 270) with a head and a track
+#   net_down: a half circle counterclockwise from 6 o'clock (start 90, sweep -180), head only
+#   disk:     a turned value (font angle 14), then the same upright (the check's twin), and a
+#             static turned text; the clock in a font turned -30
+# The clip is full's (made by tests/fixtures/stage.sh).
+
+[panel]
+fps = 12
+brightness = 70
+quality = 60                  # with the small sizes below, keeps the noise envelope in the budget
+size = [2400, 1080]
+font_dir = "../../fonts"
+
+[panel.fonts]
+row = { file = "Fredoka.ttf", size = 26, weight = 400, tabular = true }
+label = { file = "DejaVuSans.ttf", size = 22 }
+stamp = { file = "Fredoka.ttf", size = 48, weight = 500, angle = 14 }
+upright = { file = "Fredoka.ttf", size = 48, weight = 500 }
+tilted = { file = "DejaVuSans.ttf", size = 60, angle = -30, tabular = true }
+
+[[panel.regions]]
+kind = "video"
+x = 0
+width = 1200
+source = "../full/clip.mkv"
+start = 0
+duration = 1
+filter = "scale=1200:1080:flags=lanczos,format=rgb24"
+intermediate_q = 4
+
+[[panel.regions]]
+kind = "stats"
+x = 1200
+width = 1200
+gradient = ["#06071c", "#12163a"]
+
+[[panel.static]]
+region = 1
+kind = "text"
+text = "TURNED"
+font = "stamp"
+at = [1000, 960]
+anchor = "mm"
+color = "#78838d"
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+id = "cpu"
+metric = "cpu"
+center = [500, 540]
+radius = 200
+width = 6
+start = -90
+sweep = 360
+colors = ["#c2412a", "#c2412a"]
+head = "planet.png"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "cpu"
+format = "cpu"
+follow = "cpu"
+font = "label"
+at = [22, -6]
+anchor = "ls"
+color = "#ff8a5c"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "cpu"
+format = "%d%%"
+follow = "cpu"
+font = "row"
+at = [22, 30]
+anchor = "ls"
+color = "#d3ebff"
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+id = "ram"
+metric = "ram"
+center = [1000, 540]
+radius = 150
+width = 4
+start = -90
+sweep = 360
+colors = ["#2f6fb5", "#6fd3c7"]
+head = "moon.png"
+
+# a short label that would fit at its offset: mirrored with the value, which would not
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "ram"
+format = "r"
+follow = "ram"
+font = "label"
+at = [12, -16]
+anchor = "ls"
+color = "#6fd3c7"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "ram"
+format = "%d%%"
+missing = "--"
+follow = "ram"
+font = "row"
+at = [20, 12]
+anchor = "lm"
+color = "#6fd3c7"
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "temp"
+center = [500, 540]
+radius = 120
+width = 10
+track = "#1a243c"
+colors = ["#b8448f", "#ff8fcf"]
+head = "planet.png"
+
+[[panel.widgets]]
+region = 1
+kind = "ring"
+metric = "net_down"
+center = [500, 540]
+radius = 280
+width = 3
+start = 90
+sweep = -180
+colors = ["#7c6bd6", "#d7c6ff"]
+head = "moon.png"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "disk"
+format = "DISK %d %%"
+font = "stamp"
+at = [1000, 880]
+anchor = "mm"
+color = "#78838d"
+
+# the same text upright: the turned one is checked against it
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "disk"
+format = "DISK %d %%"
+font = "upright"
+at = [1000, 60]
+anchor = "mm"
+color = "#78838d"
+
+[[panel.widgets]]
+region = 1
+kind = "text"
+metric = "clock"
+format = "%H:%M"
+font = "tilted"
+at = [60, 120]
+anchor = "la"
+color = "#f0f7ff"
+
+[lights]
+kind = "off"

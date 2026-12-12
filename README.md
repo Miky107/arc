@@ -56,7 +56,9 @@ above it. Build one folder with
 The schema, by example: `tests/fixtures/themes/full/theme.toml` uses every
 region, static, widget and layer kind, a graph with two series among them
 (`dim` and `aurora` show `extends`, lights off and the aurora preset; `sources`
-declares metric sources and graphs one; `marks` draws bars as marks; `rise` has bars that fill upwards and texts that travel with them; `strip90` and `strip270` are a 428x142
+declares metric sources and graphs one; `marks` draws bars as marks; `rise` has
+bars that fill upwards and texts that travel with them; `orbit` has rings with a
+head, texts that follow them and turned fonts; `strip90` and `strip270` are a 428x142
 screen at both rotations, `left` the same with the stats region first and its
 split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
 `off` is `full` with the panel and the fans off).
@@ -66,13 +68,14 @@ split a var; `duo` is `full` plus a design for a second screen, `[strip]`;
 [panel]                # fps, brightness 0..100, JPEG quality, size (the device's landscape), font_dir;
                        # or kind = "off": the panel off (no other key read)
 [panel.device]         # the screen: port, usb, reports, framebuffer, rotation (default: the 6.67")
-[panel.fonts]          # name = { file, size, weight?, tabular? }
+[panel.fonts]          # name = { file, size, weight?, tabular?, angle? }
 [[panel.regions]]      # left to right, in any order and widths, each starting on a 16-row framebuffer boundary:
                        # kind = "video" (source, start, duration, ffmpeg filter)
                        # or "stats" (gradient = [top, bottom])
 [panel.sources.NAME]   # a metric read from a file: path, key?, field?, scale?, offset?, rate?, range
 [[panel.static]]       # baked into a stats region: text, line, rect, image
-[[panel.widgets]]      # live: text (printf or strftime format, missing, travel), ring, bar (filled, upwards or marks), graph;
+[[panel.widgets]]      # live: text (printf or strftime format, or a label; missing; travel or follow a ring's head),
+                       # ring (any arc, optionally with a head), bar (filled, upwards or marks), graph;
                        # metric: cpu temp ram disk net_down net_up uptime_h clock date, or a source
 [strip]                # optional: a second screen, the same keys as [panel] (strip.device required)
 [lights]               # kind = "baked" or "off"; effect = layers | aurora | effect.py
@@ -100,9 +103,13 @@ kind = "off"
 kind = "off"
 ```
 
-Fonts take `file` and `size`, plus `weight` (a variable font's weight axis)
-and `tabular = true` (every digit as wide as the widest, so changing numbers
-don't shift). Static elements are `text`, `line`, `rect` (`at`, `size`,
+Fonts take `file` and `size`, plus `weight` (a variable font's weight axis),
+`tabular = true` (every digit as wide as the widest, so changing numbers
+don't shift) and `angle` (degrees, counterclockwise: every text in the font,
+static or live, is turned about its anchor, as a rubber stamp is; the builder
+turns each glyph about its origin and the player runs the pen along the turned
+baseline, in Q14 steps). A text widget whose `format` has no conversion is a
+label: it prints the format as it is (`%%` as `%`; `missing` defaults to it). Static elements are `text`, `line`, `rect` (`at`, `size`,
 `radius`, `color`) and `image`; the build stops if a font lacks a character
 that a static text or a widget can print.
 
@@ -299,6 +306,66 @@ bar's box and of the text's ink before and after (a vertical move: the same
 columns). A theme without them bakes the same bytes as before; an older player
 draws such a bar to the right and such a text still, so deploy the players with
 the theme (`make deploy` does).
+
+A marked bar may also show a sprite at the places the value has reached, and
+stagger its places, like footprints that fill in as something walks along:
+`reached = "print-ink.png"` (drawn at every place whose centre is not right of
+the head's; without it those places are empty) and `stagger = 14` (every second
+place, the 2nd, 4th, ..., drawn 14 px lower, negative: higher; the places'
+sprites and the stagger are centred on the box's height together, so each must
+fit in it with the stagger). A theme without them keeps the bytes of a marked
+bar from before (the record's last two bytes, `reached` + 1 and `stagger`, were
+zero).
+
+A ring draws an arc from `start` over `sweep` degrees (clockwise from 3
+o'clock; a negative sweep runs counterclockwise), the part the value has reached
+in its colour (`colors`, `ramp`, `track` as before). The defaults, 135 and 270,
+are the gauge rings always drew; `start = -90, sweep = 360` is a clock face
+from the top. A ring may carry a `head`, an image that moves round it with the
+value, and texts may follow the head:
+
+```toml
+[[panel.widgets]]
+region = 0
+kind = "ring"
+id = "cpu"                    # what a following text names
+metric = "cpu"
+center = [900, 560]
+radius = 212                  # the arc's outer edge; it is `width` px thick inwards
+width = 4
+start = -90                   # from the top ...
+sweep = 360                   # ... clockwise, all the way round at 100
+colors = ["#c2412a", "#c2412a"]
+head = "planet-cpu.png"       # RGBA, centred on the arc's centre line at the value
+
+[[panel.widgets]]
+region = 0
+kind = "text"
+metric = "cpu"
+format = "cpu"                # a label (no conversion)
+follow = "cpu"
+at = [40, -6]                 # an offset from the head's centre
+anchor = "ls"
+font = "name"
+color = "#ff8a5c"
+```
+
+The head's centre at value `pct` is the point at `start + sweep * pct / 100`
+degrees on the arc's centre line (`radius - width / 2` from the centre), rounded
+half up; the builder bakes the 101 centres, so the player does no trigonometry,
+and refuses a head that would leave its region at any value. The head is drawn
+at every value, 0 too (at the arc's start), over the arc. A following text is
+laid out from the head's centre plus `at`; when the extent of any text that
+follows the same ring would cross the region's left or right edge, they are all
+mirrored (the offset's x negated, `l` and `r` anchors swapped), so a planet's
+name and value flip together to its other side near the edge; a text still
+past an edge after that is moved back inside like any other. A following
+text's change key is its text, the followed ring's value and whether its texts
+are mirrored, so it moves exactly when the head (or the flip) does; a text
+follows or travels, not both. Heads share `sprites.bin` with marks (16
+images a theme), at most 8 a theme; a bundle with heads carries them in a
+section after the marks (a marks count of 0 when it has none), and a player
+older than heads refuses it.
 
 Fan effects are declared in the theme as a stack of layers (solid, gradient,
 wave, breath, glints) with palettes, blend modes and periods that snap to the
